@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Match Review</title>
+<style>
+  :root { --bg:#0f1622; --panel:#17212f; --row:#1d2a3b; --cur:#2b4366; --text:#e8eef6; --muted:#93a3b8;
+          --gold:#f5c828; --a:#4fa3ff; --b:#ff8a4c; --flag:#ff5470; --x:#7d8796; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.35 "Segoe UI", system-ui, sans-serif; }
+  header { display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; padding:10px 16px; background:var(--panel); }
+  header h1 { font-size:17px; margin:0 8px 0 0; }
+  header a#home { color:var(--muted); text-decoration:none; font-size:14px; }
+  header a#home:hover { color:var(--text); }
+  header label { color:var(--muted); font-size:13px; }
+  header input[type=text] { width:110px; background:var(--row); color:var(--text); border:1px solid #33465f; border-radius:6px; padding:5px 7px; }
+  select, button { background:var(--row); color:var(--text); border:1px solid #33465f; border-radius:6px; padding:5px 10px; font:inherit; }
+  button.primary { background:var(--gold); color:#1a1a1a; border-color:var(--gold); font-weight:600; }
+  main { display:grid; grid-template-columns: minmax(0,1fr) 420px; gap:12px; padding:12px 16px; height:calc(100vh - 58px); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; height:auto; } }
+  .left { display:flex; flex-direction:column; gap:10px; min-width:0; }
+  video { width:100%; max-height:70vh; background:#000; border-radius:8px; }
+  .now { background:var(--panel); border-radius:8px; padding:10px 14px; display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; }
+  .now .score { font-size:22px; font-weight:600; }
+  .keys { color:var(--muted); font-size:13px; }
+  kbd { background:var(--row); border:1px solid #33465f; border-radius:4px; padding:0 5px; font-family:inherit; }
+  .list { background:var(--panel); border-radius:8px; overflow:auto; }
+  .pt { display:grid; grid-template-columns: 38px 56px 1fr 74px; gap:6px; align-items:center; padding:5px 10px;
+        border-bottom:1px solid #223146; cursor:pointer; font-size:14px; }
+  .pt.cur { background:var(--cur); }
+  .pt .n { color:var(--muted); }
+  .pt .t { color:var(--muted); font-variant-numeric:tabular-nums; }
+  .pt .w { text-align:right; font-weight:600; }
+  .w.a { color:var(--a); } .w.b { color:var(--b); } .w.x { color:var(--x); }
+  .flag { grid-column: 2 / 5; color:var(--flag); font-size:12.5px; }
+  .srv { color:var(--gold); }
+  #status { color:var(--muted); font-size:13px; }
+  #pp { position:fixed; inset:0; background:rgba(5,10,18,.78); display:none; align-items:flex-start; justify-content:center;
+        overflow:auto; padding:24px 16px; z-index:10; }
+  #pp.open { display:flex; }
+  .ppbox { background:var(--panel); border-radius:10px; padding:16px 18px; max-width:1100px; width:100%; }
+  .ppbox h2 { margin:0 0 4px; font-size:18px; }
+  .ppnote { color:var(--muted); font-size:13px; margin:0 0 12px; }
+  .ppwarn { color:var(--flag); font-size:13px; margin:0 0 10px; }
+  .teams { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:14px; }
+  .team { background:var(--row); border-radius:8px; padding:10px 12px; }
+  .team h3 { margin:0 0 8px; font-size:15px; }
+  .team h3 .tn { color:var(--gold); }
+  .pcard { display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap; }
+  .pcard .imgs { display:flex; gap:4px; overflow-x:auto; max-width:100%; }
+  .pcard img { height:130px; border-radius:4px; cursor:zoom-in; }
+  .pcard img.big { height:300px; }
+  .pcard input { width:90px; background:var(--bg); color:var(--text); border:1px solid #33465f; border-radius:6px; padding:6px 8px; font:inherit; }
+  .ppfoot { display:flex; gap:10px; align-items:center; margin-top:12px; flex-wrap:wrap; }
+  #rp { display:none; background:var(--panel); border-radius:8px; padding:10px 14px; gap:8px 14px; flex-wrap:wrap; align-items:center; }
+  #rp.open { display:flex; }
+  #rp input[type=text] { width:320px; background:var(--row); color:var(--text); border:1px solid #33465f; border-radius:6px; padding:5px 7px; }
+  #rp .muted { color:var(--muted); font-size:13px; }
+  .rpm { color:var(--gold); margin-left:4px; }
+  #vwrap { position:relative; }
+  #zc { position:absolute; width:14px; height:14px; margin:-7px 0 0 -7px; border:2px solid var(--gold); border-radius:50%; display:none; pointer-events:none; }
+</style>
+</head>
+<body>
+<header>
+  <a id="home" href="/" style="display:none" title="Back to the app (library, new match, settings)">&larr; Library</a>
+  <h1 id="title">Match review</h1>
+  <label>Team 1 <input type="text" id="nA"></label>
+  <label>Team 2 <input type="text" id="nB"></label>
+  <label>Serves first <select id="fs"><option value="0">Team 1</option><option value="1">Team 2</option></select></label>
+  <label><input type="checkbox" id="mtb"> 3rd set = 10-pt tiebreak</label>
+  <button id="pbtn" style="display:none">Players</button>
+  <button class="primary" id="render">Render scored video</button>
+  <span id="status"></span>
+</header>
+<main>
+  <div class="left">
+    <div id="vwrap"><video id="v" controls preload="auto"></video><div id="zc"></div></div>
+    <div id="rp">
+      <b id="rptitle">Slo-mo replay</b>
+      <label class="muted">Caption <input type="text" id="rptext" placeholder="optional text"></label>
+      <label class="muted">Speed <select id="rpspeed"><option value="0.5">0.5×</option><option value="0.35" selected>0.35×</option><option value="0.25">0.25×</option><option value="0.2">0.2×</option></select></label>
+      <label class="muted">Zoom <select id="rpzoom"><option value="1">none</option><option value="1.5">1.5×</option><option value="2">2×</option><option value="3">3×</option></select></label>
+      <label class="muted">Sound <select id="rpaudio"><option value="slow">court sound, slowed</option><option value="mute">silent</option></select></label>
+      <button id="rpprev">Preview</button><button id="rpdel">Delete</button><button id="rpclose">Done</button>
+      <span class="muted" id="rpnote">Shift+click the video to set the zoom centre.</span>
+    </div>
+    <div class="now">
+      <div>Point <b id="curN">–</b></div>
+      <div class="score" id="curScore">–</div>
+      <div class="keys"><kbd>1</kbd>/<kbd>2</kbd> winner &amp; next · <kbd>X</kbd> not a point · <kbd>Backspace</kbd> clear ·
+        <kbd>←</kbd>/<kbd>→</kbd> prev/next point · <kbd>Space</kbd> play/pause · <kbd>R</kbd> replay point · <kbd>S</kbd> slo-mo start / end</div>
+    </div>
+  </div>
+  <div class="list" id="list"></div>
+</main>
+<div id="pp"><div class="ppbox">
+  <h2>Players</h2>
+  <p class="ppnote" id="ppfmt"></p>
+  <div id="ppflags"></div>
+  <div class="teams" id="ppteams"></div>
+  <div class="ppfoot">
+    <button id="ppswap">Swap Team 1 / Team 2</button>
+    <button class="primary" id="ppsave">Use these names</button>
+    <button id="ppclose">Close</button>
+    <span class="ppnote" style="margin:0">Type a name or initials per player; the team names become e.g. AB/CD. Click a picture to enlarge it.</span>
+  </div>
+</div></div>
+<script>
+let S = null, cur = 0;
+// page lives at "/" (review.py) or "/m/<id>/" (app.py): every request is relative to it
+const BASE = location.pathname.replace(/\/+$/, '');
+const v = document.getElementById('v');
+v.src = BASE + '/video';
+const fmt = s => { s = Math.max(0, s); const m = Math.floor(s / 60); return m + ':' + String(Math.floor(s % 60)).padStart(2, '0'); };
+
+async function load() {
+  S = await (await fetch(BASE + '/api/state')).json();
+  document.getElementById('title').textContent = 'Match ' + S.mid;
+  document.title = 'Review ' + S.mid;
+  if (S.app) document.getElementById('home').style.display = '';
+  if (S.warning) document.getElementById('status').textContent = '⚠ ' + S.warning;
+  document.getElementById('nA').value = S.data.names[0];
+  document.getElementById('nB').value = S.data.names[1];
+  document.getElementById('fs').value = S.data.first_server;
+  document.getElementById('mtb').checked = S.data.match_tb !== false;
+  draw();
+  if (S.players) {
+    document.getElementById('pbtn').style.display = '';
+    if (!S.data.player_names || new URLSearchParams(location.search).get('players')) openPlayers();  // first visit (or from the app's Players button)
+  }
+}
+function names() { return [document.getElementById('nA').value || 'Team 1', document.getElementById('nB').value || 'Team 2']; }
+
+function draw() {
+  const L = document.getElementById('list'); L.innerHTML = '';
+  const nm = names();
+  S.points.forEach((p, i) => {
+    const sc = S.scores[i]; const w = S.data.winners[String(i)];
+    const d = document.createElement('div'); d.className = 'pt' + (i === cur ? ' cur' : ''); d.id = 'pt' + i;
+    let lab = sc ? sc.label : '';
+    if (sc && w !== 'x' && lab) lab = (sc.server === 0 ? '<span class="srv">●</span> ' : '') + lab + (sc.server === 1 ? ' <span class="srv">●</span>' : '');
+    const wt = w === 0 ? nm[0] : w === 1 ? nm[1] : w === 'x' ? 'not a pt' : '';
+    d.innerHTML = `<span class="n">${i + 1}</span><span class="t">${fmt(p.off)}</span><span>${lab}</span>` +
+                  `<span class="w ${w === 0 ? 'a' : w === 1 ? 'b' : w === 'x' ? 'x' : ''}">${wt}</span>` +
+                  (sc && sc.flag ? `<span class="flag">⚠ ${sc.flag}</span>` : '');
+    if ((S.data.replays || []).some(r => r.point === i)) d.querySelector('.n').innerHTML += '<span class="rpm" title="slo-mo replay">🎬</span>';
+    d.onclick = () => go(i);
+    L.appendChild(d);
+  });
+  const sc = S.scores[cur];
+  document.getElementById('curN').textContent = (cur + 1) + ' / ' + S.points.length;
+  document.getElementById('curScore').textContent = sc ? sc.label : 'mark the earlier points first';
+}
+function go(i, play = true) {
+  cur = Math.max(0, Math.min(S.points.length - 1, i));
+  v.currentTime = S.points[cur].off + 0.05;
+  if (play) v.play();
+  draw();
+  document.getElementById('pt' + cur)?.scrollIntoView({ block: 'center' });
+}
+v.addEventListener('timeupdate', () => {
+  if (!S) return;
+  let i = S.points.length - 1;
+  while (i > 0 && S.points[i].off > v.currentTime + 0.01) i--;
+  if (i !== cur) { cur = i; draw(); document.getElementById('pt' + cur)?.scrollIntoView({ block: 'nearest' }); }
+});
+let chain = Promise.resolve();
+function mark(w) {
+  // marks are sent strictly in order, so a slow reply can never overwrite a newer score list
+  const i = cur;
+  if (w === null) delete S.data.winners[String(i)]; else S.data.winners[String(i)] = w;
+  if (w !== null) go(i + 1); else draw();
+  chain = chain.then(async () => {
+    const r = await fetch(BASE + '/api/winner', { method: 'POST', body: JSON.stringify({ i, w }) });
+    S.scores = (await r.json()).scores;
+    draw();
+  });
+}
+async function setup() {
+  const r = await fetch(BASE + '/api/setup', { method: 'POST', body: JSON.stringify({ names: names(),
+    first_server: Number(document.getElementById('fs').value), match_tb: document.getElementById('mtb').checked }) });
+  S.scores = (await r.json()).scores; S.data.names = names(); draw();
+}
+['nA', 'nB', 'fs', 'mtb'].forEach(id => document.getElementById(id).addEventListener('change', setup));
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (document.getElementById('pp').classList.contains('open')) { if (e.key === 'Escape') document.getElementById('ppclose').click(); return; }
+  if (e.key === '1') mark(0);
+  else if (e.key === '2') mark(1);
+  else if (e.key === 'x' || e.key === 'X') mark('x');
+  else if (e.key === 'Backspace') { e.preventDefault(); mark(null); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); go(cur + 1); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); go(cur - 1); }
+  else if (e.key === 'r' || e.key === 'R') go(cur);
+  else if (e.key === 's' || e.key === 'S') slomoKey();
+  else if (e.key === ' ') { e.preventDefault(); v.paused ? v.play() : v.pause(); }
+});
+document.getElementById('render').onclick = async () => {
+  await fetch(BASE + '/api/render', { method: 'POST', body: '{}' }); poll();
+};
+async function poll() {
+  const s = await (await fetch(BASE + '/api/state')).json();
+  document.getElementById('status').textContent = s.render;
+  if (s.render.startsWith('render')) setTimeout(poll, 2000);
+}
+
+// ---- optional Players step (only when players.json exists)
+let teamOrder = [0, 1];
+function openPlayers() {
+  const P = S.players; if (!P) return;
+  const pn = S.data.player_names || {};
+  teamOrder = S.data.team_order || [0, 1];
+  const fmtSel = S.data.format || P.format;
+  document.getElementById('ppfmt').innerHTML = `Detected: <b>${P.format}</b> (confidence ${Number(P.format_confidence).toFixed(2)}). ` +
+    `Format: <select id="ppformat"><option value="doubles">doubles</option><option value="singles">singles</option></select>`;
+  document.getElementById('ppformat').value = fmtSel;
+  const who = p => (pn[String(p)] || ('player ' + p));
+  const hms = s => Math.floor(s / 3600) + ':' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+  document.getElementById('ppflags').innerHTML = (P.flags || []).map(f =>
+    `<p class="ppwarn">⚠ From ${hms(f.from_s)} in the recording: ${f.note}` +
+    (f.teams ? ` Now ${f.teams.map(t => t.map(who).join(' + ')).join(' vs ')}.` : '') + `</p>`).join('');
+  const T = document.getElementById('ppteams'); T.innerHTML = '';
+  teamOrder.forEach((t, k) => {
+    const d = document.createElement('div'); d.className = 'team';
+    d.innerHTML = `<h3>Team ${k + 1} <span class="tn" id="tn${k}"></span></h3>`;
+    (P.teams[t] || []).forEach(pid => {
+      const pl = P.players.find(x => x.id === pid); if (!pl) return;
+      const c = document.createElement('div'); c.className = 'pcard';
+      c.innerHTML = `<input type="text" data-pid="${pid}" placeholder="initials" value="${(pn[String(pid)] || '').replace(/"/g, '&quot;')}">` +
+        `<div class="imgs">${pl.crops.map(u => `<img src="${BASE}/${u}" alt="player ${pid}">`).join('')}</div>`;
+      d.appendChild(c);
+    });
+    T.appendChild(d);
+  });
+  T.querySelectorAll('img').forEach(im => im.onclick = () => im.classList.toggle('big'));
+  T.querySelectorAll('input').forEach(inp => inp.addEventListener('input', previewTeams));
+  previewTeams();
+  document.getElementById('pp').classList.add('open');
+}
+function playerNames() {
+  const o = {}; document.querySelectorAll('#ppteams input').forEach(i => o[i.dataset.pid] = i.value.trim()); return o;
+}
+function previewTeams() {
+  const pn = playerNames();
+  teamOrder.forEach((t, k) => {
+    const n = (S.players.teams[t] || []).map(p => pn[String(p)]).filter(x => x).join('/');
+    document.getElementById('tn' + k).textContent = n ? '— ' + n : '';
+  });
+}
+document.getElementById('pbtn').onclick = openPlayers;
+document.getElementById('ppclose').onclick = () => document.getElementById('pp').classList.remove('open');
+document.getElementById('ppswap').onclick = () => {
+  S.data.player_names = playerNames(); S.data.team_order = [teamOrder[1], teamOrder[0]]; openPlayers();
+};
+document.getElementById('ppsave').onclick = async () => {
+  const r = await fetch(BASE + '/api/players', { method: 'POST', body: JSON.stringify({ player_names: playerNames(),
+    team_order: teamOrder, format: document.getElementById('ppformat').value }) });
+  const j = await r.json(); S.scores = j.scores; S.data = j.data;
+  document.getElementById('nA').value = S.data.names[0]; document.getElementById('nB').value = S.data.names[1];
+  document.getElementById('pp').classList.remove('open'); draw();
+};
+// ---- slow-motion replays (replay.py renders them; "Render scored video" inserts each after its point)
+let rpStart = null, rpK = null;
+const rawAt = vt => { const p = S.points[cur]; return p.s + (vt - p.off); };
+function slomoKey() {
+  if (rpStart === null) {
+    rpStart = rawAt(v.currentTime);
+    document.getElementById('status').textContent = 'slo-mo starts at ' + fmt(v.currentTime) + ': press S again where it should end';
+    return;
+  }
+  let t0 = rpStart, t1 = rawAt(v.currentTime); rpStart = null;
+  if (t1 < t0) [t0, t1] = [t1, t0];
+  if (t1 - t0 < 0.4) t1 = t0 + 2.0;
+  S.data.replays = S.data.replays || [];
+  S.data.replays.push({ point: cur, t0: +t0.toFixed(3), t1: +t1.toFixed(3), speed: 0.35, zoom: null, text: '', audio: 'slow' });
+  saveReplays(); openReplay(S.data.replays.length - 1);
+  document.getElementById('status').textContent = '';
+}
+function openReplay(k) {
+  rpK = k; const r = S.data.replays[k];
+  document.getElementById('rptitle').textContent = `Slo-mo after point ${r.point + 1} (${(r.t1 - r.t0).toFixed(1)} s)`;
+  document.getElementById('rptext').value = r.text || '';
+  document.getElementById('rpspeed').value = String(r.speed);
+  document.getElementById('rpzoom').value = r.zoom ? String(+(1920 / r.zoom[2]).toFixed(1)) : '1';
+  document.getElementById('rpaudio').value = r.audio || 'slow';
+  document.getElementById('rp').classList.add('open'); showZc();
+}
+function updReplay() {
+  const r = S.data.replays[rpK]; if (!r) return;
+  r.text = document.getElementById('rptext').value; r.speed = Number(document.getElementById('rpspeed').value);
+  r.audio = document.getElementById('rpaudio').value;
+  const z = Number(document.getElementById('rpzoom').value);
+  r.zoom = z > 1 ? [r.zoom ? r.zoom[0] : 960, r.zoom ? r.zoom[1] : 600, Math.round(1920 / z)] : null;
+  saveReplays(); showZc();
+}
+function showZc() {
+  const r = S.data.replays && S.data.replays[rpK], zc = document.getElementById('zc');
+  if (!r || !r.zoom || !document.getElementById('rp').classList.contains('open')) { zc.style.display = 'none'; return; }
+  zc.style.display = 'block'; zc.style.left = (r.zoom[0] / 1920 * v.clientWidth) + 'px'; zc.style.top = (r.zoom[1] / 1080 * v.clientHeight) + 'px';
+}
+function saveReplays() { draw(); fetch(BASE + '/api/replays', { method: 'POST', body: JSON.stringify({ replays: S.data.replays }) }); }
+['rptext', 'rpspeed', 'rpzoom', 'rpaudio'].forEach(id => document.getElementById(id).addEventListener('change', updReplay));
+v.addEventListener('click', e => {
+  if (!e.shiftKey || rpK === null || !document.getElementById('rp').classList.contains('open')) return;
+  e.preventDefault();
+  const b = v.getBoundingClientRect(), r = S.data.replays[rpK];
+  if (document.getElementById('rpzoom').value === '1') document.getElementById('rpzoom').value = '2';
+  const z = Number(document.getElementById('rpzoom').value);
+  r.zoom = [Math.round((e.clientX - b.left) / b.width * 1920), Math.round((e.clientY - b.top) / b.height * 1080), Math.round(1920 / z)];
+  updReplay();
+});
+document.getElementById('rpclose').onclick = () => { updReplay(); document.getElementById('rp').classList.remove('open'); showZc(); };
+document.getElementById('rpdel').onclick = () => { S.data.replays.splice(rpK, 1); rpK = null; saveReplays(); document.getElementById('rp').classList.remove('open'); showZc(); };
+document.getElementById('rpprev').onclick = async () => {
+  updReplay(); document.getElementById('rpnote').textContent = 'rendering preview…';
+  const j = await (await fetch(BASE + '/api/replay_preview', { method: 'POST', body: JSON.stringify({ k: rpK }) })).json();
+  document.getElementById('rpnote').textContent = j.url ? 'preview opened in a new tab' : ('preview failed: ' + j.error);
+  if (j.url) window.open(BASE + '/' + j.url + '?' + Date.now(), '_blank');
+};
+document.getElementById('list').addEventListener('dblclick', e => {
+  const row = e.target.closest('.pt'); if (!row) return;
+  const i = Number(row.id.slice(2)); const k = (S.data.replays || []).findIndex(r => r.point === i);
+  if (k >= 0) openReplay(k);
+});
+load();
+</script>
+</body>
+</html>

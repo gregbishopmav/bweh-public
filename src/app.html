@@ -1,0 +1,419 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tennis Editor</title>
+<style>
+  :root { --bg:#0f1622; --panel:#17212f; --row:#1d2a3b; --cur:#2b4366; --text:#e8eef6; --muted:#93a3b8; --line:#2a3a50;
+          --gold:#f5c828; --a:#4fa3ff; --ok:#3ecf8e; --warn:#ffb547; --bad:#ff5470; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 "Segoe UI", system-ui, sans-serif; }
+  a { color:var(--gold); }
+  header { position:sticky; top:0; z-index:5; display:flex; flex-wrap:wrap; gap:6px 4px; align-items:center; padding:8px 16px;
+           background:var(--panel); border-bottom:1px solid var(--line); }
+  header .brand { font-weight:700; font-size:17px; margin-right:14px; }
+  header .brand span { color:var(--gold); }
+  nav a { color:var(--muted); text-decoration:none; padding:6px 12px; border-radius:6px; }
+  nav a.on { color:var(--text); background:var(--row); }
+  nav a:hover { color:var(--text); }
+  #jobchip { margin-left:auto; font-size:13px; color:var(--muted); cursor:pointer; max-width:50%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #jobchip b { color:var(--gold); font-weight:600; }
+  main { padding:16px; max-width:1400px; margin:0 auto; }
+  h2 { font-size:20px; margin:4px 0 12px; }
+  h3 { font-size:16px; margin:0 0 6px; }
+  .muted { color:var(--muted); }
+  .small { font-size:13px; }
+  button, .btn { background:var(--row); color:var(--text); border:1px solid #33465f; border-radius:6px; padding:6px 12px; font:inherit;
+                 cursor:pointer; text-decoration:none; display:inline-block; }
+  button:hover, .btn:hover { border-color:#4a6286; }
+  button.primary, .btn.primary { background:var(--gold); color:#1a1a1a; border-color:var(--gold); font-weight:600; }
+  button:disabled, .btn.disabled { opacity:.45; cursor:default; pointer-events:none; }
+  button.link { background:none; border:none; color:var(--muted); padding:2px 4px; text-decoration:underline; }
+  input[type=text], input[type=number], select { background:var(--row); color:var(--text); border:1px solid #33465f; border-radius:6px;
+                 padding:7px 9px; font:inherit; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(340px, 1fr)); gap:14px; }
+  .card { background:var(--panel); border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }
+  .card .body { padding:10px 14px 12px; display:flex; flex-direction:column; gap:7px; flex:1; }
+  .thumb { aspect-ratio:16/9; background:#000 center/cover no-repeat; }
+  .thumb.sheet { background-size:400% auto; background-position:0 0; }
+  .chips { display:flex; flex-wrap:wrap; gap:5px; }
+  .chip { font-size:12px; padding:2px 8px; border-radius:20px; background:var(--row); color:var(--muted); }
+  .chip.ok { color:var(--ok); } .chip.warn { color:var(--warn); } .chip.bad { color:var(--bad); } .chip.gold { color:var(--gold); }
+  .actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:auto; padding-top:4px; }
+  .vids { font-size:13px; border-top:1px solid var(--line); padding-top:6px; }
+  .vids div { display:flex; gap:6px; align-items:center; padding:2px 0; }
+  .vids .nm { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .panel { background:var(--panel); border-radius:10px; padding:16px 18px; margin-bottom:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .field { margin:14px 0; }
+  .field > label.q { display:block; font-weight:600; margin-bottom:6px; }
+  .opts { display:flex; flex-wrap:wrap; gap:8px; }
+  .opt { background:var(--row); border:1px solid #33465f; border-radius:8px; padding:8px 12px; cursor:pointer; max-width:340px; }
+  .opt input { margin-right:6px; }
+  .opt.on { border-color:var(--gold); }
+  .opt .d { display:block; color:var(--muted); font-size:12.5px; margin-left:22px; }
+  .check { display:flex; gap:8px; align-items:flex-start; margin:8px 0; cursor:pointer; }
+  .check input { margin-top:4px; }
+  .check .d { display:block; color:var(--muted); font-size:12.5px; }
+  #inp { width:100%; font-size:16px; padding:10px 12px; }
+  #inpmsg { margin-top:8px; min-height:20px; }
+  #inpmsg.bad { color:var(--bad); }
+  .job { background:var(--panel); border-radius:10px; padding:12px 16px; margin-bottom:10px; }
+  .job .top { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
+  .job .ttl { font-weight:600; flex:1; min-width:200px; overflow:hidden; text-overflow:ellipsis; }
+  .badge { font-size:12px; font-weight:600; padding:2px 9px; border-radius:20px; background:var(--row); }
+  .badge.running { color:var(--gold); } .badge.done { color:var(--ok); } .badge.failed { color:var(--bad); }
+  .badge.queued, .badge.cancelled { color:var(--muted); } .badge.needs_start, .badge.interrupted { color:var(--warn); }
+  .step { margin:6px 0 2px; } .step b { color:var(--gold); font-weight:600; }
+  pre { background:#0a1019; border-radius:6px; padding:8px 10px; font:12px/1.4 Consolas, monospace; color:#b9c6d8;
+        max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-all; margin:8px 0 0; }
+  details summary { cursor:pointer; color:var(--muted); font-size:13px; margin-top:6px; }
+  .err { color:var(--bad); margin-top:4px; }
+  .spin { display:inline-block; width:10px; height:10px; border:2px solid var(--gold); border-right-color:transparent; border-radius:50%;
+          animation:sp 1s linear infinite; margin-right:6px; }
+  @keyframes sp { to { transform:rotate(360deg); } }
+  /* start check */
+  .sc { display:grid; grid-template-columns:minmax(0, 1.1fr) minmax(0, 1fr); gap:14px; align-items:start; }
+  @media (max-width: 1000px) { .sc { grid-template-columns:1fr; } }
+  .sc .player { position:sticky; top:60px; }
+  .sc video { width:100%; background:#000; border-radius:8px; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(190px, 1fr)); gap:8px; }
+  .tile { background:var(--panel); border-radius:8px; overflow:hidden; border:2px solid transparent; cursor:pointer; }
+  .tile.sel { border-color:var(--a); }
+  .tile.guess { border-color:var(--warn); }
+  .tile.first { border-color:var(--ok); }
+  .tile img { width:100%; aspect-ratio:16/9; display:block; background:#000; object-fit:cover; }
+  .tile .cap { padding:4px 7px 6px; font-size:12.5px; display:flex; flex-wrap:wrap; gap:2px 6px; align-items:center; }
+  .tile .cap .t { font-variant-numeric:tabular-nums; font-weight:600; }
+  .tile .tag { font-size:11px; padding:0 6px; border-radius:10px; background:var(--row); }
+  .tile button { width:100%; border-radius:0; border:none; border-top:1px solid var(--line); padding:5px; font-size:13px; }
+  .tile button:hover { background:var(--gold); color:#1a1a1a; }
+  .empty { color:var(--muted); padding:30px; text-align:center; background:var(--panel); border-radius:10px; }
+  .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:var(--cur); padding:10px 16px; border-radius:8px;
+           box-shadow:0 4px 20px rgba(0,0,0,.4); z-index:20; display:none; max-width:90vw; }
+  @media (max-width: 600px) { main { padding:10px 16px; } .grid { grid-template-columns:1fr; } #jobchip { max-width:100%; margin-left:0; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">🎾 Tennis <span>Editor</span></div>
+  <nav>
+    <a href="#/library" data-tab="library">Library</a>
+    <a href="#/new" data-tab="new">New match</a>
+    <a href="#/jobs" data-tab="jobs">Jobs</a>
+    <a href="#/settings" data-tab="settings">Settings</a>
+  </nav>
+  <div id="jobchip" onclick="location.hash='#/jobs'"></div>
+</header>
+<main id="main"></main>
+<div class="toast" id="toast"></div>
+<div id="ask" style="position:fixed;inset:0;background:rgba(5,10,18,.75);display:none;align-items:center;justify-content:center;z-index:30">
+  <div class="panel" style="max-width:480px;margin:16px"><p id="asktxt" style="margin-top:0"></p>
+  <div class="row" style="justify-content:flex-end"><button id="askno">Cancel</button><button class="primary" id="askyes">OK</button></div></div></div>
+<script>
+// ---------------------------------------------------------------- helpers
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const hms = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'); };
+const dur = s => s < 60 ? Math.round(s) + ' s' : s < 3600 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+async function api(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({ error: 'HTTP ' + r.status }));
+  if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
+  return j;
+}
+function ask(text) {
+  return new Promise(res => {
+    $('#asktxt').textContent = text; $('#ask').style.display = 'flex'; $('#askyes').focus();
+    const done = v => { $('#ask').style.display = 'none'; res(v); };
+    $('#askyes').onclick = () => done(true); $('#askno').onclick = () => done(false);
+  });
+}
+function toast(msg, ms = 3500) { const t = $('#toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', ms); }
+async function openFolder(mid, name, path) { try { await api('/api/open', { mid, name, path }); toast('Opened in File Explorer'); } catch (e) { toast('⚠ ' + e.message); } }
+const STATUS_TXT = { queued: 'Queued', running: 'Running', done: 'Done', failed: 'Failed', cancelled: 'Cancelled', needs_start: 'Pick the start', interrupted: 'Interrupted' };
+
+// ---------------------------------------------------------------- shared settings form (New match + Settings)
+const CUT_FIELDS = [
+  { k: 'show_faults', q: 'First-serve faults and lets', opts: [[false, 'Cut them', 'Keep second serves only (recommended)'], [true, 'Show them', 'Keep the fault before the second serve']] },
+  { k: 'start_new_game', q: 'Start of the first point of each game', opts: [['low', 'Low: a few bounces early', 'Include the server bouncing the ball before the serve (a moment to see who serves)'], ['high', 'High: at the toss', 'Start right at the serve toss']] },
+  { k: 'start_other', q: 'Start of every other point', opts: [['low', 'Low: a few bounces early', 'Include the bounces before the serve'], ['high', 'High: at the toss', 'Start right at the serve toss (recommended)']] },
+  { k: 'end', q: 'End of each point', opts: [['low', 'Low: wait longer', 'Almost never cuts a point short; some dead time after'], ['medium', 'Medium', 'Waits for the last ball to land (recommended)'], ['high', 'High: cut tight', 'Shortest video; may cut before the last ball lands']] },
+];
+const CHECKS = [
+  { k: 'confirm_start', q: 'Let me confirm the match start before the video is made', d: 'The app stops after finding the points so you can click the first real point (skips the warm-up). Recommended.' },
+  { k: 'delete_source', q: 'Delete the downloaded video after cutting', d: 'Saves disk (about 1 GB per hour of 1080p). Only the download or the app\'s own copy is deleted, never your files or GoPro chapters. It is downloaded again if a later render needs it.' },
+];
+const ADV = [
+  { k: 'use_ball', q: 'Ball tracking for point ends', d: 'Better end-of-point cuts (uses the graphics card, a few minutes per match).' },
+  { k: 'use_pose', q: 'Serve detection (body pose)', d: 'Finds the first point of each game and faults left inside a clip (graphics card).' },
+];
+function cutForm(s, prefix) {
+  let h = '';
+  for (const f of CUT_FIELDS) {
+    h += `<div class="field"><label class="q">${f.q}</label><div class="opts">` + f.opts.map(([v, t, d]) =>
+      `<label class="opt ${s[f.k] === v ? 'on' : ''}"><input type="radio" name="${prefix}${f.k}" value='${JSON.stringify(v)}' ${s[f.k] === v ? 'checked' : ''}>${t}<span class="d">${d}</span></label>`).join('') + '</div></div>';
+  }
+  for (const c of CHECKS) h += `<label class="check"><input type="checkbox" data-k="${c.k}" id="${prefix}${c.k}" ${s[c.k] ? 'checked' : ''}><span>${c.q}<span class="d">${c.d}</span></span></label>`;
+  h += `<details><summary>Advanced</summary>` + ADV.map(c => `<label class="check"><input type="checkbox" data-k="${c.k}" id="${prefix}${c.k}" ${s[c.k] ? 'checked' : ''}><span>${c.q}<span class="d">${c.d}</span></span></label>`).join('') + `</details>`;
+  return h;
+}
+function readCutForm(prefix) {
+  const o = {};
+  for (const f of CUT_FIELDS) { const r = document.querySelector(`input[name="${prefix}${f.k}"]:checked`); if (r) o[f.k] = JSON.parse(r.value); }
+  for (const c of [...CHECKS, ...ADV]) { const el = document.getElementById(prefix + c.k); if (el) o[c.k] = el.checked; }
+  return o;
+}
+function wireOpts(root) {
+  root.querySelectorAll('.opt input').forEach(i => i.addEventListener('change', () => {
+    root.querySelectorAll(`input[name="${i.name}"]`).forEach(x => x.closest('.opt').classList.toggle('on', x.checked));
+  }));
+}
+
+// ---------------------------------------------------------------- router
+let timer = null;
+function route() {
+  clearTimeout(timer);
+  const h = location.hash || '#/library';
+  const [, tab, arg] = h.match(/^#\/([a-z]+)\/?(.*)$/) || [, 'library', ''];
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('on', a.dataset.tab === tab));
+  ({ library: viewLibrary, new: viewNew, jobs: viewJobs, settings: viewSettings, start: viewStart }[tab] || viewLibrary)(decodeURIComponent(arg));
+}
+window.addEventListener('hashchange', route);
+
+// global job indicator, all tabs
+async function jobChip() {
+  try {
+    const { jobs } = await api('/api/jobs');
+    const run = jobs.find(j => j.status === 'running'); const q = jobs.filter(j => j.status === 'queued').length;
+    const ns = jobs.filter(j => j.status === 'needs_start').length;
+    $('#jobchip').innerHTML = run ? `<span class="spin"></span><b>${esc(run.mid || 'new match')}</b>: ${esc(run.step)} ${run.detail ? '· ' + esc(run.detail) : ''}${q ? ` · ${q} queued` : ''}`
+      : q ? `${q} job(s) queued` : ns ? `<b>${ns} match(es) waiting for you to pick the start</b>` : '';
+  } catch (e) { $('#jobchip').textContent = '⚠ app not reachable'; }
+}
+setInterval(jobChip, 3000);
+
+// ---------------------------------------------------------------- Library
+async function viewLibrary() {
+  const M = $('#main');
+  if (!M.querySelector('#lib')) M.innerHTML = `<div class="row" style="justify-content:space-between"><h2>Library</h2>
+    <div class="row"><span class="muted small" id="free"></span><a class="btn primary" href="#/new">+ New match</a></div></div><div id="lib" class="grid"></div>`;
+  let d;
+  try { d = await api('/api/library'); } catch (e) { M.querySelector('#lib').innerHTML = `<div class="empty">⚠ ${esc(e.message)}</div>`; return; }
+  $('#free').textContent = d.free_gb != null ? `${d.free_gb} GB free on disk` : '';
+  const L = M.querySelector('#lib');
+  if (!d.matches.length) { L.innerHTML = `<div class="empty">No matches yet. <a href="#/new">Add your first match</a>.</div>`; return; }
+  L.innerHTML = d.matches.map(card).join('');
+  if (d.matches.some(m => m.job)) timer = setTimeout(viewLibrary, 4000);
+}
+function card(m) {
+  const th = m.sheet ? `<div class="thumb sheet" style="background-image:url('/m/${m.mid}/sheet.jpg?${Math.round(m.mtime)}')"></div>`
+    : m.proxy && m.first_s != null ? `<div class="thumb" style="background-image:url('/m/${m.mid}/thumb?t=${(m.first_s + 1.5).toFixed(1)}')"></div>` : `<div class="thumb"></div>`;
+  const chips = [];
+  if (m.job) chips.push(`<span class="chip gold"><span class="spin"></span>${esc(m.job.status === 'queued' ? 'queued' : m.job.step)}</span>`);
+  if (m.needs_start) chips.push(`<span class="chip warn">Pick the match start</span>`);
+  if (m.points) chips.push(`<span class="chip">${m.points} points · ${m.play_min} min</span>`);
+  if (m.points) chips.push(m.scored ? `<span class="chip ${m.scored + m.not_points >= m.points ? 'ok' : 'gold'}">Scored ${m.scored + m.not_points}/${m.points}</span>` : `<span class="chip">Not scored</span>`);
+  if (m.players) chips.push(`<span class="chip ${m.players_named ? 'ok' : ''}">${m.players_named ? 'Players named' : 'Players found'}</span>`);
+  if (m.replays) chips.push(`<span class="chip">🎬 ${m.replays} replay${m.replays > 1 ? 's' : ''}</span>`);
+  if (m.stale) chips.push(`<span class="chip bad" title="The point list changed after the video was made">Video out of date</span>`);
+  if (m.videos.some(v => v.kind === 'scored')) chips.push(`<span class="chip ok">Scored video ✓</span>`);
+  const canReview = m.review_video && !m.stale;
+  const vids = m.videos.slice(0, 6).map(v => `<div><span class="nm" title="${esc(v.name)}">${v.kind === 'scored' ? '🏆 ' : '🎞 '}${esc(v.name)}</span>
+      <span class="muted">${v.mb >= 1000 ? (v.mb / 1000).toFixed(1) + ' GB' : v.mb + ' MB'}</span>
+      <a class="btn small" style="padding:1px 8px" href="/m/${m.mid}/file/${encodeURIComponent(v.name)}" target="_blank">Play</a>
+      <button class="small" style="padding:1px 8px" onclick="openFolder('${m.mid}','${esc(v.name)}')">Show</button></div>`).join('') +
+      (m.videos.length > 6 ? `<div class="muted">+ ${m.videos.length - 6} more in the folder</div>` : '');
+  return `<div class="card">${th}<div class="body">
+    <div><h3>${esc(m.title)}</h3><div class="muted small">Match ${esc(m.mid)}${m.names ? ' · ' + esc(m.names.join(' vs ')) : ''}${m.start ? ' · starts ' + hms(m.start) : ''}</div></div>
+    <div class="chips">${chips.join('')}</div>
+    <div class="actions">
+      <a class="btn primary ${canReview ? '' : 'disabled'}" href="/m/${m.mid}/">Review &amp; score</a>
+      ${m.players ? `<a class="btn ${canReview ? '' : 'disabled'}" href="/m/${m.mid}/?players=1">Players</a>` : ''}
+      <a class="btn ${m.points ? '' : 'disabled'}" href="#/start/${m.mid}">Match start</a>
+      ${m.stale ? `<button onclick="rerender('${m.mid}')">Make the video again</button>` : ''}
+      <button onclick="openFolder('${m.mid}')">Open folder</button>
+    </div>
+    ${vids ? `<div class="vids">${vids}</div>` : ''}
+  </div></div>`;
+}
+async function rerender(mid) {
+  try { await api('/api/rerender', { mid }); toast('Queued: the points video is being made again'); location.hash = '#/jobs'; } catch (e) { toast('⚠ ' + e.message); }
+}
+
+// ---------------------------------------------------------------- New match
+let inspectT = null, lastInfo = null;
+async function viewNew() {
+  const { settings } = await api('/api/settings');
+  $('#main').innerHTML = `<h2>New match</h2>
+  <div class="panel">
+    <label class="q" style="font-weight:600">YouTube link, GoPro chapter folder, or video file</label>
+    <div class="row" style="margin-top:6px"><input type="text" id="inp" placeholder="https://www.youtube.com/watch?v=…   or   a folder / video file on this PC" autocomplete="off"></div>
+    <div class="row" style="margin-top:8px"><button onclick="pickInto('folder')">📁 Choose folder…</button><button onclick="pickInto('file')">🎞 Choose video file…</button>
+      <span class="muted small">The window opens on this PC (it may appear behind the browser).</span></div>
+    <div id="inpmsg" class="muted"></div>
+    <div id="recs"></div>
+  </div>
+  <div class="panel"><h3>Cut settings</h3><div class="muted small">Your defaults from Settings; changes here apply to this match only.</div>${cutForm(settings, 'n_')}
+    <div class="row" style="margin-top:8px"><label class="muted small">Match id (optional) <input type="text" id="mid" style="width:150px" placeholder="automatic"></label></div>
+  </div>
+  <div class="row"><button class="primary" id="go" disabled onclick="startJob()">Start</button><span class="muted small" id="gomsg"></span></div>`;
+  wireOpts($('#main'));
+  $('#inp').addEventListener('input', () => { clearTimeout(inspectT); inspectT = setTimeout(inspect, 350); });
+  $('#inp').focus();
+}
+async function pickInto(what) {
+  $('#inpmsg').textContent = 'Waiting for the window on this PC…';
+  try { const { path } = await api('/api/pick', { what, initial: $('#inp').value }); if (path) { $('#inp').value = path; } } catch (e) { toast('⚠ ' + e.message); }
+  inspect();
+}
+async function inspect() {
+  const v = $('#inp').value.trim(); const msg = $('#inpmsg'); $('#recs').innerHTML = ''; $('#go').disabled = true; lastInfo = null;
+  if (!v) { msg.textContent = ''; return; }
+  msg.className = 'muted'; msg.textContent = 'Checking…';
+  try {
+    const r = await api('/api/inspect', { input: v }); lastInfo = r;
+    msg.className = r.ok ? 'muted' : 'bad'; msg.textContent = (r.ok ? '✓ ' : '⚠ ') + (r.message || '') + (r.mid ? `  →  match id ${r.mid}` : '');
+    if (r.ok && r.recordings && r.recordings.length > 1) {
+      $('#recs').innerHTML = `<div class="opts" style="margin-top:8px">` + r.recordings.map(x =>
+        `<label class="opt"><input type="radio" name="rec" value="${x.id}">Recording ${x.id}<span class="d">${x.chapters} chapter(s), ${x.gb} GB</span></label>`).join('') + '</div>';
+      wireOpts($('#recs'));
+      $('#recs').querySelectorAll('input').forEach(i => i.addEventListener('change', () => { $('#mid').value = i.value; $('#go').disabled = false; }));
+      return;
+    }
+    $('#go').disabled = !r.ok;
+  } catch (e) { msg.className = 'bad'; msg.textContent = '⚠ ' + e.message; }
+}
+async function startJob() {
+  $('#go').disabled = true;
+  try {
+    await api('/api/jobs', { input: $('#inp').value.trim(), mid: $('#mid').value.trim(), settings: readCutForm('n_') });
+    toast('Started. Progress is on the Jobs tab (you can close the browser; the job keeps running).');
+    location.hash = '#/jobs';
+  } catch (e) { $('#gomsg').textContent = '⚠ ' + e.message; $('#go').disabled = false; }
+}
+
+// ---------------------------------------------------------------- Jobs
+const openLogs = new Set(), closedLogs = new Set();
+async function viewJobs() {
+  const M = $('#main');
+  if (!M.querySelector('#jobs')) M.innerHTML = `<h2>Jobs</h2><p class="muted small">One heavy job runs at a time; the others wait. A crash (e.g. the graphics card busy) resumes by itself up to 4 times, keeping finished steps. Jobs keep running when the browser is closed, but stop if the app window is closed.</p><div id="jobs"></div>`;
+  let jobs;
+  try { jobs = (await api('/api/jobs')).jobs; } catch (e) { M.querySelector('#jobs').innerHTML = `<div class="empty">⚠ ${esc(e.message)}</div>`; return; }
+  const J = M.querySelector('#jobs');
+  if (!jobs.length) { J.innerHTML = `<div class="empty">No jobs yet. <a href="#/new">Add a match</a>.</div>`; return; }
+  J.querySelectorAll('details[data-id]').forEach(d => { const id = d.dataset.id; if (d.open) { openLogs.add(id); closedLogs.delete(id); } else { closedLogs.add(id); openLogs.delete(id); } });
+  J.innerHTML = jobs.map(jobCard).join('');
+  J.querySelectorAll('pre').forEach(p => p.scrollTop = p.scrollHeight);
+  if (jobs.some(j => j.status === 'running' || j.status === 'queued')) timer = setTimeout(viewJobs, 2000);
+}
+function jobCard(j) {
+  const s = j.settings || {};
+  const el = j.started ? dur(((j.ended || Date.now() / 1000) - j.started)) : '';
+  const what = j.start ? `from ${hms(j.start)}` : j.start === 0 ? 'find points' : '';
+  const kind = j.render ? 'cut + render' : 'find points (no video yet)';
+  const btn = [];
+  if (j.status === 'running' || j.status === 'queued') btn.push(`<button onclick="jobOp('${j.id}','cancel')">Cancel</button>`);
+  if (['failed', 'cancelled', 'interrupted'].includes(j.status)) btn.push(`<button class="primary" onclick="jobOp('${j.id}','retry')">${j.status === 'interrupted' ? 'Resume' : 'Try again'}</button>`);
+  if (j.status === 'needs_start' && j.mid) btn.push(`<a class="btn primary" href="#/start/${j.mid}">Pick the match start</a>`);
+  if (j.status === 'done' && j.mid && j.render) btn.push(`<a class="btn primary" href="/m/${j.mid}/">Review &amp; score</a>`);
+  if (j.mid && j.status !== 'queued') btn.push(`<button onclick="openFolder('${j.mid}')">Open folder</button>`);
+  if (!['running'].includes(j.status)) btn.push(`<button class="link" onclick="jobOp('${j.id}','remove')">remove</button>`);
+  const r = j.result || {};
+  const res = r.points ? `${r.points} points, ${r.play_min} min of play, ${r.faults} faults/lets cut${r.guess != null && j.start === 0 ? `, warm-up guess ${hms(r.guess)}` : ''}${r.video ? ` → ${esc(r.video)}` : ''}${r.exported ? ` (copied to ${esc(r.exported)})` : ''}` : '';
+  const log = (j.log_tail || []).concat(j.tool_tail && j.tool_tail.length ? ['--- tool output ---', ...j.tool_tail] : []);
+  return `<div class="job"><div class="top"><span class="badge ${j.status}">${j.status === 'running' ? '<span class="spin"></span>' : ''}${STATUS_TXT[j.status] || j.status}</span>
+    <span class="ttl" title="${esc(j.input)}">${esc(j.title || j.input)}</span><span class="muted small">${j.mid ? 'match ' + esc(j.mid) + ' · ' : ''}${kind}${what ? ' · ' + what : ''}${el ? ' · ' + el : ''}${j.attempt > 1 ? ' · attempt ' + j.attempt : ''}</span></div>
+    <div class="step">${j.status === 'running' ? '<b>' + esc(j.step) + '</b>' : esc(j.step)}${j.detail ? ' <span class="muted">· ' + esc(j.detail) + '</span>' : ''}</div>
+    ${res ? `<div class="small">${res}</div>` : ''}
+    ${j.error ? `<div class="err">⚠ ${esc(j.error)}</div>` : ''}
+    <div class="small muted">${esc(['faults ' + (s.show_faults ? 'shown' : 'cut'), 'new-game start ' + s.start_new_game, 'other starts ' + s.start_other, 'end ' + s.end, s.delete_source ? 'delete download' : ''].filter(x => x).join(' · '))}</div>
+    <div class="row" style="margin-top:8px">${btn.join('')}</div>
+    ${log.length ? `<details data-id="${j.id}" ${openLogs.has(j.id) || (j.status === 'running' && !closedLogs.has(j.id)) ? 'open' : ''}><summary>Log</summary><pre>${esc(log.join('\n'))}</pre></details>` : ''}
+  </div>`;
+}
+async function jobOp(id, op) { try { await api(`/api/jobs/${id}/${op}`, {}); } catch (e) { toast('⚠ ' + e.message); } viewJobs(); jobChip(); }
+
+// ---------------------------------------------------------------- Match start check
+async function viewStart(mid) {
+  const M = $('#main');
+  let d; try { d = await api('/api/start_check/' + encodeURIComponent(mid)); } catch (e) { M.innerHTML = `<div class="empty">⚠ ${esc(e.message)}</div>`; return; }
+  const near = (t) => d.candidates.reduce((b, c, i) => Math.abs(c.s - t) < Math.abs(d.candidates[b].s - t) ? i : b, 0);
+  const gi = d.guess && d.candidates.length ? near(d.guess) : -1;
+  const fi = d.first_now != null && d.candidates.length ? near(d.first_now) : -1;
+  M.innerHTML = `<div class="row" style="justify-content:space-between"><h2>Match start: ${esc(d.title)}</h2><a class="btn" href="#/library">← Library</a></div>
+  <div class="panel small">The warm-up is often detected as points. Click a picture to watch that moment on the left, then press
+    <b>Match starts here</b> on the first real point: everything before it is dropped and the points video is made
+    (finished steps are reused, so this is quick apart from the video encoding).
+    ${gi >= 0 ? `<br><span style="color:var(--warn)">Orange</span> = the app's own warm-up guess.` : ''}
+    ${fi >= 0 && d.start ? ` <span style="color:var(--ok)">Green</span> = the current start (${hms(d.start)}).` : ''}
+    ${d.scored ? `<div class="err">⚠ You have already scored ${d.scored} point(s) of this match. Changing the start changes the point list, so the marks may no longer line up.</div>` : ''}
+    ${!d.input ? `<div class="err">⚠ The app cannot tell where this match came from, so it cannot re-run it.</div>` : ''}
+  </div>
+  <div class="sc"><div class="player">
+      ${d.proxy ? `<video id="pv" src="/m/${mid}/proxy.mp4" controls preload="metadata"></video>` : `<img src="/m/${mid}/sheet.jpg" style="width:100%">`}
+      <div class="row" style="margin-top:8px"><span class="muted small" id="pvt"></span></div>
+      <div class="panel small" style="margin-top:8px"><div class="row">
+        <label>Or type the start time <input type="text" id="mst" style="width:100px" placeholder="h:mm:ss"></label>
+        <button onclick="useTyped('${mid}')">Use this time</button>
+        ${d.proxy ? `<button onclick="$('#mst').value=hmsFull($('#pv').currentTime)">← video position</button>` : ''}</div>
+        <div class="row" style="margin-top:8px"><button onclick="confirmStart('${mid}', 0)">Keep every point (no warm-up)</button>
+        ${d.needs_start && d.guess ? `<button onclick="confirmStart('${mid}', null)">Use the app's guess (${hms(d.guess)})</button>` : ''}</div>
+      </div>
+    </div>
+    <div><div class="muted small" style="margin-bottom:6px">${d.candidates.length} of ${d.total} detected points, in recording time</div><div class="tiles">
+      ${d.candidates.map((c, i) => `<div class="tile ${i === gi ? 'guess' : ''} ${i === fi && d.start ? 'first' : ''}" data-s="${c.s}" onclick="seekPv(this, ${c.s})">
+        <img loading="lazy" src="${d.proxy ? `/m/${mid}/thumb?t=${(c.s + 1.5).toFixed(1)}` : ''}" alt="">
+        <div class="cap"><span class="t">${hms(c.s)}</span><span class="muted">#${i + 1} · ${Math.round(c.e - c.s)} s</span>
+          ${i === gi ? '<span class="tag" style="color:var(--warn)">guess</span>' : ''}${i === fi && d.start ? '<span class="tag" style="color:var(--ok)">current</span>' : ''}</div>
+        <button onclick="event.stopPropagation(); confirmStart('${mid}', ${Math.max(0, c.s - 1).toFixed(1)}, '${hms(c.s)}')">Match starts here</button></div>`).join('')}
+    </div></div></div>`;
+  const pv = $('#pv'); if (pv) pv.addEventListener('timeupdate', () => $('#pvt').textContent = 'recording time ' + hmsFull(pv.currentTime));
+}
+const hmsFull = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 3600) + ':' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0'); };
+function seekPv(el, s) {
+  document.querySelectorAll('.tile.sel').forEach(t => t.classList.remove('sel')); el.classList.add('sel');
+  const pv = $('#pv'); if (pv) { pv.currentTime = Math.max(0, s); pv.play(); }
+}
+function useTyped(mid) {
+  const p = $('#mst').value.trim().split(':').map(Number);
+  if (!p.length || p.some(isNaN)) { toast('Type a time like 0:23:30'); return; }
+  const s = p.reduce((a, x) => a * 60 + x, 0); confirmStart(mid, s, hmsFull(s));
+}
+async function confirmStart(mid, s, label) {
+  const txt = s === null ? 'Use the app\'s warm-up guess and make the points video?' : s === 0 ? 'Keep every detected point and make the points video?' : `Match starts at ${label}: drop everything before it and make the points video?`;
+  if (!await ask(txt)) return;
+  try { await api('/api/start', { mid, start: s }); toast('Queued. Watch it on the Jobs tab.'); location.hash = '#/jobs'; } catch (e) { toast('⚠ ' + e.message); }
+}
+
+// ---------------------------------------------------------------- Settings
+async function viewSettings() {
+  const { settings: s, file } = await api('/api/settings');
+  $('#main').innerHTML = `<h2>Settings</h2>
+  <div class="panel"><h3>Default cut settings for new matches</h3>${cutForm(s, 's_')}</div>
+  <div class="panel"><h3>Files</h3>
+    <div class="field"><label class="q">Export folder (optional)</label>
+      <div class="muted small">Finished videos (points-only and scored) are also copied here. Leave empty to keep them only in the match folder (output\\&lt;id&gt;).</div>
+      <div class="row" style="margin-top:6px"><input type="text" id="s_export" style="flex:1;min-width:260px" value="${esc(s.export_dir)}">
+      <button onclick="pickExport()">📁 Choose…</button>${s.export_dir ? `<button onclick="openFolder(null,null,$('#s_export').value)">Open</button>` : ''}</div></div>
+  </div>
+  <div class="panel"><h3>App</h3>
+    <div class="row"><label>Port <input type="number" id="s_port" min="1024" max="65535" value="${s.port}" style="width:100px"></label>
+      <span class="muted small">Takes effect the next time the app starts (then the address is http://localhost:<i>port</i>/).</span></div>
+    <label class="check"><input type="checkbox" id="s_open" ${s.open_browser ? 'checked' : ''}><span>Open the browser when the app starts</span></label>
+  </div>
+  <div class="row"><button class="primary" onclick="saveSettings()">Save settings</button><span class="muted small">Saved in ${esc(file)}</span></div>`;
+  wireOpts($('#main'));
+}
+async function pickExport() { const { path } = await api('/api/pick', { what: 'dir', initial: $('#s_export').value }); if (path) $('#s_export').value = path; }
+async function saveSettings() {
+  const o = readCutForm('s_'); o.export_dir = $('#s_export').value.trim(); o.port = Number($('#s_port').value) || 8765; o.open_browser = $('#s_open').checked;
+  try { await api('/api/settings', o); toast('Settings saved'); } catch (e) { toast('⚠ ' + e.message); }
+}
+
+route(); jobChip();
+</script>
+</body>
+</html>

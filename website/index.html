@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bweh: turn a full tennis match into a points-only video</title>
+<meta name="description" content="Bweh is a free Windows app that cuts a recorded tennis match down to just the points, helps you score it, and adds a scoreboard for YouTube.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="index.html"><img src="favicon.svg" alt="" width="28" height="28">Bweh</a>
+    <nav>
+      <a href="#how">How it works</a>
+      <a href="#limits">Limits</a>
+      <a href="help.html">Help</a>
+      <a href="#download">Download</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+
+<section class="hero">
+  <div class="wrap">
+    <h1>Your whole tennis match, cut down to just the points.</h1>
+    <p class="lead">Bweh is a free Windows app. Give it the recording from one camera behind the court and it finds every point,
+      helps you score them, and makes a video with a scoreboard, ready for YouTube.</p>
+    <a class="button" href="#download">Download Bweh</a>
+    <p class="small">Free and open source · Windows 10 and 11</p>
+  </div>
+</section>
+
+<section class="alt" id="video">
+  <div class="wrap">
+    <!-- VIDEO: at launch, replace the text below with
+         <iframe src="https://www.youtube-nocookie.com/embed/VIDEO_ID" title="Bweh in 90 seconds" allowfullscreen></iframe>
+         and add class="live" to this div. -->
+    <div class="video live"><iframe src="https://www.youtube-nocookie.com/embed/WdB3SYBbwlI" title="Bweh. Just the Points. Free." allowfullscreen></iframe></div>
+  </div>
+</section>
+
+<section id="how">
+  <div class="wrap">
+    <h2>How it works</h2>
+    <div class="steps">
+      <div class="step">
+        <div class="shot">Screenshot: camera behind the court</div>
+        <h3>Record</h3>
+        <p>Put one camera on a tripod behind the baseline and record the whole match. Bweh takes a GoPro folder, a video file or a YouTube link.</p>
+      </div>
+      <div class="step">
+        <div class="shot">Screenshot: the Library while cutting</div>
+        <h3>Cut</h3>
+        <p>Bweh finds where the match starts after the warm-up, then finds every point and drops the time in between.</p>
+      </div>
+      <div class="step">
+        <div class="shot">Screenshot: the review window</div>
+        <h3>Score</h3>
+        <p>Bweh guesses who won each point. You check the ones it isn't sure about, one key press per point.</p>
+      </div>
+      <div class="step">
+        <div class="shot">Screenshot: finished video with scoreboard</div>
+        <h3>Share</h3>
+        <p>Bweh makes the finished video with a live scoreboard and opens YouTube with the title and description ready.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="alt">
+  <div class="wrap two">
+    <div>
+      <h2>What you need</h2>
+      <ul class="plain">
+        <li>A Windows 10 or 11 PC.</li>
+        <li>A camera on a tripod or fence hook behind one baseline that films the whole court. An action camera works well.</li>
+        <li>A graphics card is optional but makes a big difference. NVIDIA cards and AMD's newest cards get a one-time speed-up download.</li>
+        <li>Plenty of disk space: a full match recording is several gigabytes.</li>
+      </ul>
+    </div>
+    <div>
+      <h2>What you get</h2>
+      <ul class="plain">
+        <li>A points-only video, with the walking, ball-fetching and changeovers gone.</li>
+        <li>A scoreboard that follows the score, with break, set and match point tags.</li>
+        <li>Partner changes, bonus sets and match tiebreaks.</li>
+        <li>Slow-motion replays and text boxes, if you want them.</li>
+        <li>Everything runs on your PC. Nothing is uploaded unless you upload it.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section id="limits">
+  <div class="wrap">
+    <h2>Honest limits</h2>
+    <ul class="plain">
+      <li><strong>It takes a while.</strong> A two-hour recording takes about two hours to cut with a graphics card, and 10 to 14 hours on the processor alone. You can leave it running and come back.</li>
+      <li><strong>Perfectionists welcome, not required.</strong> Bweh's score guesses are right about 8 times in 10, and the odd clip starts a moment late or ends a moment early. Want it exact? Check the points it flags; each fix is a key press. Don't care? Skip to the finished video.</li>
+      <li><strong>One camera, one view.</strong> It's built for a fixed camera behind the court, not phone footage from the side or broadcast video.</li>
+      <li><strong>Busy venues are harder.</strong> When neighbouring courts are loud, Bweh follows the players instead of the sound. That's slower and the clip edges are a little less exact.</li>
+      <li><strong>Windows only, no support.</strong> It's a free hobby project. It isn't code-signed, so Windows will warn you the first time (see below).</li>
+    </ul>
+  </div>
+</section>
+
+<section class="alt" id="download">
+  <div class="wrap">
+    <div class="download-box">
+      <h2>Download</h2>
+      <!-- Version, size and the zip's direct link are read from GitHub's latest release by the script below;
+           without it, the links still go to the latest release page. -->
+      <p><span id="rel-info">The latest version, one zip</span> · <a id="rel-notes" href="https://github.com/gregbishopmav/bweh-public/releases/latest">what's new</a></p>
+      <a class="button" id="rel-zip" href="https://github.com/gregbishopmav/bweh-public/releases/latest">Download the zip</a>
+      <ol>
+        <li>Unzip it anywhere, for example your Documents folder. There's no installer.</li>
+        <li>Double-click <strong>Bweh.exe</strong>.</li>
+        <li>If Windows says "Windows protected your PC", click <strong>More info</strong>, then <strong>Run anyway</strong>. That appears because the app isn't code-signed.</li>
+        <li>If you have a graphics card, Bweh offers its speed-up download the first time it starts.</li>
+      </ol>
+      <p class="small">Updating: unzip the new version over the old one. Your matches and settings stay.</p>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    Bweh is free and open source under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL-3.0</a> licence.
+    · <a href="help.html">Help</a>
+    · <a href="https://github.com/gregbishopmav/bweh-public">Source code</a>
+    · <a href="https://github.com/gregbishopmav/bweh-public/blob/main/CHANGELOG.md">Changelog</a>
+  </div>
+</footer>
+
+<script>
+// Fill in the latest release's version, size and direct zip link (GitHub counts each download).
+fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
+  .then(r => r.ok ? r.json() : Promise.reject(r.status))
+  .then(rel => {
+    const zip = (rel.assets || []).find(a => a.name.toLowerCase().endsWith('.zip'));
+    if (!zip) return;
+    const gb = zip.size / 1e9;
+    document.getElementById('rel-info').textContent =
+      `${rel.name || rel.tag_name} · one zip, about ${gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(zip.size / 1e6) + ' MB'}`;
+    document.getElementById('rel-zip').href = zip.browser_download_url;
+    document.getElementById('rel-notes').href = rel.html_url;
+  })
+  .catch(() => {});
+</script>
+
+</body>
+</html>

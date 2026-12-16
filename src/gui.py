@@ -1,0 +1,9041 @@
+"""Tennis Editor desktop app: a normal Windows program (Qt / PySide6), no browser and no web server.
+
+    python gui.py                      (from src/, for development)
+    "Bweh.exe"                         (in the project folder, made by build_gui.ps1: runtime\\pythonw.exe src\\gui.py)
+
+Same features as the browser app (app.py + app.html + review.html), calling the same Python code directly:
+  Library       every match in output/<id>/: thumbnail, points, play time, scored count, videos (Play / Show), folder.
+  New match     (Library button, a dialog) YouTube link, GoPro folder or video file, default settings -> an autocut.py job.
+  Jobs          one heavy job at a time (queue), live step + log, crash -> resume (app.Jobs), cancel / try again.
+  Match start   a picture per detected point; click the first real point -> autocut --start S.
+  Review        own window per match: the points video, point list, keys 1 / 2 / X / Backspace / arrows / Space / R / S
+                / Enter (accept the suggested winner), live score (scoring.py via review.Match), flags, Players panel,
+                slo-mo replays (replay.py), Render scored video (scoreboard_overlay.py).
+  Settings      output/_app/settings.json (shared with the browser app).
+State and formats are unchanged: output/_app/{settings,jobs}.json, output/<id>/score.json, app_job.json.
+Back-end: app.py (library, jobs, inspect, start check, thumbnails) and review.Match (scores, edits, render) are
+imported as plain modules; nothing goes over HTTP.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parent
+ROOT = SRC.parent
+sys.path.insert(0, str(SRC))
+os.chdir(SRC)                                     # the pipeline scripts expect to run from src/
+
+try:
+    import PySide6  # noqa: F401
+except ImportError as _ex:                         # no console under pythonw: say it in a message box
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(None, f"Qt for Python (PySide6) is missing:\n{_ex}\n\nRun build_gui.ps1 again, or "
+                                     f"pip install PySide6-Essentials PySide6-Addons.", "Bweh", 0x10)
+    raise SystemExit(1)
+from PySide6.QtCore import (QObject, QStringListModel, QRunnable, QPoint, QRect, QSize, QSizeF, Qt, QThreadPool, QTimer, QUrl, Signal, QLockFile,
+                            QPointF, QRectF, QEvent)
+from PySide6.QtGui import (QDesktopServices, QTextDocument, QAction, QBrush, QColor, QFont, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap,
+                           QPalette, QShortcut)
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimediaWidgets import QGraphicsVideoItem, QVideoWidget
+from PySide6.QtWidgets import (QMenu, QCompleter, QSystemTrayIcon, QToolButton, QGraphicsItem, QGraphicsRectItem, QGraphicsTextItem, QGraphicsPixmapItem, QStyledItemDelegate, QStyleOptionViewItem, QTextBrowser, QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+                               QFileDialog, QFormLayout, QFrame, QGraphicsEllipseItem, QGraphicsScene, QGraphicsView,
+                               QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QTableWidget, QTableWidgetItem, QStackedWidget, QInputDialog, QLabel, QLineEdit, QListWidget,
+                               QLayout, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton,
+                               QScrollArea, QSizePolicy, QSpacerItem, QSlider, QSpinBox, QSplitter, QStyle, QTabWidget, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
+
+PORTABLE = (ROOT / "runtime" / "python.exe").exists()
+LOW_CONF = 0.65          # suggested winners below this confidence are highlighted for checking
+APP_NAME = "Bweh"
+
+
+def log_event(msg):
+    """One line per user action in gui.log, so a crash shows what led to it."""
+    try:
+        print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def setup_env():
+    """PATH for the pipeline: the bundled ffmpeg (portable build) first, then this Python, then the Windows PATH."""
+    import app
+    app.refresh_path()
+    parts = []
+    ff = ROOT / "ffmpeg" / "bin"
+    if ff.exists():
+        parts.append(str(ff))
+    parts.append(str(Path(sys.executable).parent))
+    os.environ["PATH"] = ";".join(parts + [os.environ.get("PATH", "")])
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    if PORTABLE:
+        os.environ["PYTHONNOUSERSITE"] = "1"      # the bundled runtime never mixes in packages from the PC
+        os.environ.pop("PYTHONPATH", None)
+        os.environ.pop("PYTHONHOME", None)
+    if os.name == "nt":
+        # the app runs under pythonw.exe (no console): without this every ffmpeg / ffprobe call made from the app
+        # (scored render, replay preview) would flash a black console window
+        orig = subprocess.Popen.__init__
+
+        def popen_init(self, *a, **kw):
+            if not kw.get("creationflags") and len(a) < 12:
+                kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+            orig(self, *a, **kw)
+        subprocess.Popen.__init__ = popen_init
+
+
+def console_python():
+    """python.exe next to the running interpreter (the GUI itself runs under pythonw.exe, which has no console)."""
+    p = Path(sys.executable)
+    q = p.with_name("python.exe")
+    return str(q if q.exists() else p)
+
+
+# ---------------------------------------------------------------- small helpers
+def hms(s, full=False):
+    s = max(0, int(round(s or 0)))
+    h, m, x = s // 3600, s % 3600 // 60, s % 60
+    return f"{h}:{m:02d}:{x:02d}" if (h or full) else f"{m}:{x:02d}"
+
+
+def dur(s):
+    return f"{round(s)} s" if s < 60 else f"{round(s / 60)} min" if s < 3600 else f"{s / 3600:.1f} h"
+
+
+def esc(s):
+    return str(s if s is not None else "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def open_path(p):
+    p = Path(p)
+    if not p.exists():
+        QMessageBox.warning(None, APP_NAME, f"Not found:\n{p}")
+        return
+    if p.is_file():
+        subprocess.Popen(["explorer", "/select,", str(p)])
+    else:
+        os.startfile(str(p))
+
+
+def play_file(p):
+    """Play a finished video in the PC's normal video player."""
+    try:
+        os.startfile(str(p))
+    except OSError as ex:
+        QMessageBox.warning(None, APP_NAME, f"Could not open {p}:\n{ex}")
+
+
+# ---------------------------------------------------------------- light / dark theme
+# The user 2026-12-01: a dark mode toggle at the top right. "system" follows Windows. Qt switches the widgets' own
+# colours; the colours written into the app's labels and style sheets go through th(), which swaps each light-theme
+# colour for its dark partner while the dark theme is on.
+DARK = {
+    "#5a6578": "#9ba7b9", "#7d8796": "#95a0b0", "#8a93a3": "#9aa3b2", "#9aa3b2": "#8a93a3", "#7d8fa6": "#9fb0c6",
+    "#1d2633": "#e6e9ef", "#3c4656": "#cdd4de",
+    "#c4314b": "#ff7085", "#b3261e": "#ff7a70", "#d32f2f": "#ff6b6b",
+    "#1f8f5a": "#4fc98e", "#2f9e5b": "#5fd394", "#2e7d32": "#6cc070",
+    "#8a6d00": "#e3bd4f", "#b36b00": "#f2a24a", "#c47f00": "#f0b03c", "#e08a00": "#f5a623", "#8a4b00": "#f0a060",
+    "#7a4a00": "#f0b070",
+    "#fff1d6": "#4a3a17", "#fff8e6": "#382f1c", "#ffe2b0": "#5c4519", "#fde8a6": "#51441a", "#f3cf9a": "#8a6a32",
+    "#f0d28a": "#8a7232", "#c8f0d8": "#1e4a32", "#e8f0fb": "#1f2c40",
+    "#fafbfc": "#23262d", "#f6f8fb": "#262a31", "#eef1f5": "#2c3038", "#dfe4ea": "#3a404a",
+    "#dde3ea": "#3a404a", "#cfd6df": "#4a515c", "#c8ced8": "#4f5763", "#b0b7c3": "#5d6573",
+    "#1f6fd1": "#5ea2f2", "#d1561f": "#f2804d", "#2e8540": "#5cc06e", "#8e44ad": "#c08ae0", "#00838f": "#3fc1cc",
+    "#c2185b": "#f06292", "#3e5f8f": "#8fb2e6", "#5b7fb0": "#8fb0dd", "#7d9cc7": "#9fbbe0",
+}
+_HEXRE = re.compile(r"#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
+_THEME = {"dark": False}
+
+
+def th(x):
+    """A colour, style sheet or rich text with its colours swapped for the dark theme (unchanged in light)."""
+    if _THEME["dark"] and isinstance(x, str) and "#" in x:
+        return _HEXRE.sub(lambda m: DARK.get(m.group(0).lower(), m.group(0)), x)
+    return x
+
+
+def apply_theme(mode):
+    """mode: "system" (follow Windows), "light" or "dark". Returns True when the dark theme is now on.
+    Dark = Qt's Fusion style with a dark palette: the Windows 11 style drew ticked boxes and radio buttons empty on
+    dark (2026-12-01). Light = the normal Windows look."""
+    qa = QApplication.instance()
+    hints = qa.styleHints()
+    if "base_style" not in _THEME:                # the normal Windows look, as the app started
+        _THEME["base_style"] = qa.style().name()
+        _THEME["base_pal"] = QPalette(qa.palette())
+    want = {"dark": Qt.ColorScheme.Dark, "light": Qt.ColorScheme.Light}.get(mode, Qt.ColorScheme.Unknown)
+    try:
+        hints.setColorScheme(want)
+    except AttributeError:                       # Qt before 6.8: no scheme switch
+        pass
+    dark = hints.colorScheme() == Qt.ColorScheme.Dark if mode == "system" else mode == "dark"
+    if MODERN:
+        qa.setStyle("Fusion")
+        qa.setPalette(_dark_palette() if dark else _light_palette())
+        qa.setStyleSheet(_modern_qss(dark))
+    elif dark:
+        qa.setStyle("Fusion")
+        qa.setPalette(_dark_palette())
+    else:
+        qa.setStyle(_THEME["base_style"])
+        bp = _THEME["base_pal"]
+        qa.setPalette(bp if bp.color(QPalette.Window).lightness() > 128 else qa.style().standardPalette())
+    _THEME["dark"] = dark
+    return dark
+
+
+# The modern look (the user 2026-12-02 "go ahead and try it"): rounded buttons and boxes, flat tabs, thin scroll
+# bars, a softly tinted window, on Fusion in both light and dark. MODERN = False puts back the previous look.
+# (Drop-down and number boxes keep Fusion's own drawing: a style sheet border there loses their arrows.)
+MODERN = True
+_LOOK = {
+    False: {"win": "#f3f5f8", "base": "#ffffff", "btn": "#ffffff", "btn_h": "#eef3fa", "btn_p": "#e1e9f5",
+            "bd": "#d3dae3", "bd_s": "#aeb7c4", "txt": "#1d2633", "mut": "#5a6578", "dis": "#9aa3b2",
+            "acc": "#1f6fd1", "acc_s": "#e3eefc", "hnd": "#c3cad4", "hnd_h": "#a3acb9", "tab": "#e7ebf0"},
+    True: {"win": "#1e2127", "base": "#17191e", "btn": "#2b2f37", "btn_h": "#343944", "btn_p": "#3c4250",
+           "bd": "#3a404a", "bd_s": "#566070", "txt": "#e6e9ef", "mut": "#9ba7b9", "dis": "#6b7380",
+           "acc": "#5ea2f2", "acc_s": "#23344d", "hnd": "#454c57", "hnd_h": "#5b6370", "tab": "#262a31"},
+}
+_QSS = """
+QPushButton {{ background:{btn}; color:{txt}; border:1px solid {bd}; border-radius:6px; padding:4px 12px; }}
+QPushButton:hover {{ background:{btn_h}; border-color:{bd_s}; }}
+QPushButton:pressed, QPushButton:checked {{ background:{btn_p}; }}
+QPushButton:default {{ border-color:{acc}; }}
+QPushButton:disabled {{ color:{dis}; background:{win}; border-color:{bd}; }}
+QPushButton:focus {{ border-color:{acc}; }}
+QToolButton {{ border-radius:6px; padding:2px 6px; }}
+QToolButton:hover {{ background:{btn_h}; }}
+QLineEdit, QPlainTextEdit, QTextEdit {{
+    background:{base}; color:{txt}; border:1px solid {bd}; border-radius:6px; padding:3px 6px; }}
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus {{ border-color:{acc}; }}
+QComboBox QAbstractItemView {{ background:{base}; border:1px solid {bd}; border-radius:6px;
+    selection-background-color:{acc_s}; selection-color:{txt}; outline:0; }}
+QGroupBox {{ border:1px solid {bd}; border-radius:8px; margin-top:12px; padding-top:6px; }}
+QGroupBox::title {{ subcontrol-origin:margin; left:10px; padding:0 4px; color:{mut}; font-weight:600; }}
+QTabWidget::pane {{ border:1px solid {bd}; border-radius:8px; top:-1px; background:{win}; }}
+QTabBar::tab {{ background:transparent; color:{mut}; padding:6px 14px; margin-right:2px;
+    border-top-left-radius:6px; border-top-right-radius:6px; border-bottom:2px solid transparent; }}
+QTabBar::tab:hover {{ background:{tab}; color:{txt}; }}
+QTabBar::tab:selected {{ color:{txt}; border-bottom:2px solid {acc}; font-weight:600; }}
+QTreeView, QListView, QTableView, QTreeWidget, QListWidget, QTableWidget {{ border:1px solid {bd}; border-radius:6px; }}
+QHeaderView::section {{ background:{win}; color:{mut}; border:none; border-bottom:1px solid {bd};
+    border-right:1px solid {bd}; padding:4px 6px; font-weight:600; }}
+QScrollArea {{ border:none; }}
+QScrollBar:vertical {{ background:transparent; width:11px; margin:2px; }}
+QScrollBar:horizontal {{ background:transparent; height:11px; margin:2px; }}
+QScrollBar::handle:vertical {{ background:{hnd}; border-radius:3px; min-height:28px; }}
+QScrollBar::handle:horizontal {{ background:{hnd}; border-radius:3px; min-width:28px; }}
+QScrollBar::handle:hover {{ background:{hnd_h}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width:0; height:0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background:transparent; }}
+QProgressBar {{ border:1px solid {bd}; border-radius:6px; background:{base}; text-align:center; color:{txt}; }}
+QProgressBar::chunk {{ background:{acc}; border-radius:5px; }}
+QMenu {{ background:{base}; border:1px solid {bd}; border-radius:8px; padding:4px; }}
+QMenu::item {{ padding:5px 18px; border-radius:5px; }}
+QMenu::item:selected {{ background:{acc_s}; color:{txt}; }}
+QToolTip {{ background:{base}; color:{txt}; border:1px solid {bd}; border-radius:6px; padding:5px; }}
+QStatusBar {{ background:{win}; color:{mut}; }}
+"""
+
+
+def _modern_qss(dark):
+    return _QSS.format(**_LOOK[bool(dark)])
+
+
+def _light_palette():
+    p = QPalette()
+    c = {QPalette.Window: "#f3f5f8", QPalette.WindowText: "#1d2633", QPalette.Base: "#ffffff",
+         QPalette.AlternateBase: "#f6f8fb", QPalette.ToolTipBase: "#ffffff", QPalette.ToolTipText: "#1d2633",
+         QPalette.Text: "#1d2633", QPalette.Button: "#ffffff", QPalette.ButtonText: "#1d2633",
+         QPalette.BrightText: "#c4314b", QPalette.Link: "#1f6fd1", QPalette.Highlight: "#2f74d0",
+         QPalette.HighlightedText: "#ffffff", QPalette.PlaceholderText: "#8a93a3", QPalette.Accent: "#1f6fd1",
+         QPalette.Light: "#ffffff", QPalette.Midlight: "#eef1f5", QPalette.Mid: "#c8ced8", QPalette.Dark: "#9aa3b2",
+         QPalette.Shadow: "#5a6578"}
+    for role, col in c.items():
+        p.setColor(role, QColor(col))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, QColor("#9aa3b2"))
+    return p
+
+
+def _dark_palette():
+    p = QPalette()
+    c = {QPalette.Window: "#202329", QPalette.WindowText: "#e6e9ef", QPalette.Base: "#181a1f",
+         QPalette.AlternateBase: "#23262d", QPalette.ToolTipBase: "#2c3038", QPalette.ToolTipText: "#e6e9ef",
+         QPalette.Text: "#e6e9ef", QPalette.Button: "#2c3038", QPalette.ButtonText: "#e6e9ef",
+         QPalette.BrightText: "#ff7085", QPalette.Link: "#5ea2f2", QPalette.Highlight: "#3d6fb6",
+         QPalette.HighlightedText: "#ffffff", QPalette.PlaceholderText: "#8a93a3", QPalette.Accent: "#3d7fd6",
+         QPalette.Light: "#3a3f48", QPalette.Midlight: "#30343c", QPalette.Mid: "#25282e", QPalette.Dark: "#15171b",
+         QPalette.Shadow: "#000000"}
+    for role, col in c.items():
+        p.setColor(role, QColor(col))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, QColor("#6b7380"))
+    return p
+
+
+def chip(text, color=None):
+    c = {"ok": "#1f8f5a", "warn": "#b36b00", "bad": "#c4314b", "gold": "#8a6d00", None: "#5a6578"}.get(color, color)
+    return f"<span style='color:{c}'>&#9679; {esc(text)}</span>"
+
+
+def tennis_icon():
+    """The app's window icon (tennis.ico = the Bweh mark in the portable build), else a drawn ball."""
+    if (ROOT / "tennis.ico").exists():               # the portable build's icon (build/make_icon.py)
+        return QIcon(str(ROOT / "tennis.ico"))
+    return ball_icon()
+
+
+def ball_icon():
+    """A tennis ball, always drawn (the server buttons: it must read as a ball, not the app's logo; the emoji draws as
+    a racket on Windows)."""
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(th("#d6f03c")))
+    p.setPen(QPen(QColor(th("#6b7a12")), 2))
+    p.drawEllipse(4, 4, 56, 56)
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(th("#ffffff")), 4))
+    p.drawArc(-22, 8, 48, 48, -60 * 16, 120 * 16)
+    p.drawArc(38, 8, 48, 48, 120 * 16, 120 * 16)
+    p.end()
+    return QIcon(pm)
+
+
+# ---------------------------------------------------------------- background work
+POOL = QThreadPool()
+POOL.setMaxThreadCount(4)
+_TASKS = set()
+
+
+class _Sig(QObject):
+    done = Signal(object)
+    fail = Signal(str)
+
+
+class _Task(QRunnable):
+    def __init__(self, fn, args):
+        super().__init__()
+        self.fn, self.args, self.sig = fn, args, _Sig()
+
+    def run(self):
+        try:
+            r = self.fn(*self.args)
+        except Exception as ex:  # noqa: BLE001  (shown to the user)
+            self.sig.fail.emit(str(ex) or repr(ex))
+        else:
+            self.sig.done.emit(r)
+
+
+_REMAKE = {}   # mid -> {"again": bool, "cbs": [(done, fail)]}: a points-video remake in progress
+
+
+def remake_video(win, mid, done=None, fail=None, reopens=True):
+    """Remake a match's points video from points.csv (after adding / removing / re-marking points), with a progress
+    window that stays up until it's done, so it's clear when the review can be opened again."""
+    # one remake per match at a time: two at once (closing the review after [ / ] AND adding a point) rendered the
+    # same segment twice and one failed renaming its temp file (3274). A second request waits for the first.
+    if mid in _REMAKE:
+        _REMAKE[mid]["again"] = True
+        _REMAKE[mid]["cbs"].append((done, fail))
+        return
+    _REMAKE[mid] = {"again": False, "cbs": [(done, fail)]}
+    from PySide6.QtWidgets import QProgressDialog
+    dlg = QProgressDialog(f"Saved. Making the points video for {mid} again (about a minute)...\n"
+                          + ("The review window reopens when it's done." if reopens else   # (the user 2026-12-02)
+                             "This goes away when it's done; then the review can be opened again."), None, 0, 0, win)
+    dlg.setWindowTitle(APP_NAME)
+    dlg.setMinimumDuration(0)
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+    win.raise_()
+
+    def ok(r):
+        st = _REMAKE.get(mid)
+        if st and st["again"]:                     # points.csv changed again while this one ran: once more
+            st["again"] = False
+            run_bg(win.app.render_points, mid, done=ok, fail=bad)
+            return
+        dlg.close()
+        for d, _ in (_REMAKE.pop(mid, None) or {"cbs": [(done, fail)]})["cbs"]:
+            if d:
+                d(r)
+
+    def bad(m):
+        dlg.close()
+        for _, f in (_REMAKE.pop(mid, None) or {"cbs": [(done, fail)]})["cbs"]:
+            if f:
+                f(m)
+    run_bg(win.app.render_points, mid, done=ok, fail=bad)
+
+
+def run_bg(fn, *args, done=None, fail=None):
+    """Run fn(*args) on a worker thread; done(result) / fail(message) run back on the GUI thread."""
+    t = _Task(fn, args)
+    t.setAutoDelete(False)
+    _TASKS.add(t)
+
+    def fin(*_):
+        _TASKS.discard(t)
+    if done:
+        t.sig.done.connect(done)
+    if fail:
+        t.sig.fail.connect(fail)
+    else:
+        t.sig.fail.connect(lambda m: QMessageBox.warning(None, APP_NAME, m))
+    t.sig.done.connect(fin)
+    t.sig.fail.connect(fin)
+    POOL.start(t)
+
+
+def jpeg_pixmap(b):
+    img = QImage.fromData(b, "JPG")
+    return QPixmap.fromImage(img)
+
+
+# ---------------------------------------------------------------- video player widget
+class VideoView(QGraphicsView):
+    clicked = Signal(float, float, object)       # x, y as fractions of the picture, keyboard modifiers
+    boxClicked = Signal()                         # the score box was clicked (-> scoreboard style)
+    overlayMoved = Signal(str, float, float, float)   # name, new x, y (fractions of the frame), size factor change
+    overlayDouble = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setScene(QGraphicsScene(self))
+        # the picture sits in a clipping frame so a tilted camera can be shown straightened (rotated + zoomed inside
+        # the frame) the way the finished video will look (straighten.py)
+        self.clip = QGraphicsRectItem(0, 0, 1920, 1080)
+        self.clip.setPen(QPen(Qt.NoPen))
+        self.clip.setFlag(QGraphicsItem.ItemClipsChildrenToShape, True)
+        self.scene().addItem(self.clip)
+        self.item = QGraphicsVideoItem(self.clip)
+        self.tilt = (0.0, 1.0)
+        self.marker = QGraphicsEllipseItem(-9, -9, 18, 18)
+        self.marker.setPen(QPen(QColor(th("#f5c828")), 3))
+        self.marker.setZValue(5)
+        self.marker.hide()
+        self.scene().addItem(self.marker)
+        # things drawn over the picture, same look and place as the scored video: the score box ("board"), the Bweh
+        # mark ("mark"), text boxes ("text:n"). Drag one to move it, drag its bottom-right corner to resize it (the
+        # user 2026-12-04); overlayMoved tells the review window, which keeps the placement for the render.
+        self.ovl = {}
+        self.setRenderHints(self.renderHints() | QPainter.SmoothPixmapTransform | QPainter.Antialiasing)
+        self.outline = QGraphicsRectItem()
+        self.outline.setPen(QPen(QColor("#f5c828"), 0, Qt.DashLine))
+        self.outline.setZValue(9)
+        self.outline.hide()
+        self.scene().addItem(self.outline)
+        self.grip = QGraphicsRectItem()
+        self.grip.setBrush(QBrush(QColor("#f5c828")))
+        self.grip.setPen(QPen(Qt.NoPen))
+        self.grip.setZValue(10)
+        self.grip.hide()
+        self.scene().addItem(self.grip)
+        self._odrag = None
+        self.viewport().setMouseTracking(True)
+        self.setBackgroundBrush(QBrush(Qt.black))
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(320, 180)
+        self.item.nativeSizeChanged.connect(self._native)
+        self.item.setSize(QSizeF(1920, 1080))
+        self._fit()
+
+    def frame_size(self):
+        sz = self.item.size()
+        return (sz.width(), sz.height()) if sz.height() > 0 else (1920.0, 1080.0)
+
+    TIPS = {"board": "Drag to move the scoreboard, drag its corner to resize it, click for the scoreboard style",
+            "mark": "Drag to move the Bweh mark, drag its corner to resize it"}
+
+    def set_overlay(self, name, pil_img, rect=None, z=4):
+        """Show PIL RGBA image pil_img as overlay `name` in rect (x, y, w, h in frame pixels), or hide it (None).
+        Passing rect only (pil_img = "keep") moves the one shown."""
+        it = self.ovl.get(name)
+        if pil_img is None:
+            if it is not None:
+                it.hide()
+            return
+        if it is None:
+            it = QGraphicsPixmapItem()
+            it.setTransformationMode(Qt.SmoothTransformation)
+            it.setZValue(z)
+            it.setToolTip(self.TIPS.get(name, "Text box: drag to move, drag its corner to resize, double-click to "
+                                                 "change the words"))
+            self.scene().addItem(it)
+            self.ovl[name] = it
+        if pil_img != "keep":
+            im = pil_img.convert("RGBA")
+            q = QImage(im.tobytes("raw", "RGBA"), im.width, im.height, im.width * 4, QImage.Format_RGBA8888).copy()
+            it.setPixmap(QPixmap.fromImage(q))
+        if rect is not None:
+            x, y, w, h = rect
+            pw = max(1, it.pixmap().width())
+            it.setScale(w / pw)
+            it.setPos(x, y)
+        it.show()
+
+    def set_box(self, pil_img, rect=None):
+        """The live score box (drawn at 2x) at rect, or hidden."""
+        if pil_img is None:
+            self.set_overlay("board", None)
+            return
+        if rect is None:
+            fw, fh = self.frame_size()
+            k = fh / 1080
+            rect = (40 * k, 36 * k, pil_img.width / 2 * k, pil_img.height / 2 * k)
+        self.set_overlay("board", pil_img, rect)
+
+    def _ovl_at(self, p):
+        """(name, item) of the topmost shown overlay under scene point p, else (None, None)."""
+        best = (None, None)
+        for name, it in self.ovl.items():
+            if it.isVisible() and it.sceneBoundingRect().contains(p):
+                if best[1] is None or it.zValue() >= best[1].zValue():
+                    best = (name, it)
+        return best
+
+    def _near_corner(self, it, p):
+        r = it.sceneBoundingRect()
+        tol = 14 / max(1e-6, self.transform().m11())
+        return abs(p.x() - r.right()) <= tol and abs(p.y() - r.bottom()) <= tol
+
+    def _show_outline(self, it):
+        if it is None:
+            self.outline.hide()
+            self.grip.hide()
+            return
+        r = it.sceneBoundingRect()
+        self.outline.setRect(r)
+        g = 10 / max(1e-6, self.transform().m11())
+        self.grip.setRect(r.right() - g, r.bottom() - g, g, g)
+        self.outline.show()
+        self.grip.show()
+
+    def _native(self, sz):
+        if sz.width() > 0:
+            self.item.setSize(sz)
+            self.clip.setRect(0, 0, sz.width(), sz.height())
+            self._apply_tilt()
+            self._fit()
+
+    def set_tilt(self, deg=0.0, zoom=1.0):
+        """Show the picture rotated by deg (clockwise, like ffmpeg's rotate) and zoomed, inside the frame."""
+        if (deg, zoom) != self.tilt:
+            self.tilt = (deg, zoom)
+            self._apply_tilt()
+
+    def _apply_tilt(self):
+        self.item.setTransformOriginPoint(self.item.boundingRect().center())
+        self.item.setRotation(self.tilt[0])
+        self.item.setScale(self.tilt[1])
+
+    def _fit(self):
+        r = self.item.boundingRect()
+        self.scene().setSceneRect(r)
+        self.fitInView(r, Qt.KeepAspectRatio)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._fit()
+
+    def set_marker(self, xf=None, yf=None):
+        if xf is None:
+            self.marker.hide()
+            return
+        r = self.item.boundingRect()
+        self.marker.setPos(self.item.mapToScene(QPointF(r.x() + xf * r.width(), r.y() + yf * r.height())))
+        self.marker.show()
+
+    def mousePressEvent(self, e):
+        p = self.mapToScene(e.position().toPoint())
+        name, it = self._ovl_at(p)
+        if it is not None and not e.modifiers() and e.button() == Qt.LeftButton:
+            self._odrag = {"name": name, "it": it, "p0": p, "pos0": it.pos(), "sc0": it.scale(),
+                           "w0": it.sceneBoundingRect().width(), "resize": self._near_corner(it, p), "moved": False}
+            return
+        q = self.item.mapFromScene(p)                 # picture coordinates, also when shown straightened
+        r = self.item.boundingRect()
+        if r.contains(q) and r.width() > 0:
+            self.clicked.emit((q.x() - r.x()) / r.width(), (q.y() - r.y()) / r.height(), e.modifiers())
+        super().mousePressEvent(e)
+
+
+def _vv_move(self, e):
+    p = self.mapToScene(e.position().toPoint())
+    d = self._odrag
+    if d is not None:
+        dx, dy = p.x() - d["p0"].x(), p.y() - d["p0"].y()
+        if not d["moved"] and max(abs(dx), abs(dy)) * self.transform().m11() < 3:
+            return
+        d["moved"] = True
+        it = d["it"]
+        fw, fh = self.frame_size()
+        if d["resize"]:
+            w = max(d["w0"] * 0.3, min(d["w0"] * 4, d["w0"] + dx, fw))
+            it.setScale(d["sc0"] * w / d["w0"])
+        else:
+            r = it.sceneBoundingRect()
+            x = min(max(0.0, d["pos0"].x() + dx), max(0.0, fw - r.width()))
+            y = min(max(0.0, d["pos0"].y() + dy), max(0.0, fh - r.height()))
+            it.setPos(x, y)
+        self._show_outline(it)
+        return
+    name, it = self._ovl_at(p)
+    self._show_outline(it)
+    self.viewport().setCursor(Qt.SizeFDiagCursor if it is not None and self._near_corner(it, p) else
+                              Qt.SizeAllCursor if it is not None else Qt.ArrowCursor)
+    QGraphicsView.mouseMoveEvent(self, e)
+
+
+def _vv_release(self, e):
+    d = self._odrag
+    if d is None:
+        return QGraphicsView.mouseReleaseEvent(self, e)
+    self._odrag = None
+    if not d["moved"]:
+        if d["name"] == "board":
+            self.boxClicked.emit()
+        return
+    it = d["it"]
+    fw, fh = self.frame_size()
+    self.overlayMoved.emit(d["name"], it.pos().x() / fw, it.pos().y() / fh, it.scale() / max(1e-9, d["sc0"]))
+
+
+def _vv_double(self, e):
+    name, it = self._ovl_at(self.mapToScene(e.position().toPoint()))
+    if it is not None:
+        self.overlayDouble.emit(name)
+        return
+    QGraphicsView.mouseDoubleClickEvent(self, e)
+
+
+def _vv_leave(self, e):
+    if self._odrag is None:
+        self._show_outline(None)
+    QGraphicsView.leaveEvent(self, e)
+
+
+VideoView.mouseMoveEvent = _vv_move
+VideoView.mouseReleaseEvent = _vv_release
+VideoView.mouseDoubleClickEvent = _vv_double
+VideoView.leaveEvent = _vv_leave
+
+
+class VideoPanel(QWidget):
+    """A video with play / pause, a position slider and a time label. position(): seconds."""
+    positionChanged = Signal(float)
+
+    def __init__(self, parent=None, time_fn=None):
+        super().__init__(parent)
+        self.time_fn = time_fn or (lambda s: hms(s))
+        self.view = VideoView(self)
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self.player.setVideoOutput(self.view.item)
+        self.btn = QPushButton()
+        self.btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.btn.setFocusPolicy(Qt.NoFocus)
+        self.btn.clicked.connect(self.toggle)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setFocusPolicy(Qt.NoFocus)
+        self.slider.sliderMoved.connect(lambda v: self.player.setPosition(v))
+        self.slider.sliderPressed.connect(lambda: self.player.setPosition(self.slider.value()))
+        self.tl = QLabel("0:00")
+        self.tl.setMinimumWidth(110)
+        self.vol = QSlider(Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setValue(80)
+        self.vol.setMaximumWidth(90)
+        self.vol.setFocusPolicy(Qt.NoFocus)
+        self.vol.valueChanged.connect(lambda v: self.audio.setVolume(v / 100))
+        self.audio.setVolume(0.8)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.btn)
+        row.addWidget(self.slider, 1)
+        row.addWidget(self.tl)
+        self.rate = 1.0
+        self.ratebtn = QPushButton("1×")
+        self.ratebtn.setFocusPolicy(Qt.NoFocus)
+        self.ratebtn.setFixedWidth(46)
+        self.ratebtn.setToolTip("Playback speed (click, or > faster / < slower): 1×, 1.5×, 2×. For long rallies where "
+                                "only the ending matters.")
+        self.ratebtn.clicked.connect(lambda: self.step_rate(1, wrap=True))
+        row.addWidget(self.ratebtn)
+        spk = QLabel("🔊")
+        spk.setToolTip("Volume")
+        self.spk = spk
+        row.addWidget(spk)
+        row.addWidget(self.vol)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.view, 1)
+        lay.addLayout(row)
+        self._pending = None
+        self._ap = None                         # levelled sound played beside the video (use_audio)
+        self._ap_seek = 0.0
+        self.player.playbackStateChanged.connect(self._ap_state)
+        self.player.durationChanged.connect(lambda d: self.slider.setRange(0, int(d)))
+        self.player.positionChanged.connect(self._pos)
+        self.player.playbackStateChanged.connect(self._state)
+        self.player.mediaStatusChanged.connect(self._status)
+        self.player.errorOccurred.connect(lambda e, s: self.tl.setText(th("video error: " + s)))
+
+    def load(self, path):
+        self._ap_detach()
+        self.player.setSource(QUrl.fromLocalFile(str(path)))
+        self.player.setPlaybackRate(self.rate)
+
+    def use_audio(self, path):
+        """Play this sound file in step with the video instead of the video's own sound (audio_boost.py: a very quiet
+        recording levelled louder). self.audio becomes the file's output, so volume / mute keep working."""
+        self._ap_detach()
+        out = QAudioOutput(self)
+        out.setVolume(self.audio.volume())
+        out.setMuted(self.audio.isMuted())
+        ap = QMediaPlayer(self)
+        ap.setAudioOutput(out)
+        ap.setSource(QUrl.fromLocalFile(str(path)))
+        ap.setPlaybackRate(self.rate)
+        self._own = self.audio
+        self._own.setMuted(True)
+        self.audio, self._ap = out, ap
+        ap.setPosition(self.player.position())
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            ap.play()
+        self.spk.setToolTip("Volume. This recording's sound is very quiet, so it plays levelled louder here (the "
+                            "video file is unchanged).")
+
+    def _ap_detach(self):
+        if self._ap is None:
+            return
+        self._ap.stop()
+        self._ap.setSource(QUrl())
+        self._own.setVolume(self.audio.volume())
+        self._own.setMuted(self.audio.isMuted())
+        self.audio, self._ap = self._own, None
+        self.spk.setToolTip("Volume")
+
+    def _ap_state(self, st):
+        if self._ap is None:
+            return
+        if st == QMediaPlayer.PlaybackState.PlayingState:
+            self._ap.setPosition(self.player.position())
+            self._ap.play()
+        elif st == QMediaPlayer.PlaybackState.PausedState:
+            self._ap.pause()
+        else:
+            self._ap.stop()
+
+    def _ap_sync(self, ms):
+        """Keep the sound within ~0.3 s of the picture (after seeks, and any drift); at most one re-seek a second, so
+        a sound that is still buffering is not seeked over and over."""
+        if self._ap is None or abs(self._ap.position() - ms) < 300 or time.time() - self._ap_seek < 1.0:
+            return
+        self._ap_seek = time.time()
+        self._ap.setPosition(ms)
+
+    RATES = (1.0, 1.5, 2.0)
+
+    def fast(self, on, rate=4.0):
+        """Preview cuts' fast middle: play at `rate`, sound off; off -> back to the chosen speed and sound."""
+        r = rate if on else self.rate
+        self.player.setPlaybackRate(r)
+        if self._ap is not None:
+            self._ap.setPlaybackRate(r)
+        if on:
+            self._was_muted = self.audio.isMuted()
+            self.audio.setMuted(True)
+        else:
+            self.audio.setMuted(getattr(self, "_was_muted", False))
+
+    def step_rate(self, d, wrap=False):
+        """Faster / slower playback (the user 2026-12-04). Keeps the speed for the next points until changed."""
+        i = self.RATES.index(self.rate) if self.rate in self.RATES else 0
+        i = (i + d) % len(self.RATES) if wrap else max(0, min(len(self.RATES) - 1, i + d))
+        self.rate = self.RATES[i]
+        self.player.setPlaybackRate(self.rate)
+        if self._ap is not None:
+            self._ap.setPlaybackRate(self.rate)
+        self.ratebtn.setText(f"{self.rate:g}×")
+        self.ratebtn.setStyleSheet("" if self.rate == 1.0 else "font-weight: bold; color: #e08a00;")
+        return self.rate
+
+    def _status(self, st):
+        if st in (QMediaPlayer.MediaStatus.LoadedMedia, QMediaPlayer.MediaStatus.BufferedMedia) and self._pending:
+            ms, play = self._pending
+            self._pending = None
+            if play:
+                self.player.setPosition(ms)
+                self.player.play()
+            else:
+                self._peek(ms)                     # first frame on screen, not black
+
+    def _peek(self, ms):
+        """Show the frame at ms without playing (the user 2026-12-02: the review opened on a black frame until Play).
+        The Windows player draws nothing before it has played: play a moment muted, then pause there."""
+        was = self.audio.isMuted()
+        self.audio.setMuted(True)
+        self.player.setPosition(ms)
+        self.player.play()
+
+        def back():
+            self.player.pause()
+            self.player.setPosition(ms)
+            self.audio.setMuted(was)
+        QTimer.singleShot(250, self, back)       # tied to the panel: never runs after its window is gone
+
+    def seek(self, sec, play=True):
+        ms = int(max(0.0, sec) * 1000)
+        if self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadingMedia, QMediaPlayer.MediaStatus.NoMedia):
+            self._pending = (ms, play)
+            return
+        self.player.setPosition(ms)
+        if play:
+            self.player.play()
+
+    def toggle(self):
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def position(self):
+        return self.player.position() / 1000.0
+
+    def _pos(self, ms):
+        if not self.slider.isSliderDown():
+            self.slider.setValue(ms)
+        self.tl.setText(th(self.time_fn(ms / 1000.0)))
+        self._ap_sync(ms)
+        self.positionChanged.emit(ms / 1000.0)
+
+    def _state(self, st):
+        icon = QStyle.SP_MediaPause if st == QMediaPlayer.PlaybackState.PlayingState else QStyle.SP_MediaPlay
+        self.btn.setIcon(self.style().standardIcon(icon))
+
+    def stop(self):
+        self._ap_detach()
+        self.player.stop()
+        self.player.setSource(QUrl())
+
+
+class RawTimeline(QWidget):
+    """The timeline under the review video (the user 2026-11-22: "you know where you are in the raw footage the whole
+    time"). Top strip: the whole thing; middle strip: a zoomed stretch (mouse wheel zooms); bottom strip (only when
+    there are text boxes): the text track. The cut points are blocks (number inside when there is room; current point
+    orange, added by hand green, marked points darker); the playhead is red. Click or drag the strips to seek.
+    Two views:
+    - raw (scoring): the whole recording, gaps and all;
+    - cut (Preview cuts, the user 2026-12-04): the video as it will be rendered, the kept clips end to end with the
+      slo-mo replays as blocks between them, so the timeline is the real length.
+    Overview zoom (the user 2026-12-04): drag across the top strip to zoom the middle strip to that stretch, mouse wheel
+    over it zooms around the pointer, double-click = back to following the playhead.
+    Clip handles (the user 2026-11-24): when a point is picked, the middle strip shows just that clip plus room on each
+    side; dragging its left / right edge moves the start / end (0.1 s steps, never into the neighbouring clips) and emits
+    edgeDragged(which, change) on release. Dragging anywhere else pans like a map (and follows again).
+    Text track: each text box is a bar; drag it to move, drag its right end to change how long it shows, double-click
+    to change the words, right-click to delete (textChanged / textEdit / textDelete)."""
+    seekRequested = Signal(float)
+    edgeDragged = Signal(str, float)        # "start" / "end", change in seconds (on release)
+    edgeMoving = Signal(float)              # the dragged edge's time, while dragging (to show that frame)
+    hovered = Signal(float, QPoint)         # time under the mouse and where (t < 0 = left the timeline), for a preview
+    textChanged = Signal(int, float, float)  # text box n moved / stretched: new raw start, new length (video seconds)
+    textEdit = Signal(int)
+    clipEdit = Signal()             # double-click on the clips strip: Preview cuts <-> the clip in the raw view
+    textDelete = Signal(int)
+    HANDLE_PX = 7                           # hit zone each side of a clip edge
+    TRACK_H = 13
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.points, self.added, self.marked, self.cur = [], set(), set(), -1
+        self.trouble, self.longs = {}, {}   # {point: "flag" | "check"}, {point: seconds after the last hit}
+        self.rdur, self.t, self.span = 1.0, 0.0, 180.0
+        self.focus = False                  # middle strip fixed on the current clip (not following the playhead)
+        self.view = None                    # middle strip fixed on a stretch picked on the overview (axis times)
+        self.zoomed = False                 # the user zoomed (wheel / overview): keep it from point to point
+        self.cut = None                     # cut view: {"pieces": [(k, s, e)], "reps": {k: seconds}}
+        self.texts = []                     # [(raw pieces [(s, e)], label)] for the text track
+        self._axis = None
+        self._edge = None                   # while dragging a handle: (which, s0, e0, new value, frozen window, u0)
+        self._sel = None                    # dragging a zoom range on the overview: (u0, u1)
+        self._tdrag = None                  # dragging a text bar
+        self._fix_height()
+        self.setMouseTracking(True)
+        self.setToolTip("Click or drag to go there; mouse wheel zooms the middle strip. Drag across the top strip to zoom "
+                        "to that stretch, double-click it to zoom out. B = a point starts here, D = the point ends here. "
+                        "Drag the orange clip's edges to trim it.")
+
+    # ---- data
+    def _fix_height(self):
+        h = 52 + (self.TRACK_H + 2 if self.texts else 0)
+        self.setMinimumHeight(h)
+        self.setMaximumHeight(h)
+
+    def set_data(self, points, added, marked, cur, dur=None):
+        self._axis = None
+        if cur != self.cur and 0 <= cur < len(points):
+            self.points = list(points)
+            blk = self._block(cur)
+            if self.view and blk and self.view[0] <= blk[0] and blk[1] <= self.view[1]:
+                pass                        # in the zoomed stretch: stay on it
+            elif self.view and self.zoomed:  # left the zoomed stretch: follow the playhead at that zoom
+                self.span = self.view[1] - self.view[0]
+                self.view = None
+            elif not self.zoomed:
+                self.focus = True           # a point was picked: show that clip, still
+            # zoomed by hand (the user 2026-12-04): keep that zoom from point to point, following the playhead
+        self.points, self.added, self.marked, self.cur = list(points), set(added), set(marked), cur
+        if dur:
+            self.rdur = max(dur, 1.0)
+        elif points:
+            self.rdur = max(self.rdur, points[-1][1] + 60.0)
+        self._axis = None
+        self.update()
+
+    def set_cut(self, cut):
+        """cut = {"pieces": [(k, s, e)], "reps": {k: seconds}} for the cut view (Preview cuts), None for the raw view."""
+        if cut != self.cut:
+            if (cut is None) != (self.cut is None):
+                self.view = None            # other time axis: a zoomed stretch means nothing there
+            self.cut = cut
+            self._axis = None
+            self.update()
+
+    def set_texts(self, texts):
+        """[(raw pieces [(s, e)], label)] = the text track (hidden when empty)."""
+        if texts != self.texts:
+            had = bool(self.texts)
+            self.texts = list(texts)
+            if had != bool(self.texts):
+                self._fix_height()
+            self.update()
+
+    def set_marks(self, trouble, longs):
+        """Trouble map (the user 2026-12-04): flagged points red and points to check amber on the whole-match strip;
+        clips that may run long get their part after the last racket hit striped in the middle strip."""
+        if trouble != self.trouble or longs != self.longs:
+            self.trouble, self.longs = dict(trouble), dict(longs)
+            self.update()
+
+    def set_pos(self, t):
+        self.t = t
+        if self.focus and self._edge is None:
+            a, b = self._win()
+            if not a <= self._u(t) <= b:      # played / jumped away from the clip: follow the playhead again
+                self.focus = False
+        self.update()
+
+    # ---- the time axis: raw seconds (raw view) or seconds of the rendered video (cut view)
+    def _ax(self):
+        """[(kind, k, u0, u1, s, e)]: every block on the axis; kind "pt" (s, e raw) or "rep" (slo-mo after point k)."""
+        if self._axis is not None:
+            return self._axis
+        out = []
+        if self.cut is None:
+            out = [("pt", k, s, e, s, e) for k, (s, e) in enumerate(self.points)]
+        else:
+            u = 0.0
+            for k, s, e in self.cut["pieces"]:
+                out.append(("pt", k, u, u + (e - s), s, e))
+                u += e - s
+                if self.cut["reps"].get(k):
+                    out.append(("rep", k, u, u + self.cut["reps"][k], e, e))
+                    u += self.cut["reps"][k]
+        self._axis = out
+        return out
+
+    def _dur(self):
+        if self.cut is None:
+            return self.rdur
+        ax = self._ax()
+        return max(1.0, ax[-1][3]) if ax else 1.0
+
+    def _u(self, t):
+        """Raw second -> axis time (cut view: a moment in a gap goes to the start of the next clip)."""
+        if self.cut is None:
+            return t
+        last = 0.0
+        for kind, k, u0, u1, s, e in self._ax():
+            if kind != "pt":
+                continue
+            if s <= t <= e:
+                return u0 + (t - s)
+            if t < s:
+                return u0
+            last = u1
+        return last
+
+    def _raw(self, u):
+        """Axis time -> raw second (cut view: inside a replay block = the end of its point)."""
+        if self.cut is None:
+            return u
+        ax = self._ax()
+        for kind, k, u0, u1, s, e in ax:
+            if u0 <= u < u1 or (kind == "pt" and u == u1):
+                return s + (u - u0) if kind == "pt" else e
+        pts = [x for x in ax if x[0] == "pt"]
+        return pts[-1][5] if pts and u > 0 else (pts[0][4] if pts else 0.0)
+
+    def _block(self, k):
+        """(u0, u1) of point k on the axis, or None (cut view: a dropped clip)."""
+        if self.cut is None:
+            return tuple(self.points[k]) if 0 <= k < len(self.points) else None
+        for kind, kk, u0, u1, s, e in self._ax():
+            if kind == "pt" and kk == k:
+                return u0, u1
+        return None
+
+    def _focus_win(self):
+        a, b = self._block(self.cur)
+        m = max(10.0, 0.25 * (b - a))
+        return max(0.0, a - m), b + m
+
+    def _win(self):
+        if self._edge is not None:
+            return self._edge[4]
+        if self.focus and self._block(self.cur):
+            return self._focus_win()
+        if self.view:
+            return self.view
+        dur = self._dur()
+        span = min(self.span, dur)
+        a = min(max(0.0, self._u(self.t) - span / 2), max(0.0, dur - span))
+        return a, a + span
+
+    def _x(self, u, a, b):
+        return (u - a) / max(1e-6, b - a) * self.width()
+
+    def _ov_h(self):
+        return 14
+
+    def _mid(self):
+        """(top, height) of the middle strip."""
+        return self._ov_h() + 4, 52 - self._ov_h() - 6
+
+    def _track_y(self):
+        return 52 + 1 if self.texts else None
+
+    def _text_us(self, n):
+        return [(self._u(s), self._u(e)) for s, e in self.texts[n][0]]
+
+    def _text_bars(self, a, b):
+        """[(n, x0, x1, label, axis pieces)] of the text bars: each text's pieces drawn on the axis."""
+        out = []
+        for n, (pieces, label) in enumerate(self.texts):
+            us = self._text_us(n)
+            if not us:
+                continue
+            u0, u1 = min(x for x, _ in us), max(y for _, y in us)
+            out.append((n, self._x(u0, a, b), self._x(u1, a, b), label, us))
+        return out
+
+    def _handle_at(self, pos):
+        """"start" / "end" when pos is on the current clip's edge in the middle strip, else None."""
+        y0, zh = self._mid()
+        if not y0 <= pos.y() <= y0 + zh or not self._block(self.cur):
+            return None
+        a, b = self._win()
+        s, e = self._block(self.cur)
+        dxs, dxe = abs(pos.x() - self._x(s, a, b)), abs(pos.x() - self._x(e, a, b))
+        if min(dxs, dxe) > self.HANDLE_PX:
+            return None
+        return "start" if dxs < dxe or (dxs == dxe and pos.x() >= self._x(s, a, b)) else "end"
+
+    def _edge_limits(self, which):
+        """Where the dragged edge may go (raw seconds): at least 1 s of clip, never into a neighbouring clip."""
+        i, (s, e) = self.cur, self.points[self.cur]
+        if which == "start":
+            lo = self.points[i - 1][1] + 0.05 if i > 0 else 0.0
+            return min(lo, s), e - 1.0
+        hi = self.points[i + 1][0] - 0.05 if i + 1 < len(self.points) else self.rdur
+        return s + 1.0, max(hi, e)
+
+    # ---- drawing
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        w, h = self.width(), self.height()
+        oh = self._ov_h()
+        dur = self._dur()
+        ax = self._ax()
+        p.fillRect(0, 0, w, h, QColor(th("#eef1f5")))
+        # overview: the whole match (raw) / the whole video (cut)
+        p.fillRect(0, 0, w, oh, QColor(th("#dfe4ea")))
+        for kind, k, u0, u1, s, e in ax:
+            x0, x1 = u0 / dur * w, u1 / dur * w
+            if kind == "rep":
+                p.fillRect(QRect(int(x0), 2, max(1, int(x1 - x0)), oh - 4), QColor(th("#8e44ad")))
+                continue
+            tr = self.trouble.get(k)
+            col = ("#e08a00" if k == self.cur else "#d32f2f" if tr == "flag" else "#f0b400" if tr == "check" else
+                   "#2f9e5b" if k in self.added else "#5b7fb0")
+            wd = max(1 if not tr else 3, int(x1 - x0))
+            if self.cut is not None:
+                wd = max(1, int(x1) - int(x0) - 1)        # end to end: a hairline between clips
+            p.fillRect(QRect(int(x0), 2, wd, oh - 4), QColor(th(col)))
+        a, b = self._win()
+        if self.view and not self.focus and self._edge is None:
+            p.fillRect(QRect(int(a / dur * w), 0, max(2, int((b - a) / dur * w)), oh), QColor(31, 111, 209, 50))
+        p.setPen(QPen(QColor(th("#1d2633")), 1))
+        p.drawRect(QRect(int(a / dur * w), 0, max(2, int((b - a) / dur * w)), oh - 1))
+        if self._sel:
+            u0, u1 = sorted(self._sel)
+            p.fillRect(QRect(int(u0 / dur * w), 0, max(2, int((u1 - u0) / dur * w)), oh), QColor(224, 138, 0, 110))
+        # middle strip
+        y0, zh = self._mid()
+        p.fillRect(0, y0, w, zh, QColor(th("#fafbfc")))
+        f = QFont(self.font()); f.setPointSize(8); p.setFont(f)
+        for kind, k, u0, u1, s, e in ax:
+            if u1 < a or u0 > b:
+                continue
+            x0, x1 = self._x(u0, a, b), self._x(u1, a, b)
+            if kind == "rep":
+                r = QRect(int(x0), y0 + 2, max(2, int(x1 - x0) - 1), zh - 4)
+                p.fillRect(r, QColor(th("#8e44ad")))
+                p.fillRect(r, QBrush(QColor(255, 255, 255, 90), Qt.Dense6Pattern))
+                if r.width() > 34:
+                    p.setPen(QColor("white"))
+                    p.drawText(r, Qt.AlignCenter, "slo-mo")
+                continue
+            col = ("#f3cf9a" if k == self.cur and self._edge is not None else    # dragging: the old extent, faint
+                   "#e08a00" if k == self.cur else "#2f9e5b" if k in self.added else
+                   "#3e5f8f" if k in self.marked else "#7d9cc7")
+            r = QRect(int(x0), y0 + 2, max(2, int(x1 - x0) - (1 if self.cut is not None else 0)), zh - 4)
+            p.fillRect(r, QColor(th(col)))
+            if k in self.longs and k != self.cur:     # maybe long: the stretch after the last racket hit, striped
+                xl = self._x(u1 - self.longs[k], a, b)
+                tr_ = QRect(int(xl), y0 + 2, max(3, int(x1 - xl)), zh - 4)
+                p.fillRect(tr_, QColor(th("#8e44ad")))
+                p.fillRect(tr_, QBrush(QColor(255, 255, 255, 110), Qt.BDiagPattern))
+            if r.width() > 18:
+                p.setPen(QColor("white"))
+                p.drawText(r, Qt.AlignCenter, str(k + 1))
+        blk = self._block(self.cur)
+        if blk:                                       # drag handles on the current clip's edges
+            s, e = blk
+            if self._edge is not None:
+                which, s0, e0, v, _, u0 = self._edge
+                if which == "start":
+                    s = u0 + (v - s0)
+                else:
+                    e = u0 + (v - e0)
+                xs, xe = self._x(s, a, b), self._x(e, a, b)    # the clip as it will be
+                p.fillRect(QRect(int(xs), y0 + 2, max(2, int(xe - xs)), zh - 4), QColor(th("#e08a00")))
+            for which, tt in (("start", s), ("end", e)):
+                if a <= tt <= b:
+                    x = int(self._x(tt, a, b))
+                    hx = x if which == "start" else x - 4
+                    p.fillRect(QRect(hx, y0, 4, zh), QColor(th("#7a4a00")))
+                    p.fillRect(QRect(hx + 1, y0 + zh // 2 - 4, 2, 8), QColor("white"))
+            if self._edge is not None:
+                which, s0, e0, v, _, u0 = self._edge
+                d = v - (s0 if which == "start" else e0)
+                txt = f"{which} {d:+.1f} s  ({hms(int(v))}.{int(round(v * 10)) % 10})"
+                fm = p.fontMetrics()
+                tw, th_ = fm.horizontalAdvance(txt) + 8, fm.height() + 2
+                x = int(self._x(u0 + d, a, b))
+                bx = min(max(0, x - tw // 2), max(0, w - tw))
+                br = QRect(bx, y0 + (zh - th_) // 2, tw, th_)
+                p.fillRect(br, QColor(29, 38, 51, 225))
+                p.setPen(QColor("white"))
+                p.drawText(br, Qt.AlignCenter, txt)
+        # time ticks every 30 s (every 5 min when zoomed far out)
+        p.setPen(QPen(QColor(th("#9aa3b2")), 1))
+        step = 30 if b - a <= 1800 else 300
+        t0 = (int(a) // step + 1) * step
+        for tt in range(t0, int(b), step):
+            x = int(self._x(tt, a, b))
+            p.drawLine(x, y0 + zh - 4, x, y0 + zh)
+        # text track
+        ty = self._track_y()
+        if ty is not None:
+            p.fillRect(0, ty, w, self.TRACK_H, QColor(th("#e6e9ee")))
+            for n, x0, x1, label, us in self._text_bars(a, b):
+                if self._tdrag and self._tdrag[0] == n:      # being dragged: drawn where it will go
+                    _, _, _, _, _, nu, nl = self._tdrag
+                    us = [(nu, nu + nl)]
+                    x0, x1 = self._x(nu, a, b), self._x(nu + nl, a, b)
+                for u0, u1 in us:
+                    r = QRect(int(self._x(u0, a, b)), ty + 1, max(3, int(self._x(u1, a, b) - self._x(u0, a, b))),
+                              self.TRACK_H - 2)
+                    p.fillRect(r, QColor(th("#2e8540")))
+                r = QRect(int(x0), ty + 1, max(3, int(x1 - x0)), self.TRACK_H - 2)
+                if r.width() > 24:
+                    p.setPen(QColor("white"))
+                    p.drawText(r.adjusted(3, 0, -3, 0), Qt.AlignVCenter | Qt.AlignLeft,
+                               p.fontMetrics().elidedText("T " + label, Qt.ElideRight, max(1, r.width() - 6)))
+                p.fillRect(QRect(int(x1) - 3, ty + 1, 3, self.TRACK_H - 2), QColor(th("#1b5e2a")))
+        # playhead
+        pin = getattr(self, "_pin_t", None)
+        if self._edge is not None and pin is not None:        # dragging an edge: where the video was paused, dashed
+            p.setPen(QPen(QColor(th("#d32f2f")), 2, Qt.DashLine))
+            xp = int(self._x(self._u(pin), a, b))
+            p.drawLine(xp, y0, xp, y0 + zh)
+        p.setPen(QPen(QColor(th("#d32f2f")), 2))
+        uu = self._u(self.t)
+        x = int(self._x(uu, a, b))
+        p.drawLine(x, y0, x, y0 + zh + (self.TRACK_H + 3 if ty is not None else 0))
+        x = int(uu / dur * w)
+        p.drawLine(x, 0, x, oh)
+        p.end()
+
+    # ---- mouse
+    def _u_at(self, pos):
+        w = max(1, self.width())
+        if pos.y() <= self._ov_h():
+            return max(0.0, min(self._dur(), pos.x() / w * self._dur()))
+        a, b = self._win()
+        return a + pos.x() / w * (b - a)
+
+    def _t_at(self, pos):
+        return self._raw(self._u_at(pos))
+
+    def _text_at(self, pos):
+        """(n, "move" | "end") for a text bar under pos, else None."""
+        ty = self._track_y()
+        if ty is None or not ty <= pos.y() <= ty + self.TRACK_H:
+            return None
+        a, b = self._win()
+        for n, x0, x1, label, us in reversed(self._text_bars(a, b)):
+            if abs(pos.x() - x1) <= 5:
+                return n, "end"
+            if x0 <= pos.x() <= x1:
+                return n, "move"
+        return None
+
+    def mousePressEvent(self, ev):
+        self.hovered.emit(-1.0, QPoint())             # no preview while dragging: the video itself follows
+        pos = ev.position().toPoint()
+        self._ignore_release = ev.button() != Qt.LeftButton
+        if self._ignore_release:            # right / middle button: only the text bar menu, never a seek
+            hit = self._text_at(pos)
+            if hit and ev.button() == Qt.RightButton:
+                self.textDelete.emit(hit[0])
+            return
+        hit = self._text_at(pos)
+        if hit and ev.button() == Qt.LeftButton:
+            n, what = hit
+            us = self._text_us(n)
+            u0 = us[0][0]
+            length = sum(e - s for s, e in self.texts[n][0])
+            self._tdrag = (n, what, self._u_at(pos), u0, length, u0, length)
+            return
+        h = self._handle_at(pos) if ev.button() == Qt.LeftButton else None
+        if h:                                       # grab the current clip's edge
+            s0, e0 = self.points[self.cur]
+            bs, be = self._block(self.cur)
+            self._edge = (h, s0, e0, s0 if h == "start" else e0, self._win(), bs if h == "start" else be)
+            # where the video was paused stays marked while dragging (the video itself follows the edge), and the
+            # edge snaps to it: pause on the moment, then drag the edge to it (the user 2026-12-09)
+            self._pin_t = self.t
+            self._drag_ov, self._dragged = False, True
+            self.update()
+            return
+        self._drag_ov = pos.y() <= self._ov_h()
+        self._drag_win = self._win()
+        self._drag_x = ev.position().x()
+        self._cur_at_press = self._u(self.t)
+        self._drag_u = self._u_at(pos)
+        self._dragged = False
+        self._sel = None
+
+    def mouseMoveEvent(self, ev):
+        pos = ev.position().toPoint()
+        if self._tdrag is not None:
+            n, what, up, u0, ln, _, _ = self._tdrag
+            d = self._u_at(pos) - up
+            if what == "move":
+                nu, nl = max(0.0, min(self._dur() - 0.5, u0 + d)), ln
+            else:
+                nu, nl = u0, max(0.5, round((ln + d) * 10) / 10)
+            self._tdrag = (n, what, up, u0, ln, nu, nl)
+            self.setCursor(Qt.SizeHorCursor if what == "end" else Qt.ClosedHandCursor)
+            self.update()
+            return
+        if self._edge is not None:
+            which, s0, e0, _, (a, b), ue0 = self._edge
+            t0 = s0 if which == "start" else e0
+            t = t0 + (a + pos.x() / max(1, self.width()) * (b - a) - ue0)
+            pin = getattr(self, "_pin_t", None)
+            if pin is not None:
+                up = self._u(pin)
+                if abs(ue0 + (t - t0) - up) / max(1e-6, b - a) * self.width() <= 8:
+                    t = t0 + (up - ue0)                                # snap to where the video was paused
+            lo, hi = self._edge_limits(which)
+            d = round((min(hi, max(lo, t)) - t0) * 10) / 10.0      # 0.1 s steps
+            while t0 + d < lo - 1e-6:
+                d = round(d + 0.1, 1)
+            while t0 + d > hi + 1e-6:
+                d = round(d - 0.1, 1)
+            v = t0 + d
+            if abs(v - self._edge[3]) > 1e-6:
+                self._edge = (which, s0, e0, v, (a, b), ue0)
+                self.edgeMoving.emit(v)
+                self.update()
+            return
+        if not ev.buttons() & Qt.LeftButton:
+            # the middle strip is dragged like a map: a grab hand there (the user 2026-12-02); <-> on the clip edges
+            hit = self._text_at(pos)
+            self.setCursor(Qt.SizeHorCursor if (self._handle_at(pos) or (hit and hit[1] == "end")) else
+                           Qt.OpenHandCursor if hit else
+                           Qt.CrossCursor if pos.y() <= self._ov_h() else Qt.OpenHandCursor)
+            if hit:
+                self.setToolTip(f"Text: {self.texts[hit[0]][1]}\nDrag to move it, drag its right end to show it longer "
+                                f"or shorter, double-click to change the words, right-click to delete.")
+            self.hovered.emit(self._t_at(pos), self.mapToGlobal(pos))
+            return
+        if getattr(self, "_drag_ov", True):
+            # the overview: a drag picks a stretch to zoom the middle strip to (the user 2026-12-04)
+            u = self._u_at(pos)
+            if abs(ev.position().x() - self._drag_x) >= 4 or self._dragged:
+                self._dragged = True
+                self._sel = (self._drag_u, u)
+                self.update()
+            return
+        # the zoomed strip is grabbed like a map (the user 2026-11-22: dragging right moved it left): dragging right
+        # pulls the footage right = earlier; a plain click still seeks (on release)
+        a, b = self._drag_win
+        dx = pos.x() - self._drag_x
+        if abs(dx) < 3 and not self._dragged:
+            return
+        if not self._dragged and (self.focus or self.view):   # panning: leave the still view and follow again
+            self.focus = False
+            self.view = None
+            self.span = b - a
+        if not self._dragged:
+            self.setCursor(Qt.ClosedHandCursor)
+        self._dragged = True
+        u = self._cur_at_press - dx / max(1, self.width()) * (b - a)
+        self.seekRequested.emit(self._raw(max(0.0, min(self._dur(), u))))
+
+    def mouseReleaseEvent(self, ev):
+        if getattr(self, "_ignore_release", False):
+            self._ignore_release = False
+            return
+        if self._tdrag is not None:
+            n, what, up, u0, ln, nu, nl = self._tdrag
+            self._tdrag = None
+            self.update()
+            if abs(nu - u0) > 0.05 or abs(nl - ln) > 0.05:
+                self.textChanged.emit(n, self._raw(nu), nl)
+            return
+        if self._edge is not None:
+            which, s0, e0, v, _, _ = self._edge
+            self._edge = None
+            self._pin_t = None
+            d = round(v - (s0 if which == "start" else e0), 1)
+            self.update()
+            if d:
+                self.edgeDragged.emit(which, d)
+            return
+        if getattr(self, "_drag_ov", True):
+            if self._sel:
+                u0, u1 = sorted(self._sel)
+                self._sel = None
+                if u1 - u0 >= 5.0:
+                    self.view = (u0, u1)
+                    self.focus = False
+                    self.zoomed = True
+                    self.update()
+                    return
+            if not getattr(self, "_dragged", False):
+                self.seekRequested.emit(self._raw(self._drag_u))
+            self.update()
+            return
+        if not getattr(self, "_dragged", False):
+            self.clicked_clip = True                    # a plain click (not a pan): the review may select that clip
+            self.seekRequested.emit(self._raw(max(0.0, min(self._dur(), self._drag_u))))
+            self.clicked_clip = False
+        self.setCursor(Qt.OpenHandCursor)
+
+    def mouseDoubleClickEvent(self, ev):
+        pos = ev.position().toPoint()
+        hit = self._text_at(pos)
+        if hit:
+            self.textEdit.emit(hit[0])
+            return
+        if pos.y() > self._ov_h():                     # the clips strip: Preview cuts round trip (the user 2026-12-11)
+            self.clipEdit.emit()
+            return
+        if pos.y() <= self._ov_h():                    # back to following the playhead, at the usual zoom
+            self.view = None
+            self.focus = False
+            self.zoomed = False
+            self.span = 180.0
+            self.update()
+
+    def leaveEvent(self, ev):
+        if self._edge is None:
+            self.setCursor(Qt.ArrowCursor)
+        self.hovered.emit(-1.0, QPoint())
+
+    def wheelEvent(self, ev):
+        f = 0.8 if ev.angleDelta().y() > 0 else 1.25
+        pos = ev.position().toPoint()
+        dur = self._dur()
+        if pos.y() <= self._ov_h() or self.view:      # zoom around the pointer and hold that stretch
+            a, b = self._win()
+            on_ov = pos.y() <= self._ov_h()
+            c = self._u_at(pos) if on_ov else a + pos.x() / max(1, self.width()) * (b - a)
+            span = max(10.0, min(dur, (b - a) * f))
+            fr = 0.5 if on_ov else (c - a) / max(1e-6, b - a)
+            na = min(max(0.0, c - fr * span), max(0.0, dur - span))
+            self.focus = False
+            self.view = (na, na + span) if span < dur * 0.999 else None
+            self.span = span
+            self.zoomed = True
+            self.update()
+            return
+        if self.focus:                      # zooming: leave the still clip view, starting from its width
+            a, b = self._win()
+            self.focus = False
+            self.span = b - a
+        self.span = max(10.0, min(max(1800.0, dur), self.span * f))
+        self.zoomed = True
+        self.update()
+
+
+class FramePeek(QLabel):
+    """A small picture of the recording at the moment under the mouse on the timeline (the user 2026-12-02), so a
+    spot can be found without scrubbing. Frames come from a second reader on a background thread; only the newest
+    request is decoded, and frames already seen (to 0.5 s) are kept."""
+    W = 288
+    ready = Signal(float, QImage)
+
+    def __init__(self, parent):
+        super().__init__(parent, Qt.ToolTip | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setStyleSheet(th("background:#1d2633; color:#ffffff; border:1px solid #5a6578; padding:2px"))
+        self.path, self.want, self.cache, self.busy = None, None, {}, False
+        self.ready.connect(self._got)
+        self._pos = QPoint()
+
+    def peek(self, path, t, gpos, label=""):
+        if t < 0 or not path:
+            self.want = None
+            self.hide()
+            return
+        if str(path) != self.path:
+            self.path, self.cache = str(path), {}
+        key = round(t * 2) / 2
+        self.want, self._pos, self._label = key, gpos, label
+        if key in self.cache:
+            self._show(self.cache[key])
+        elif not self.busy:
+            self.busy = True
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        import cv2
+        cap = None
+        try:
+            cap = cv2.VideoCapture(self.path)
+            while True:
+                key = self.want
+                if key is None or key in self.cache:
+                    break
+                cap.set(cv2.CAP_PROP_POS_MSEC, key * 1000.0)
+                ok, fr = cap.read()
+                if not ok:
+                    break
+                h = int(fr.shape[0] * self.W / fr.shape[1])
+                fr = cv2.cvtColor(cv2.resize(fr, (self.W, h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+                img = QImage(fr.data, self.W, h, 3 * self.W, QImage.Format_RGB888).copy()
+                self.ready.emit(key, img)
+                if self.want == key:
+                    break
+        except Exception:
+            pass
+        finally:
+            if cap is not None:
+                cap.release()
+            self.busy = False
+
+    def _got(self, key, img):
+        if len(self.cache) > 400:
+            self.cache.clear()
+        self.cache[key] = QPixmap.fromImage(img)
+        if key == self.want:
+            self._show(self.cache[key])
+        elif self.want is not None and self.want not in self.cache and not self.busy:
+            self.busy = True
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _show(self, pm):
+        self.setPixmap(pm)
+        self.setToolTip("")
+        self.adjustSize()
+        g = self._pos
+        scr = QApplication.screenAt(g) or QApplication.primaryScreen()
+        r = scr.availableGeometry()
+        x = min(max(r.left(), g.x() - self.width() // 2), r.right() - self.width())
+        y = g.y() - self.height() - 14
+        self.move(x, y if y > r.top() else g.y() + 20)
+        self.show()
+
+
+class UndoToast(QFrame):
+    """"Point 14: Ann/Bo won · Undo" over the bottom of the video for a few seconds after each mark (the user
+    2026-12-02), so a wrong key is seen and put right with one click. Never takes the keyboard focus."""
+    def __init__(self, host, on_undo):
+        super().__init__(host)
+        self.setObjectName("toast")
+        self.setStyleSheet(th("#toast {background:rgba(29,38,51,225); border-radius:8px} "
+                              "QLabel {color:#ffffff; background:transparent} "
+                              "QPushButton {color:#ffffff; background:#3e5f8f; border:none; border-radius:5px; "
+                              "padding:3px 12px; font-weight:600} QPushButton:hover {background:#5b7fb0}"))
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 8, 6)
+        self.txt = QLabel()
+        lay.addWidget(self.txt)
+        self.btn = QPushButton("↶ Undo")
+        self.btn.setFocusPolicy(Qt.NoFocus)
+        self.btn.setCursor(Qt.PointingHandCursor)
+        self.btn.clicked.connect(lambda: (self.hide(), on_undo()))
+        lay.addWidget(self.btn)
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self.hide)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.hide()
+
+    def pop(self, html, sec=4.0):
+        self.txt.setText(html)
+        self.adjustSize()
+        h = self.parentWidget()
+        self.move(max(8, (h.width() - self.width()) // 2), h.height() - self.height() - 70)
+        self.raise_()
+        self.show()
+        self.timer.start(int(sec * 1000))
+
+
+class PlayerDialog(QDialog):
+    def __init__(self, path, title, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(960, 600)
+        lay = QVBoxLayout(self)
+        # path None = still being made: the window opens at once with a busy sign (the user 2026-12-04: ~4 s of
+        # nothing on screen after Preview), then set_path() plays it
+        self.busy = QWidget()
+        bl = QVBoxLayout(self.busy)
+        bl.addStretch(1)
+        self.busylbl = QLabel("⏳ Making the preview…")
+        self.busylbl.setAlignment(Qt.AlignCenter)
+        self.busylbl.setStyleSheet("font-size: 13pt;")
+        bl.addWidget(self.busylbl)
+        bar = QProgressBar()
+        bar.setRange(0, 0)                 # moving bar: no percentage known
+        bar.setTextVisible(False)
+        bar.setFixedSize(280, 8)
+        bl.addWidget(bar, 0, Qt.AlignHCenter)
+        bl.addStretch(1)
+        lay.addWidget(self.busy)
+        self.vp = VideoPanel(self)
+        lay.addWidget(self.vp)
+        self.vp.setVisible(False)
+        if path is not None:
+            self.set_path(path)
+
+    def set_path(self, path):
+        self.busy.setVisible(False)
+        self.vp.setVisible(True)
+        self.vp.load(path)
+        self.vp.seek(0, True)
+
+    def set_failed(self, msg):
+        self.busylbl.setText(f"⚠ The preview could not be made: {msg}")
+        for b in self.busy.findChildren(QProgressBar):
+            b.setVisible(False)
+
+    def closeEvent(self, e):
+        self.vp.stop()
+        super().closeEvent(e)
+
+
+# ---------------------------------------------------------------- cut settings form (New match + Settings)
+CUT_FIELDS = [
+    ("straighten", "Straighten a tilted camera (finished videos)", [
+        ("zoom", "Zoom to fill", "Rotate it level and zoom in just enough to hide the corners (recommended)"),
+        ("blur", "Blurred corners", "Rotate it level with no zoom; the corners are filled with a blur"),
+        ("off", "Off", "Leave the footage as filmed")]),
+    ("show_faults", "First-serve faults and lets", [
+        (False, "Cut them", "Keep second serves only (recommended)"),
+        (True, "Show them", "Keep the fault before the second serve")]),
+    ("start_new_game", "Start of the first point of each game", [
+        ("low", "Low: a few bounces early", "Include the server bouncing the ball (a moment to see who serves)"),
+        ("high", "High: at the toss", "Start right at the serve toss")]),
+    ("start_other", "Start of every other point", [
+        ("low", "Low: a few bounces early", "Include the bounces before the serve"),
+        ("high", "High: at the toss", "Start right at the serve toss (recommended)")]),
+    ("end", "End of each point", [
+        ("low", "Low: wait longer", "Almost never cuts a point short; some dead time after"),
+        ("medium", "Medium", "Waits for the last ball to land (recommended)"),
+        ("high", "High: cut tight", "Shortest video; may cut before the last ball lands")]),
+]
+CHECKS = [
+    ("auto_cut_inbox", "Start cutting new footage in the inbox by itself",
+     "As soon as a recording has finished copying into the inbox folder (its size stops changing for 1.5 min), the "
+     "cut starts with these settings and a notification says so. Off = click Cut it on the Library's yellow bar."),
+    ("confirm_start", "Let me confirm the match start before the video is made",
+     "The app stops after finding the points so you can click the first real point (skips the warm-up). Recommended."),
+    ("auto_start", "...unless the app can make a guess",
+     "The cut carries on from the app's own start: the end of the warm-up when it's clear (four at the baselines, a "
+     "break, then doubles play), else its best guess, and the Library card then says Start guessed · check it. "
+     "Change it later on the Match start tab. It still asks when it has no guess at all. Off = always ask."),
+    ("delete_source", "Delete the downloaded video after cutting",
+     "Saves disk (about 1 GB per hour of 1080p). Only the download or the app's own copy is deleted, never your files "
+     "or GoPro chapters. It is downloaded again if a later render needs it."),
+    ("thorough_cut", "Thorough cutting (overnight, slower)",
+     "Also tracks the players at full resolution: 1-3 extra hours on the graphics card per match, for about 1 % "
+     "better who-won guesses. Off = the cut is ready to review hours sooner (recommended)."),
+]
+ADV = [
+    ("use_ball", "Ball tracking for point ends", "Better end-of-point cuts (graphics card, a few minutes per match)."),
+    ("use_pose", "Serve detection (body pose)", "Finds the first point of each game and faults left inside a clip."),
+]
+
+
+class CutForm(QWidget):
+    def __init__(self, s, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.groups, self.checks = {}, {}
+        for k, q, opts in CUT_FIELDS:
+            box = QGroupBox(q)
+            bl = QHBoxLayout(box)
+            g = QButtonGroup(self)
+            for n, (v, t, d) in enumerate(opts):
+                rb = QRadioButton(t)
+                rb.setToolTip(th(d))
+                rb.setProperty("val", json.dumps(v))
+                g.addButton(rb, n)
+                col = QVBoxLayout()
+                col.addWidget(rb)
+                dl = QLabel(th(d))
+                dl.setWordWrap(True)
+                dl.setStyleSheet(th("color:#5a6578; margin-left:22px"))
+                col.addWidget(dl)
+                bl.addLayout(col, 1)
+            self.groups[k] = (g, opts)
+            lay.addWidget(box)
+        for k, q, d in CHECKS:
+            lay.addWidget(self._check(k, q, d))
+        adv = QGroupBox("Advanced")
+        al = QVBoxLayout(adv)
+        for k, q, d in ADV:
+            al.addWidget(self._check(k, q, d))
+        lay.addWidget(adv)
+        self.set(s)
+
+    def _check(self, k, q, d):
+        w = QWidget()
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 2, 0, 2)
+        cb = QCheckBox(q)
+        self.checks[k] = cb
+        l.addWidget(cb)
+        dl = QLabel(th(d))
+        dl.setWordWrap(True)
+        dl.setStyleSheet(th("color:#5a6578; margin-left:22px"))
+        l.addWidget(dl)
+        return w
+
+    def set(self, s):
+        for k, (g, opts) in self.groups.items():
+            for n, (v, _, _) in enumerate(opts):
+                if s.get(k) == v:
+                    g.button(n).setChecked(True)
+        for k, cb in self.checks.items():
+            cb.setChecked(bool(s.get(k)))
+
+    def get(self):
+        o = {}
+        for k, (g, opts) in self.groups.items():
+            if g.checkedId() >= 0:
+                o[k] = opts[g.checkedId()][0]
+        for k, cb in self.checks.items():
+            o[k] = cb.isChecked()
+        return o
+
+
+class KeysHelp(QLabel):
+    """The scoring keys table, showing as many of its column groups as fit (the user 2026-12-02: the right-hand groups
+    were hidden behind the point list). variants: the table's HTML, widest first; the full table is the tooltip."""
+
+    def __init__(self, variants):
+        super().__init__()
+        self.variants = variants
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)   # never widens the window
+        self.setMinimumWidth(200)
+        self._widths = None
+        self._pop = None
+        self.setText(variants[-1])
+
+    # the full table on hover (the user 2026-12-04: the tooltip version wrapped into a narrow, hard to read box): a
+    # pop-up panel at the table's own width, just above the strip
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        if self.text() == self.variants[0]:
+            return                                  # everything already shows
+        if self._pop is None:
+            self._pop = QLabel(None, Qt.ToolTip | Qt.FramelessWindowHint)
+            self._pop.setWordWrap(False)
+            self._pop.setTextFormat(Qt.RichText)
+        # the window's own colours, so it matches light and dark (the user 2026-12-04: white in dark mode)
+        self._pop.setStyleSheet("QLabel { background: palette(window); border: 1px solid palette(mid); "
+                                "border-radius: 6px; padding: 8px 10px; }")
+        self._pop.setFont(self.font())
+        self._pop.setText(self.variants[0])
+        self._pop.adjustSize()
+        g = self.mapToGlobal(QPoint(0, 0))
+        scr = (self.screen() or QApplication.primaryScreen()).availableGeometry()
+        x = min(max(scr.left(), g.x()), scr.right() - self._pop.width())
+        y = g.y() - self._pop.height() - 4
+        if y < scr.top():
+            y = g.y() + self.height() + 4
+        self._pop.move(x, y)
+        self._pop.show()
+
+    def leaveEvent(self, e):
+        super().leaveEvent(e)
+        if self._pop is not None:
+            self._pop.hide()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self._pop is not None:
+            self._pop.hide()
+
+    def _measure(self):
+        doc = QTextDocument()
+        doc.setDefaultFont(self.font())
+        out = []
+        for v in self.variants:
+            doc.setHtml(v)
+            out.append(doc.idealWidth() + 8)
+        return out
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self._widths is None:
+            self._widths = self._measure()
+        w = self.width()
+        pick = next((v for v, need in zip(self.variants, self._widths) if need <= w), self.variants[-1])
+        if pick != self.text():
+            self.setText(pick)
+
+
+# ---------------------------------------------------------------- What was played (Match setup)
+class LineupsEditor(QWidget):
+    """"Who played" (the user 2026-12-06: a set and a half, then two people left and two others came in, then the
+    partners swapped: 6 people, 3 line-ups in one recording). One row per line-up, in the order played: the two
+    teams' names and, optionally, the scores remembered for it. Colour alone can't tell a new person from the same
+    person in other light, so these rows tell the player finder how many times people changed and who stayed; the
+    names are then filled in for the pictures. -> [{"teams": [[a, b], [c, d]], "sets": [[6, 0], [3, 4]]}]."""
+
+    def __init__(self, on_change, singles=False):
+        super().__init__()
+        self.on_change = on_change
+        self.singles = singles
+        self.rows = []                                   # [(4 name boxes, score box)]
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(6)
+        lay.addLayout(self.grid)
+        h = QHBoxLayout()
+        self.addbtn = QPushButton("+ Partners or players changed")
+        self.addbtn.setToolTip("Add the next line-up: new partners, or someone left and someone else came in")
+        self.addbtn.clicked.connect(lambda: (self._add_row(), self._changed()))
+        h.addWidget(self.addbtn)
+        h.addStretch(1)
+        lay.addLayout(h)
+        self.note = QLabel(th("<span style='color:#5a6578'>Optional. Any names or initials. Partners or players "
+                              "changed during the recording? Add a row per line-up, in the order played: the app "
+                              "then knows who is who in each part and starts a fresh scoreboard there.</span>"))
+        self.note.setWordWrap(True)
+        lay.addWidget(self.note)
+        self.completer_model = QStringListModel()
+        self._add_row()
+
+    def _name_box(self, ph):
+        e = QLineEdit()
+        e.setPlaceholderText(ph)
+        e.setFixedWidth(110)
+        c = QCompleter(self.completer_model, e)
+        c.setCaseSensitivity(Qt.CaseInsensitive)
+        e.setCompleter(c)
+        e.editingFinished.connect(self._changed)
+        return e
+
+    def _add_row(self, row=None):
+        k = len(self.rows)
+        boxes = [self._name_box(f"player {j + 1}") for j in range(4)]
+        sc = QLineEdit()
+        sc.setPlaceholderText("score, e.g. 6-0 3-4")
+        sc.setFixedWidth(130)
+        sc.setToolTip("Optional: the games of each set this line-up played, in order (an unfinished set too)")
+        sc.editingFinished.connect(self._changed)
+        if row:
+            t = (row.get("teams") or [[], []]) + [[], []]
+            for j, nm in enumerate(((t[0] + ["", ""])[:2]) + ((t[1] + ["", ""])[:2])):
+                boxes[j].setText(str(nm))
+            sc.setText(" ".join(f"{a}-{b}" for a, b in row.get("sets") or []))
+        lab = QLabel(th(f"<b>{k + 1}.</b>"))
+        cells = [lab, boxes[0], QLabel("/"), boxes[1], QLabel(th("<b>vs</b>")), boxes[2], QLabel("/"), boxes[3], sc]
+        if self.singles:
+            for w in (cells[2], boxes[1], cells[6], boxes[3]):
+                w.setVisible(False)
+        x = QPushButton("✕")
+        x.setFixedWidth(28)
+        x.setToolTip("Remove this line-up")
+        x.clicked.connect(lambda _=0, k=k: self._remove(k))
+        cells.append(x)
+        for c, w in enumerate(cells):
+            self.grid.addWidget(w, k, c)
+        self.rows.append((boxes, sc, cells))
+        self._refresh()
+        QTimer.singleShot(0, self._grow_window)
+
+    def _grow_window(self):
+        """The user 2026-12-06: a third row came out squished until he resized Match setup by hand."""
+        w = self.window()
+        if w is not None and w is not self and w.isVisible():
+            h = w.sizeHint().height()
+            if h > w.height():
+                scr = w.screen().availableGeometry().height() if w.screen() else h
+                w.resize(w.width(), min(h, scr - 40))
+
+    def _remove(self, k):
+        rows = self.get(keep_empty=True)
+        del rows[k]
+        self.set_rows(rows or [None])
+        self._changed()
+
+    def _refresh(self):
+        for j, (_, _, cells) in enumerate(self.rows):
+            cells[-1].setVisible(len(self.rows) > 1)
+
+    def set_rows(self, rows):
+        while self.grid.count():
+            it = self.grid.takeAt(0)
+            if it.widget():
+                it.widget().hide()
+                it.widget().setParent(None)
+        self.rows = []
+        for r in rows or [None]:
+            self._add_row(r)
+        self._names()
+
+    @staticmethod
+    def parse_sets(text):
+        text = re.sub(r"\([^)]*\)", " ", text or "")     # tiebreak points in brackets: "7-6 (5)", "7-6 (7-5)"
+        return [[int(a), int(b)] for a, b in re.findall(r"(\d+)\s*[-–:/]\s*(\d+)", text)]
+
+    def get(self, keep_empty=False):
+        out = []
+        for boxes, sc, _ in self.rows:
+            nm = [b.text().strip() for b in boxes]
+            r = {"teams": [[x for x in nm[:2] if x], [x for x in nm[2:] if x]], "sets": self.parse_sets(sc.text())}
+            if keep_empty or any(nm) or r["sets"]:
+                out.append(r)
+        return out
+
+    def names(self):
+        seen = []
+        for r in self.get():
+            for t in r["teams"]:
+                for x in t:
+                    if x.lower() not in [y.lower() for y in seen]:
+                        seen.append(x)
+        return seen
+
+    def _names(self):
+        self.completer_model.setStringList(self.names())
+
+    def _changed(self):
+        self._names()
+        self.on_change(self.get())
+
+
+class SetsEditor(QWidget):
+    """Match setup's "What was played" (the user 2026-12-01: a bonus 3rd set after a 2-0 win, now and then a 4th set,
+    3 sets then a tiebreak, or a set started at 2-2 when short on time). One row per set, in order. The default list
+    is the usual best of 3 and is stored as no list at all (the 3rd set kind = match_tb)."""
+    KINDS = (("set", "Full set"), ("tb10", "10-point tiebreak"), ("tb7", "7-point tiebreak"))
+
+    def __init__(self, on_change):
+        super().__init__()
+        self.on_change = on_change
+        self.rows = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.grid = QGridLayout()
+        self.grid.setHorizontalSpacing(8)
+        lay.addLayout(self.grid)
+        h = QHBoxLayout()
+        self.addbtn = QPushButton("+ Add a set or tiebreak")
+        self.addbtn.clicked.connect(self._add)
+        h.addWidget(self.addbtn)
+        self.resetbtn = QPushButton("Back to best of 3")
+        self.resetbtn.clicked.connect(self._reset)
+        h.addWidget(self.resetbtn)
+        h.addStretch(1)
+        lay.addLayout(h)
+        note = QLabel("Every set in the list is scored, extra sets after the match is won too, and the final "
+                      "scoreboard shows them all. The winner is still decided by best of 3.")
+        note.setWordWrap(True)
+        note.setStyleSheet(th("color:#5a6578"))
+        lay.addWidget(note)
+
+    @staticmethod
+    def default(match_tb=True):
+        return [["set", 0, 0, False], ["set", 0, 0, False], ["tb10" if match_tb else "set", 0, 0, True]]
+
+    def set_from(self, data):
+        plan = data.get("sets_plan")
+        if plan:
+            self.rows = [[r.get("kind", "set"), *(list(r.get("start") or [0, 0]) + [0, 0])[:2], bool(r.get("if_needed"))]
+                         for r in plan]
+        else:
+            self.rows = self.default(data.get("match_tb", True) is not False)
+        self._build()
+
+    def _build(self):
+        while self.grid.count():
+            it = self.grid.takeAt(0)
+            if it.widget():
+                it.widget().hide()
+                it.widget().setParent(None)            # gone now (deleteLater left the old rows on screen a moment)
+        for k, r in enumerate(self.rows):
+            self.grid.addWidget(QLabel(th(f"Set {k + 1}")), k, 0)
+            cb = QComboBox()
+            for key, name in self.KINDS:
+                cb.addItem(name, key)
+            cb.setCurrentIndex(max(0, cb.findData(r[0])))
+            cb.activated.connect(lambda _=0, k=k, cb=cb: self._set(k, 0, cb.currentData()))
+            self.grid.addWidget(cb, k, 1)
+            st = QWidget()
+            sl = QHBoxLayout(st)
+            sl.setContentsMargins(0, 0, 0, 0)
+            sl.addWidget(QLabel("starts at"))
+            for j in (1, 2):
+                sp = QSpinBox()
+                sp.setRange(0, 6)
+                sp.setValue(int(r[j]))
+                sp.valueChanged.connect(lambda v, k=k, j=j: self._set(k, j, v))
+                sl.addWidget(sp)
+                if j == 1:
+                    sl.addWidget(QLabel("–"))
+            st.setVisible(r[0] == "set")
+            self.grid.addWidget(st, k, 2)
+            if k >= 2:
+                ch = QCheckBox("only if 1 set all")
+                ch.setChecked(bool(r[3]))
+                ch.setToolTip("Ticked: played only when it's one set all (a deciding set). Unticked: played anyway, "
+                              "e.g. a bonus set after a 2-0 win.")
+                ch.toggled.connect(lambda v, k=k: self._set(k, 3, v))
+                self.grid.addWidget(ch, k, 3)
+            if len(self.rows) > 1:
+                x = QPushButton("✕")
+                x.setFixedWidth(28)
+                x.setToolTip("Remove this set")
+                x.clicked.connect(lambda _=False, k=k: self._remove(k))
+                self.grid.addWidget(x, k, 4)
+        self.resetbtn.setVisible(self.plan() is not None)
+
+    def _set(self, k, j, v):
+        if self.rows[k][j] == v:
+            return
+        self.rows[k][j] = v
+        if j == 0:
+            self._build()
+        self._changed()
+
+    def _add(self):
+        self.rows.append(["set", 0, 0, False])
+        self._build()
+        self._changed()
+
+    def _remove(self, k):
+        del self.rows[k]
+        self._build()
+        self._changed()
+
+    def _reset(self):
+        self.rows = self.default(self.match_tb())
+        self._build()
+        self._changed()
+
+    def match_tb(self):
+        return len(self.rows) >= 3 and self.rows[2][0] == "tb10"
+
+    def plan(self):
+        """None while the list is the usual best of 3, else the list as stored in score.json."""
+        rows = [[r[0], int(r[1]) if r[0] == "set" else 0, int(r[2]) if r[0] == "set" else 0, bool(r[3])]
+                for r in self.rows]
+        if rows in (self.default(True), self.default(False)):
+            return None
+        return [{"kind": r[0], "start": [r[1], r[2]], "if_needed": r[3]} for r in rows]
+
+    def _changed(self):
+        self.resetbtn.setVisible(self.plan() is not None)
+        self.on_change(self.plan(), self.match_tb())
+
+
+# ---------------------------------------------------------------- Upload (step 7)
+class UploadDialog(QDialog):
+    """Guided upload to YouTube (the user 2026-11-29): open YouTube Studio and the video file, paste the ready title and
+    description, then paste the video's link back here so the match shows as done. No YouTube account access: an app
+    Google hasn't audited may only upload private videos, and each user would need their own API setup."""
+
+    def __init__(self, win, mid):
+        super().__init__(win)
+        self.win, self.mid = win, mid
+        self.setWindowTitle("Upload to YouTube")
+        self.resize(720, 520)
+        lay = QVBoxLayout(self)
+        self.info = win.app.upload_info(mid)
+        i = self.info
+        steps = QLabel(th("<b>1</b> Open YouTube Studio &nbsp; <b>2</b> Drag the video in &nbsp; <b>3</b> Paste the title and "
+                       "description &nbsp; <b>4</b> When it's published, paste its link at the bottom.<br>"
+                       "<span style='color:#5a6578'>Privacy, playlist and audience come from YouTube Studio → Settings → "
+                       "Upload defaults, so set them there once.</span>"))
+        steps.setWordWrap(True)
+        lay.addWidget(steps)
+        r1 = QHBoxLayout()
+        b = QPushButton("1 · Open YouTube Studio")
+        b.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(i["studio"])))
+        r1.addWidget(b)
+        b = QPushButton("2 · Show the video file")
+        b.setEnabled(bool(i["video"]))
+        b.clicked.connect(self._show_video)
+        r1.addWidget(b)
+        r1.addStretch(1)
+        lay.addLayout(r1)
+        vf = QLabel(th(f"<span style='color:#5a6578'>Video: {esc(Path(i['video']).name) if i['video'] else 'none yet'}</span>"))
+        vf.setWordWrap(True)
+        lay.addWidget(vf)
+        lay.addWidget(QLabel("<b>3 · Title</b>"))
+        r2 = QHBoxLayout()
+        self.title = QLineEdit(i["title"])
+        self.title.setMaxLength(100)                      # YouTube's limit
+        r2.addWidget(self.title, 1)
+        b = QPushButton("Copy")
+        b.clicked.connect(lambda: self._copy(self.title.text(), "Title"))
+        r2.addWidget(b)
+        lay.addLayout(r2)
+        lay.addWidget(QLabel("<b>Description</b>"))
+        r3 = QHBoxLayout()
+        self.desc = QPlainTextEdit(i["description"])
+        self.desc.setFixedHeight(110)
+        r3.addWidget(self.desc, 1)
+        b = QPushButton("Copy")
+        b.clicked.connect(lambda: self._copy(self.desc.toPlainText(), "Description"))
+        r3.addWidget(b, 0, Qt.AlignTop)
+        lay.addLayout(r3)
+        lay.addWidget(QLabel(th("<b>4 · The video's link</b> <span style='color:#5a6578'>(YouTube Studio shows it while "
+                             "uploading, e.g. https://youtu.be/…)</span>")))
+        r4 = QHBoxLayout()
+        self.link = QLineEdit((i.get("upload") or {}).get("url", ""))
+        self.link.setPlaceholderText("https://youtu.be/…")
+        r4.addWidget(self.link, 1)
+        b = QPushButton("Mark as uploaded")
+        b.setDefault(True)
+        b.clicked.connect(self.mark)
+        r4.addWidget(b)
+        lay.addLayout(r4)
+        self.msg = QLabel()
+        self.msg.setWordWrap(True)
+        lay.addWidget(self.msg)
+        lay.addStretch(1)
+        foot = QHBoxLayout()
+        if i.get("upload"):
+            b = QPushButton("Not uploaded after all")
+            b.clicked.connect(self.unmark)
+            foot.addWidget(b)
+        foot.addStretch(1)
+        b = QPushButton("Close")
+        b.clicked.connect(self.reject)
+        foot.addWidget(b)
+        lay.addLayout(foot)
+
+    def _show_video(self):
+        """YouTube titles the upload after the file name, and a file name can't hold '/' (Ann/Bo comes in as
+        'Ann-Bo'): copy the real title as the file is shown, so it only needs pasting over YouTube's."""
+        open_path(self.info["video"])
+        QApplication.clipboard().setText(self.title.text())
+        self.msg.setText(th("<span style='color:#1f8f5a'>✓ Title copied. After dragging the video in, click YouTube's "
+                            "title box, press Ctrl+A then Ctrl+V.</span>"))
+
+    def _copy(self, text, what):
+        QApplication.clipboard().setText(text)
+        self.msg.setText(th(f"<span style='color:#1f8f5a'>✓ {what} copied: paste it into YouTube Studio (Ctrl+V).</span>"))
+
+    def mark(self):
+        try:
+            self.win.app.mark_uploaded(self.mid, self.link.text(), self.title.text().strip())
+        except ValueError as ex:
+            self.msg.setText(th(f"<span style='color:#c4314b'>⚠ {esc(str(ex))}</span>"))
+            return
+        self.win.lib.refresh()
+        self.accept()
+
+    def unmark(self):
+        self.win.app.mark_uploaded(self.mid, "")
+        self.win.lib.refresh()
+        self.accept()
+
+
+# ---------------------------------------------------------------- Library
+class MatchCard(QFrame):
+    STEPS_OPEN = set()                          # matches whose job step list is open on the card
+    MIME = "application/x-bweh-match"
+
+    def mousePressEvent(self, e):
+        p = e.position().toPoint()
+        g = self.grip.geometry()
+        self._press = p if g.adjusted(-4, -4, 4, 4).contains(p) else None
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if self._press is None or (e.position().toPoint() - self._press).manhattanLength() < QApplication.startDragDistance():
+            return super().mouseMoveEvent(e)
+        self._press = None
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QDrag
+        md = QMimeData()
+        md.setData(self.MIME, self.r["mid"].encode())
+        dr = QDrag(self)
+        dr.setMimeData(md)
+        dr.setPixmap(self.grab().scaledToWidth(180, Qt.SmoothTransformation))
+        dr.exec(Qt.MoveAction)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+    def __init__(self, win, r):
+        super().__init__()
+        self.win, self.r = win, r
+        self.setFrameShape(QFrame.StyledPanel)
+        self.setFixedWidth(360)
+        lay = QVBoxLayout(self)
+        self.th = QLabel()
+        self.th.setFixedSize(336, 189)
+        self.th.setAlignment(Qt.AlignCenter)
+        self.th.setStyleSheet(th("background:#000; color:#888"))
+        lay.addWidget(self.th)
+        t = QLabel(th(f"<b style='font-size:11pt'>{esc(r['title'])}</b> "
+                      f"<a href='rename' style='color:#1f6fd1; font-size:8.5pt; text-decoration:none'>✎ rename</a>"))
+        t.setWordWrap(True)
+        t.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+        t.linkActivated.connect(lambda _l, mid=r["mid"], cur=r["title"]: win.rename_match(mid, cur))
+        tr = QHBoxLayout()
+        # drag handle: move the match in the Library (the user 2026-12-11)
+        self.grip = QLabel("⠿")
+        self.grip.setToolTip("Drag to move this match in the Library")
+        self.grip.setCursor(Qt.OpenHandCursor)
+        self.grip.setStyleSheet("color:#8a94a6; font-size:15pt")
+        tr.addWidget(self.grip)
+        self._press = None
+        tr.addWidget(t, 1)
+        mb = QToolButton()
+        mb.setText("More ▾")
+        mb.setToolTip("Archive, free up space, delete")
+        mb.setPopupMode(QToolButton.InstantPopup)
+        mb.setAutoRaise(True)
+        mb.setStyleSheet("QToolButton::menu-indicator{image:none; width:0}")
+        mn = QMenu(mb)
+        busy = bool(r.get("job"))
+        a = mn.addAction("Move back to the Library" if r.get("archived") else "Archive")
+        a.setToolTip("Archived matches are kept (nothing is deleted) but only show in the Library's Archived view")
+        a.triggered.connect(lambda _=False, mid=r["mid"], on=not r.get("archived"): win.archive_match(mid, on))
+        a = mn.addAction("Free up space…")
+        a.setEnabled(not busy and not r.get("recording_removed"))
+        a.triggered.connect(lambda _=False, mid=r["mid"]: win.free_match_space(mid))
+        mn.addSeparator()
+        a = mn.addAction("Delete this match…")
+        a.setEnabled(not busy)
+        a.triggered.connect(lambda _=False, mid=r["mid"], ti=r["title"]: win.delete_match(mid, ti))
+        mn.setToolTipsVisible(True)
+        mb.setMenu(mn)
+        tr.addWidget(mb, 0, Qt.AlignTop)
+        lay.addLayout(tr)
+        sub = f"Match {esc(r['mid'])}"
+        if r.get("names"):
+            sub += " · " + esc(" vs ".join(r["names"]))
+        elif r.get("roster"):
+            sub += " · " + esc(", ".join(r["roster"]))
+        if r.get("start"):
+            sub += " · starts " + hms(r["start"])
+        s = QLabel(th(f"<span style='color:#5a6578'>{sub}</span>"))
+        s.setWordWrap(True)
+        lay.addWidget(s)
+        chips = []
+        if r.get("job"):
+            chips.append(chip("queued" if r["job"]["status"] == "queued" else r["job"]["step"], "gold"))
+        if r.get("needs_start"):
+            chips.append(chip("Pick the match start", "warn"))
+        elif r.get("start_unsure"):           # carried on with an unsure guess: check the first point
+            chips.append(chip("Start guessed · check it", "warn"))
+        if r["points"]:
+            chips.append(chip(f"{r['points']} points · {r['play_min']} min"))
+            done = r["scored"] + r["not_points"]
+            chips.append(chip(f"Scored {done}/{r['points']}", "ok" if done >= r["points"] else "gold")
+                         if r["scored"] else chip("Not scored"))
+            tc = r.get("to_check")
+            if tc and tc != "pending":          # about a minute per point to check (the user's 3275 marks: 74 s on average, finding included)
+                chips.append(chip(f"{tc} to check · about {max(1, round(tc * 1.2))} min", "gold"))
+            elif tc == 0 and r.get("watch_left") and r.get("review_video"):     # step 2: watch the video through
+                chips.append(chip(f"Score settled · watch it: about {max(1, round(r['play_min']))} min", "gold"))
+        if r.get("players"):
+            chips.append(chip("Players named" if r["players_named"] else "Players found", "ok" if r["players_named"] else None))
+        if r.get("replays"):
+            chips.append(chip(f"{r['replays']} replay(s)"))
+        if r.get("stale"):
+            chips.append(chip("Video out of date", "bad"))
+        if r.get("court_warning"):
+            chips.append(chip("Court lines not confirmed", "bad"))
+        if r.get("archived"):
+            chips.append(chip("Archived"))
+        if r.get("recording_removed"):
+            chips.append(chip("Full recording removed"))
+        training = bool(win.app.load_settings().get("show_training", True))   # off in a build shared with friends
+        if training and r.get("deep_job"):
+            dj = r["deep_job"]
+            chips.append(chip("Deep analysis queued" if dj["status"] == "queued" else
+                              f"Deep analysis: {dj.get('step') or ''}" + (f" · {dj['detail']}" if dj.get("detail") else ""),
+                              "gold"))
+        elif training and r.get("analysed"):
+            chips.append(chip("Analysed", "ok"))
+        if any(v["kind"] == "scored" for v in r["videos"]):
+            chips.append(chip("Scored video made", "ok"))
+        if (r.get("upload") or {}).get("url"):
+            chips.append(chip("On YouTube", "ok"))
+        c = QLabel(th(" &nbsp; ".join(chips)))
+        c.setWordWrap(True)
+        lay.addWidget(c)
+        pg = (r.get("job") or {}).get("progress")
+        if pg:                                   # "Step 9 of 16 · about 35 min left"; every step on a click
+            # hover = the whole list (kept up while the mouse stays); a click opens it in the card until clicked again
+            opened = r["mid"] in MatchCard.STEPS_OPEN
+            pl = QLabel(th(f"<span style='color:#8a6d00'>⏳ <b>{esc(pg['text'])}</b></span> "
+                        f"<a href='steps' style='color:#1f6fd1'>{'hide the steps' if opened else 'show every step'}</a>"))
+            pl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+            pl.setToolTip(th(win.app.progress_tip(pg)))
+            pl.setToolTipDuration(10 * 60 * 1000)     # stays while the mouse stays (Qt closes it after ~10 s otherwise)
+
+            def _toggle(_l, mid=r["mid"]):
+                MatchCard.STEPS_OPEN.symmetric_difference_update({mid})
+                lib = getattr(win, "lib", None)
+                if lib is not None:
+                    lib.sig = None
+                    lib.refresh()
+            pl.linkActivated.connect(_toggle)
+            lay.addWidget(pl)
+            if opened:
+                sl_ = QLabel(th("<br>".join(esc(x) for x in win.app.progress_tip(pg).split(chr(10)))))
+                sl_.setWordWrap(True)
+                sl_.setStyleSheet(th("font-size:8.5pt; color:#3c4656; padding-left:14px"))
+                lay.addWidget(sl_)
+        if r.get("court_warning"):
+            cw = QLabel(th(f"<span style='color:#b3261e'>⚠ {esc(r['court_warning'])}</span>"))
+            cw.setWordWrap(True)
+            cw.setStyleSheet(th("font-size:8.5pt"))
+            cw.setToolTip("The court lines the app fitted are drawn on work/<match>/court.jpg.")
+            lay.addWidget(cw)
+        step, nxt = win.app.workflow_step(r)
+        parts = []
+        for k, name in enumerate(win.app.STEP_NAMES, 1):
+            col, mark = ("#2e7d32", "✓") if k < step else ("#c47f00", "▶") if k == step else ("#9aa3b2", "")
+            parts.append(f"<span style='color:{col}'>{mark}{k} {esc(name)}</span>")
+        sl = QLabel(th(" <span style='color:#c8ced8'>›</span> ".join(parts) +
+                    f"<br><span style='color:#3c4656'><b>Next:</b> {esc(nxt)}</span>"))
+        sl.setWordWrap(True)
+        sl.setStyleSheet(th("font-size:8.5pt"))
+        lay.addWidget(sl)
+        # not while a job still runs on this match: after the video, the helpers (pose, score calls, guesses) still
+        # write serves.csv / score.json, and the review would miss them or race them
+        can_review = bool(r.get("review_video")) and not r.get("stale") and not r.get("job")
+        row = QGridLayout()
+        hot = "QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"   # = the ▶ step
+        # buttons in workflow order, numbered like the step line above them
+        b = QPushButton("3 · Match start && cut")
+        b.setToolTip("Pick where the real match begins (after the warm-up). This cuts the match, or cuts it again "
+                     "with the latest cutting rules (your marks are kept only if the points don't change).")
+        b.setEnabled(bool(r["points"]))
+        b.clicked.connect(lambda: win.open_start(r["mid"]))
+        if step == 3:
+            b.setStyleSheet(th(hot))
+        row.addWidget(b, 0, 0)
+        b = QPushButton("5 · Review && score")
+        b.setToolTip("Mark who won each point. Step 6, the scored video, is made from this window "
+                     "(Render scored video).")
+        b.setEnabled(can_review)
+        if r.get("job") and r.get("review_video"):
+            b.setToolTip("Available when the job on this match finishes (it is still adding the review's help: "
+                         "server, score calls, who-won guesses).")
+        b.setDefault(True)
+        b.clicked.connect(lambda: win.open_review(r["mid"]))
+        if step in (5, 6):
+            b.setStyleSheet(th(hot))
+        row.addWidget(b, 1, 0)
+        if r.get("players"):
+            b = QPushButton("4 · Players")
+            b.setToolTip("On the first serve: who each player is (Team 1 = the near end) and who serves first")
+            b.setEnabled(can_review)
+            b.clicked.connect(lambda: win.open_review(r["mid"], players=True))
+            if step == 4:
+                b.setStyleSheet(th(hot))
+            row.addWidget(b, 0, 1)
+        b = QPushButton("Open folder")
+        b.setToolTip("The match's folder: the finished videos.")
+        b.clicked.connect(lambda: open_path(win.app.OUT / r["mid"]))
+        row.addWidget(b, 1, 1) if r.get("players") else row.addWidget(b, 0, 1)
+        if r.get("stale"):
+            b = QPushButton("Make the video again")
+            b.clicked.connect(lambda: win.rerender(r["mid"]))
+            row.addWidget(b, 2, 0, 1, 2)
+        if r["videos"] and not r.get("job"):
+            up = (r.get("upload") or {}).get("url")
+            b = QPushButton("7 · Upload…" if not up else "✓ Uploaded · details…")
+            b.setToolTip("Guided upload: opens YouTube Studio and the video file, with the title and description ready "
+                         "to paste; then paste the video's link here to mark the match done.")
+            b.clicked.connect(lambda: UploadDialog(win, r["mid"]).exec())
+            if step == 7:
+                b.setStyleSheet(th(hot))
+            row.addWidget(b, 5, 0, 1, 1 if up else 2)
+            if up:
+                b = QPushButton("▶ Watch on YouTube")
+                b.clicked.connect(lambda _=False, u=up: QDesktopServices.openUrl(QUrl(u)))
+                row.addWidget(b, 5, 1)
+        if training and r["points"] and not r.get("analysed") and not r.get("deep_job"):
+            b = QPushButton("Deep analysis (for training)")
+            b.setToolTip("Runs the slow full-resolution player tracking (1-3 h on the graphics card) and the rally "
+                         "reader with it, into separate training files. Never changes your marks, the point list, "
+                         "the guesses or the videos. Safe to start and walk away; Try again on the Jobs tab resumes.")
+            b.setEnabled(not r.get("job"))
+            b.clicked.connect(lambda: win.deep_analysis(r["mid"]))
+            row.addWidget(b, 6, 0, 1, 2)          # training only: below the numbered steps
+        if r.get("inbox_files") and r["videos"] and not r.get("job"):
+            b = QPushButton(f"🗑 Clean up raw files ({len(r['inbox_files'])} in the inbox)")
+            b.setToolTip("Sends this match's raw footage in your inbox folder to the Recycle Bin. "
+                         "The cut videos stay.")
+            b.clicked.connect(lambda: win.cleanup_inbox(r["mid"], r["inbox_files"]))
+            row.addWidget(b, 3, 0, 1, 2)
+        lay.addLayout(row)
+        if r["videos"]:
+            line = QFrame()
+            line.setFrameShape(QFrame.HLine)
+            lay.addWidget(line)
+        # only the two videos that matter: the points-only video the app uses now, and the newest scored video
+        main = [v for v in r["videos"] if v["name"] == r.get("review_video")][:1]
+        main += [v for v in r["videos"] if v["kind"] == "scored"][:1]
+        others = len(r["videos"]) - len(main)
+        for v in main:
+            vr = QHBoxLayout()
+            size = f"{v['mb'] / 1000:.1f} GB" if v["mb"] >= 1000 else f"{v['mb']} MB"
+            tag, tip = {"scored": ("Scored", "the video with the scoreboard"),
+                        "points": ("Points only", "the cut points, no scoreboard (what you post today)")}.get(
+                v["kind"], ("Video", "another video in the match folder"))
+            nl = QLabel(th(f"<b>{tag}</b> <span style='color:#5a6578'>· {esc(v['name'])}</span>"))
+            nl.setToolTip(th(f"{tag}: {tip}\n{v['name']}"))
+            nl.setMinimumWidth(10)
+            nl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            vr.addWidget(nl, 1)
+            vr.addWidget(QLabel(th(f"<span style='color:#5a6578'>{size}</span>")))
+            p = win.app.OUT / r["mid"] / v["name"]
+            b = QPushButton("Play")
+            b.clicked.connect(lambda _=False, p=p: play_file(p))
+            vr.addWidget(b)
+            b = QPushButton("Show")
+            b.clicked.connect(lambda _=False, p=p: open_path(p))
+            vr.addWidget(b)
+            lay.addLayout(vr)
+        if others > 0:
+            ol = QLabel(th(f"<span style='color:#5a6578'>+ {others} other video{'s' if others > 1 else ''} in the "
+                        f"folder (older cuts, tests)</span>"))
+            ol.setToolTip(th("\n".join(v["name"] for v in r["videos"] if v not in main)))
+            lay.addWidget(ol)
+        lay.addStretch(1)
+
+    def set_thumb(self, pm):
+        if pm and not pm.isNull():
+            self.th.setPixmap(pm.scaled(self.th.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation))
+
+
+def short_note(flag):
+    """The Check column's short form of a note (the user 2026-12-09: the notes were cut off); the full note is the
+    tooltip and the step line."""
+    out = []
+    for part in str(flag or "").split("; "):
+        t = part.strip()
+        m_ = re.match(r"(\d+) points? missing from the video just before this one", t)
+        if m_:
+            t = f"{m_.group(1)} missing before"
+        elif t.startswith("Shift+1 / Shift+2"):
+            continue
+        elif t.startswith("the same team seems to serve this game and the one before"):
+            t = "same team served two games running"
+        elif t.startswith("your points give"):
+            t = "the score typed doesn't match the marks"
+        elif t.startswith("you marked a new game here (N)"):
+            t = "N here, but the game before isn't over"
+        elif t.startswith("the other team seems to serve from here"):
+            t = "the server changes here, the score doesn't"
+        elif t.startswith("served from the") and "side again" in t:
+            t = "same serve side as the point before"
+        elif t.startswith("the first serve is from the"):
+            t = "first server's end ≠ set-up"
+        else:
+            for cut in (" (", ": "):
+                if cut in t:
+                    t = t[:t.index(cut)]
+            if len(t) > 48:
+                t = t[:46].rstrip() + "…"
+        out.append(t)
+    return " · ".join(out)
+
+
+class StatusBanner(QLabel):
+    """The review's messages, floating over the top of the video (the user 2026-12-09: the 3-line strip kept above
+    the video for them was mostly empty and made the video smaller). Not in a layout, so a message never resizes the
+    video. Click hides it; it also hides by itself after 20 s."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWordWrap(True)
+        self.setStyleSheet("QLabel{background:palette(base); color:palette(text); border:2px solid #c9a24a; "
+                           "border-radius:6px; padding:5px 10px}")
+        self.setToolTip("Click to hide")
+        self.setCursor(Qt.PointingHandCursor)
+        self._t = QTimer(self)
+        self._t.setSingleShot(True)
+        self._t.setInterval(20000)
+        self._t.timeout.connect(self.hide)
+        parent.installEventFilter(self)
+        self.hide()
+
+    def setText(self, t):
+        super().setText(t)
+        on = bool(t and str(t).strip())
+        self.setVisible(on)
+        if on:
+            self._place()
+            self._t.start()
+
+    def _place(self):
+        p = self.parentWidget()
+        w = max(260, int(p.width() * 0.4))           # between the scoreboard (top left) and the logo
+        self.setFixedWidth(w)
+        self.setFixedHeight(self.heightForWidth(w))
+        self.move((p.width() - w) // 2, 8)
+        self.raise_()
+
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Resize and self.isVisible():
+            self._place()
+        return False
+
+    def mousePressEvent(self, e):
+        self.hide()
+
+
+class SortItem(QTableWidgetItem):
+    """A table cell that sorts by its key (numbers as numbers, dates by time), not by its text."""
+
+    def __init__(self, text, key):
+        super().__init__(str(text))
+        self.key = key
+
+    def __lt__(self, other):
+        try:
+            return self.key < other.key
+        except (TypeError, AttributeError):
+            return super().__lt__(other)
+
+
+class LibraryPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.sig = None
+        self.cards = []
+        self.thumbs = {}
+        top = QHBoxLayout()
+        h = QLabel("<b style='font-size:14pt'>Library</b>")
+        top.addWidget(h)
+        # Details view and search (planned with the user 2026-12-06): a sortable table of every match, for when the
+        # tiles get many; the search box filters both views
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search: name, player, match number")
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(260)
+        self.search.textChanged.connect(lambda _: (setattr(self, "sig", None), self._render()))
+        top.addSpacing(16)
+        top.addWidget(self.search)
+        self.vtiles = QPushButton("Tiles")
+        self.vdet = QPushButton("Details")
+        vg = QButtonGroup(self)
+        vg.setExclusive(True)
+        for b in (self.vtiles, self.vdet):
+            b.setCheckable(True)
+            vg.addButton(b)
+            top.addWidget(b)
+        self.vtiles.setToolTip("A card per match, with its steps and buttons")
+        self.vdet.setToolTip("A table of every match: click a column to sort, double-click to open, right-click for "
+                             "more; Ctrl/Shift-click to pick several")
+        self.vtiles.setChecked(True)
+        self.vdet.toggled.connect(lambda on: self._set_view(on))
+        top.addStretch(1)
+        self.free = QLabel()
+        top.addWidget(self.free)
+        self.archbtn = QPushButton("Archived")
+        self.archbtn.setCheckable(True)
+        self.archbtn.setToolTip("Show the archived matches instead of the ones in progress")
+        self.archbtn.toggled.connect(lambda _: (setattr(self, "sig", None), self._view_from_settings(), self.refresh()))
+        top.addWidget(self.archbtn)
+        b = QPushButton("Refresh")
+        b.clicked.connect(self.refresh)
+        top.addWidget(b)
+        b = QPushButton("+ New match")
+        b.clicked.connect(lambda: NewMatchDialog(win).exec())
+        top.addWidget(b)
+        self.area = QScrollArea()
+        self.area.setWidgetResizable(True)
+        self.inner = QWidget()
+        self.grid = QGridLayout(self.inner)
+        self.grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.area.setWidget(self.inner)
+        self.inner.setAcceptDrops(True)              # Library cards dragged by their handle (MatchCard.grip)
+        self.inner.installEventFilter(self)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["Name", "Recorded", "Players", "Points", "Step", "Size", "Full recording"])
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setWordWrap(False)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        hh.setStretchLastSection(False)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(1, Qt.DescendingOrder)
+        self.table.cellDoubleClicked.connect(lambda row, _c: self._open_row(row))
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.area)
+        self.views.addWidget(self.table)
+        self.rows_now, self.details = [], {}
+        steps = [("1", "Add footage", "Copy it into your inbox folder, then click <b>Cut it</b> on the yellow bar. "
+                                      "Or <b>+ New match</b>."),
+                 ("2", "Find points", "The app finds every point. Progress shows on the match's card."),
+                 ("3", "Match start &amp; cut", "Confirm where the warm-up ends; the app makes the points video."),
+                 ("4", "Players", "On the first serve: who each player is and who serves first."),
+                 ("5", "Review &amp; score", "Optional: mark who won each point (the app guesses first)."),
+                 ("6", "Render", "Make the video with the scoreboard (button in the review window)."),
+                 ("7", "Upload", "<b>Upload…</b> on the card: a guided YouTube upload; paste the link back to mark it "
+                                 "done. Then archive it (card: More ▾).")]
+        sep = "<td width='1' bgcolor='#cfd6df'></td>"            # thin divider between the steps
+        cells = sep.join(
+            f"<td valign='top' style='padding:4px 12px 4px 12px'><span style='font-size:13pt;color:#c47f00'>"
+            f"<b>{n}</b></span> <b>{t}</b><br><span style='color:#5a6578'>{d}</span></td>" for n, t, d in steps)
+        how_box = QWidget()
+        hb = QVBoxLayout(how_box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.setSpacing(0)
+        tog = QPushButton()
+        tog.setFlat(True)
+        tog.setStyleSheet(th("QPushButton{text-align:left;color:#3c4656;font-weight:bold;padding:2px}"))
+        how = QLabel(th(f"<table width='100%'><tr>{cells}</tr></table>"
+                     "<span style='color:#5a6578'>Each match card shows its step (✓ done, ▶ next) and highlights "
+                     "the button to click.</span>"))
+        how.setWordWrap(True)
+        how.setStyleSheet(th("QLabel{background:#f6f8fb;border:1px solid #dde3ea;border-radius:4px;padding:4px 8px}"))
+
+        def show_how(on, save=True):
+            how.setVisible(on)
+            tog.setText(th(("▾ " if on else "▸ ") + "How it works"))
+            if save:
+                try:
+                    self.win.app.save_settings({"show_howto": on})
+                except Exception:
+                    pass
+        tog.clicked.connect(lambda: show_how(not how.isVisible()))
+        hb.addWidget(tog)
+        hb.addWidget(how)
+        show_how(bool(self.win.app.load_settings().get("show_howto", True)), save=False)
+        self.inbox = QFrame()
+        self.inbox.setStyleSheet(th("QFrame{background:#fff8e6;border:1px solid #f0d28a;border-radius:4px}"))
+        il = QHBoxLayout(self.inbox)
+        self.inbox_l = QLabel()
+        self.inbox_l.setWordWrap(True)
+        il.addWidget(self.inbox_l, 1)
+        self.inbox_b = QPushButton()
+        self.inbox_b.clicked.connect(self.process_inbox)
+        il.addWidget(self.inbox_b)
+        b = QPushButton("Open inbox")
+        b.clicked.connect(lambda: open_path(self.win.app.load_settings().get("inbox_dir") or "."))
+        il.addWidget(b)
+        self.inbox.hide()
+        self.new_items = []
+        lay = QVBoxLayout(self)
+        lay.addLayout(top)
+        lay.addWidget(how_box)
+        lay.addWidget(self.inbox)
+        lay.addWidget(self.views, 1)
+        self.empty = QLabel("No matches yet. Drop footage in your inbox folder (Settings) or use + New match.")
+        self.empty.setAlignment(Qt.AlignCenter)
+        self.cols = 0
+        self.busy = False
+        self._view_from_settings()
+
+    # ---- Tiles / Details
+    def _view_key(self):
+        return "library_view_archived" if self.archbtn.isChecked() else "library_view"
+
+    def _view_from_settings(self):
+        """The view last used, remembered apart for the main Library and the Archived view."""
+        det = self.win.app.load_settings().get(self._view_key()) == "details"
+        for b in (self.vtiles, self.vdet):
+            b.blockSignals(True)
+        self.vdet.setChecked(det)
+        self.vtiles.setChecked(not det)
+        for b in (self.vtiles, self.vdet):
+            b.blockSignals(False)
+        self.views.setCurrentWidget(self.table if det else self.area)
+
+    def _set_view(self, det):
+        try:
+            self.win.app.save_settings({self._view_key(): "details" if det else "tiles"})
+        except Exception:  # noqa: BLE001
+            pass
+        self.views.setCurrentWidget(self.table if det else self.area)
+        self.sig = None
+        self._render()
+
+    STEP_NAMES = ("", "Add footage", "Finding points", "Match start", "Players", "Review & score", "Render", "Upload")
+
+    def _match(self, r, q):
+        hay = " ".join([str(r.get("title") or ""), str(r.get("mid") or ""), " ".join(r.get("names") or []),
+                        " ".join(str(x) for x in r.get("roster") or [])]).lower()
+        return all(w in hay for w in q.lower().split())
+
+    def _fill_table(self, rows):
+        t = self.table
+        t.setSortingEnabled(False)
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            step, nxt = self.win.app.workflow_step(r)
+            up = bool((r.get("upload") or {}).get("url"))
+            d = self.details.get(r["mid"]) or {}
+            players = " vs ".join(r.get("names") or []) or ", ".join(str(x) for x in r.get("roster") or [])
+            cells = [
+                (r["title"], str(r["title"]).lower()),
+                (d.get("date", "…") if r["mid"] in self.details else "…", d.get("date_ts", 0)),
+                (players, players.lower()),
+                (str(r["points"]) if r.get("points") else "", int(r.get("points") or 0)),
+                ("✓ On YouTube" if up else f"{step} · {self.STEP_NAMES[step] if 0 < step < 8 else ''}",
+                 8 if up else step),
+                (f"{d['bytes'] / 1e9:.1f} GB" if d.get("bytes") else ("…" if r["mid"] not in self.details else ""),
+                 d.get("bytes", 0)),
+                ("removed" if r.get("recording_removed") else "kept", 1 if r.get("recording_removed") else 0),
+            ]
+            for c, (txt, key) in enumerate(cells):
+                it = SortItem(txt, key)
+                if c == 0:
+                    it.setData(Qt.UserRole + 1, r["mid"])
+                    it.setToolTip(f"Match {r['mid']}. Next: {nxt}")
+                if c in (3, 5):
+                    it.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                t.setItem(i, c, it)
+        t.setSortingEnabled(True)
+        for c in range(1, 7):                   # the name takes the rest of the width
+            t.resizeColumnToContents(c)
+            t.setColumnWidth(c, t.columnWidth(c) + 12)
+        missing = [r["mid"] for r in rows if r["mid"] not in self.details]
+        if missing and not getattr(self, "_det_busy", False):
+            self._det_busy = True
+
+            def done(res):
+                self._det_busy = False
+                self.details.update(res)
+                self.sig = None
+                self._render()
+            run_bg(self.win.app.match_details, missing, done=done, fail=lambda m: setattr(self, "_det_busy", False))
+
+    def _sel_rows(self):
+        mids = []
+        for ix in self.table.selectionModel().selectedRows():
+            it = self.table.item(ix.row(), 0)
+            if it is not None:
+                mids.append(it.data(Qt.UserRole + 1))
+        return [r for r in self.rows_now if r["mid"] in mids]
+
+    def _open_row(self, row):
+        it = self.table.item(row, 0)
+        r = next((x for x in self.rows_now if it is not None and x["mid"] == it.data(Qt.UserRole + 1)), None)
+        if r is None:
+            return
+        if r.get("needs_start"):
+            self.win.open_start(r["mid"])
+        elif r.get("points"):
+            self.win.open_review(r["mid"])
+        else:
+            self.win.status_msg("Nothing to open yet: the app is still cutting this match (see Jobs).")
+
+    def _table_menu(self, pos):
+        mn = self._build_menu(self._sel_rows())
+        if mn is not None:
+            mn.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _build_menu(self, rows):
+        """The Details view's right-click menu for the picked rows (built apart from showing it, so it can be checked
+        without a menu popping up)."""
+        if not rows:
+            return None
+        mn = QMenu(self)
+        mn.setToolTipsVisible(True)
+        win = self.win
+        busy = any(r.get("job") for r in rows)
+        if len(rows) == 1:
+            r = rows[0]
+            a = mn.addAction("Review && score")
+            a.setEnabled(bool(r.get("points")))
+            a.triggered.connect(lambda: win.open_review(r["mid"]))
+            a = mn.addAction("Players")
+            a.setEnabled(bool(r.get("players")))
+            a.triggered.connect(lambda: win.open_review(r["mid"], players=True))
+            if r.get("needs_start"):
+                mn.addAction("Pick the match start").triggered.connect(lambda: win.open_start(r["mid"]))
+            mn.addAction("Open folder").triggered.connect(lambda: open_path(win.app.OUT / r["mid"]))
+            mn.addAction("Rename…").triggered.connect(lambda: win.rename_match(r["mid"], r["title"]))
+            mn.addSeparator()
+        arch = bool(self.archbtn.isChecked())
+        n = f" ({len(rows)})" if len(rows) > 1 else ""
+        a = mn.addAction(("Move back to the Library" if arch else "Archive") + n)
+        a.triggered.connect(lambda: self._archive_many(rows, not arch))
+        a = mn.addAction("Free up space" + n + "…")
+        a.setEnabled(not busy and any(not r.get("recording_removed") for r in rows))
+        a.triggered.connect(lambda: win.free_match_space(rows[0]["mid"]) if len(rows) == 1 else self._free_many(rows))
+        if len(rows) == 1:
+            mn.addSeparator()
+            a = mn.addAction("Delete this match…")
+            a.setEnabled(not busy)
+            a.triggered.connect(lambda: win.delete_match(rows[0]["mid"], rows[0]["title"]))
+        return mn
+
+    def _archive_many(self, rows, on):
+        for r in rows:
+            self.win.app.set_archived(r["mid"], on)
+        self.win.status_msg((f"{len(rows)} matches archived: they're in the Archived view" if len(rows) > 1 else
+                             "Archived: it's in the Library's Archived view") if on else
+                            f"{len(rows)} match(es) moved back to the Library")
+        self.sig = None
+        self.refresh()
+
+    def _free_many(self, rows):
+        """Free up space on several matches at once: one question with the total."""
+        win = self.win
+        rows = [r for r in rows if not r.get("recording_removed") and not win._match_busy(r["mid"])]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sp = {r["mid"]: win.app.match_space(r["mid"])["full"] for r in rows}
+        finally:
+            QApplication.restoreOverrideCursor()
+        sp = {k: v for k, v in sp.items() if v / 1e9 >= 0.05}
+        if not sp:
+            QMessageBox.information(self, APP_NAME, "None of these matches has a full recording left to remove.")
+            return
+        if QMessageBox.question(self, APP_NAME, f"Free up {sum(sp.values()) / 1e9:.1f} GB by removing the full recording "
+                                f"of {len(sp)} matches?\n\nThe finished videos, your marks and fixes, and everything "
+                                "the app worked out stay: you can still watch, review and upload them. Cutting them "
+                                "again or making the scored videos again won't be possible.\n\nThey go to the Recycle "
+                                "Bin (Windows asks first if they're too big for it). Your own footage folders are not "
+                                "touched.") != QMessageBox.Yes:
+            return
+        tot = 0
+        for mid in sp:
+            try:
+                tot += win.app.free_space(mid)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, APP_NAME, f"{mid}: {e}")
+        win.status_msg(f"Freed {tot / 1e9:.1f} GB")
+        self.sig = None
+        self.refresh()
+
+    def refresh(self):
+        if self.busy:
+            return
+        self.busy = True
+
+        def fin(res):
+            self.busy = False
+            self._show(*res)
+        run_bg(lambda: (self.win.app.library(), self.win.app.free_disk_gb(), self.win.app.inbox_scan()), done=fin,
+               fail=lambda m: (setattr(self, "busy", False), self.free.setText(th("⚠ " + m))))
+
+    def _show(self, rows, free, inbox=()):
+        self.free.setText(th(f"{free} GB free on disk" if free is not None else ""))
+        self._show_inbox(inbox)
+        files = {it["mid"]: it["files"] for it in inbox}
+        for r in rows:
+            r["inbox_files"] = files.get(r["mid"], [])
+        if any(r.get("to_check") == "pending" for r in rows):   # counts still being worked out: ask again shortly
+            QTimer.singleShot(1500, self.refresh)
+        arch = self.archbtn.isChecked()
+        n_arch = sum(1 for r in rows if r.get("archived"))
+        self.archbtn.setText(f"Archived ({n_arch})" if n_arch else "Archived")
+        self.rows_arch = self._ordered([r for r in rows if bool(r.get("archived")) == arch])
+        self._render()
+
+    def _render(self):
+        arch = self.archbtn.isChecked()
+        q = self.search.text().strip()
+        rows = [r for r in getattr(self, "rows_arch", []) if not q or self._match(r, q)]
+        det = self.vdet.isChecked()
+        sig = json.dumps([arch, det, q, sorted(self.details)] + [{k: v for k, v in r.items() if k != "mtime"}
+                                                                  for r in rows], sort_keys=True, default=str)
+        if sig == self.sig:
+            return
+        self.sig = sig
+        self.rows_now = rows
+        # keep where the user was scrolled (the user 2026-12-11: actions reloaded the list and left it at the bottom)
+        bars = [w.verticalScrollBar() for w in (self.area, self.table)]
+        keep = [b.value() for b in bars]
+
+        def back():
+            for b, v in zip(bars, keep):
+                b.setValue(min(v, b.maximum()))
+        QTimer.singleShot(0, back)
+        QTimer.singleShot(120, back)                 # again once the cards' sizes have settled
+        if det:
+            self._fill_table(rows)
+            return
+        self.sig = sig
+        for c in self.cards:
+            # NOT setParent(None) + deleteLater(): that hands the card to Python AND has Qt delete it, so it was freed
+            # twice (Qt, then Python's garbage collector) -> random crashes (access violation / 0xc0000374, 2026-11-14).
+            self.grid.removeWidget(c)
+            c.hide()
+            c.deleteLater()
+        self.cards = []
+        self.empty.setParent(None)
+        if not rows:
+            self.empty.setText(f"No match matches “{q}”." if q else
+                               "No archived matches. Archive one from its card's More ▾ menu." if arch else
+                               "No matches yet. Drop footage in your inbox folder (Settings) or use + New match.")
+            self.grid.addWidget(self.empty, 0, 0)
+        for r in rows:
+            c = MatchCard(self.win, r)
+            self.cards.append(c)
+            self._thumb(c, r)
+        self.cols = 0
+        self._relayout()
+
+    def _show_inbox(self, inbox):
+        d = self.win.app.load_settings().get("inbox_dir") or ""
+        self.new_items = [it for it in inbox if it["state"] == "new"]
+        self.inbox.show()
+        if not d:
+            self.inbox_l.setText("<b>Inbox:</b> not set up yet. Pick a folder to drop new footage into; new "
+                                 "recordings then show up here with a <b>Cut it</b> button. (Or use + New match.)")
+            self.inbox_b.setText("Set inbox folder…")
+            self.inbox_b.show()
+            return
+        if self.new_items:
+            names = ", ".join(f"{it['mid']} ({it['gb']} GB)" for it in self.new_items[:4])
+            self.inbox_l.setText(th(f"<b>Inbox:</b> {len(self.new_items)} new recording"
+                                 f"{'s' if len(self.new_items) != 1 else ''}: {esc(names)}"))
+            self.inbox_b.setText(th(f"Cut {'them' if len(self.new_items) > 1 else 'it'}"))
+            self.inbox_b.show()
+        else:
+            busy = sum(1 for it in inbox if it["state"] == "cutting")
+            self.inbox_l.setText(th(f"<b>Inbox</b> <span style='color:#5a6578'>({esc(d)}):</span> "
+                                 + (f"{busy} being cut." if busy else "nothing new. Drop the next match's footage here.")))
+            self.inbox_b.hide()
+
+    def process_inbox(self):
+        if not (self.win.app.load_settings().get("inbox_dir") or ""):
+            self.win.tabs.setCurrentWidget(self.win.setp)          # the Inbox folder row is in Settings > Files
+            self.win.status_msg("Settings > Files > Inbox folder: Choose…, then Save.")
+            return
+        # the user 2026-12-06: Cut it should be the same as New match, so who played (and the scores) can go in
+        # before the cut; one New match window per new recording, filled in (Cancel skips that one)
+        n = 0
+        for k, it in enumerate(list(self.new_items)):
+            dlg = NewMatchDialog(self.win, prefill=it, step=(k + 1, len(self.new_items)))
+            if dlg.exec() == QDialog.Accepted:
+                n += 1
+        if n:
+            self.win.status_msg(f"{n} recording(s) added to Jobs")
+            self.sig = None
+            self.refresh()
+
+    def _thumb(self, card, r):
+        mid = r["mid"]
+        sheet = self.win.app.OUT / mid / "start_check.jpg"
+        key = (mid, round(r["mtime"]), r.get("first_s"))
+        if key in self.thumbs:
+            card.set_thumb(self.thumbs[key])
+            return
+
+        def load():
+            if sheet.exists():
+                return ("img", str(sheet))
+            if r.get("proxy") and r.get("first_s") is not None:
+                return ("jpg", self.win.app.thumb(mid, r["first_s"] + 1.5, 336))
+            return None
+
+        def done(res):
+            if not res:
+                return
+            if res[0] == "img":
+                pm = QPixmap(res[1])
+                pm = pm.copy(0, 0, min(320, pm.width()), min(180, pm.height()))     # first tile of the sheet
+            elif res[1]:
+                pm = jpeg_pixmap(res[1])
+            else:
+                return
+            self.thumbs[key] = pm
+            try:
+                card.set_thumb(pm)
+            except RuntimeError:
+                pass                               # the card was rebuilt meanwhile
+        run_bg(load, done=done, fail=lambda m: None)
+
+    def _order(self):
+        return [x for x in str(self.win.app.load_settings().get("library_order") or "").split(",") if x]
+
+    def _ordered(self, rows):
+        """The user's dragged order (Settings library_order); matches not in it yet (new ones) stay on top as before."""
+        pos = {m: k for k, m in enumerate(self._order())}
+        if not pos:
+            return rows
+        return [r for r in rows if r["mid"] not in pos] + sorted((r for r in rows if r["mid"] in pos),
+                                                                  key=lambda r: pos[r["mid"]])
+
+    def move_match(self, mid, target, after=False):
+        """Drop of card `mid` on card `target`: before it (or after it, dropped on its right half)."""
+        if mid == target:
+            return
+        order = [r["mid"] for r in getattr(self, "rows_arch", [])]
+        if mid not in order or target not in order:
+            return
+        order.remove(mid)
+        order.insert(order.index(target) + (1 if after else 0), mid)
+        rest = [m for m in self._order() if m not in order]           # archived / not shown: keep their places after
+        self.win.app.save_settings({"library_order": ",".join(order + rest)})
+        log_event(f"library: moved {mid} {'after' if after else 'before'} {target}")
+        self.rows_arch = self._ordered(self.rows_arch)
+        self.sig = None
+        self._render()
+
+    def _drop_filter(self, ev):
+        t = ev.type()
+        if t in (QEvent.DragEnter, QEvent.DragMove):
+            if ev.mimeData().hasFormat(MatchCard.MIME):
+                ev.acceptProposedAction()
+                return True
+        elif t == QEvent.Drop and ev.mimeData().hasFormat(MatchCard.MIME):
+            mid = bytes(ev.mimeData().data(MatchCard.MIME)).decode()
+            p = ev.position().toPoint()
+            cards = [c for c in self.cards if c.isVisible()]
+            if cards:
+                tgt = min(cards, key=lambda c: (c.geometry().center() - p).manhattanLength())
+                self.move_match(mid, tgt.r["mid"], after=p.x() > tgt.geometry().center().x())
+            ev.acceptProposedAction()
+            return True
+        return False
+
+    def eventFilter(self, o, e):
+        if o is getattr(self, "inner", None) and self._drop_filter(e):
+            return True
+        return super().eventFilter(o, e)
+
+    def _relayout(self):
+        cols = max(1, (self.area.viewport().width() - 10) // 372)
+        if cols == self.cols:
+            return
+        self.cols = cols
+        for c in self.cards:
+            self.grid.removeWidget(c)
+        for i, c in enumerate(self.cards):
+            self.grid.addWidget(c, i // cols, i % cols)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._relayout()
+
+
+# ---------------------------------------------------------------- New match
+class NewMatchDialog(QDialog):
+    """+ New match (Library): a folder, a video file or a YouTube link, cut with the defaults from Settings."""
+
+    def __init__(self, win, prefill=None, step=None):
+        super().__init__(win)
+        self.win = win
+        self.info = None
+        self.setWindowTitle("New match" + (f" – from the inbox ({step[0]} of {step[1]})" if step and step[1] > 1
+                                           else " – from the inbox" if prefill else ""))
+        self.resize(720, 260)
+        lay = QVBoxLayout(self)
+        box = QGroupBox("YouTube link, GoPro chapter folder, or video file")
+        bl = QVBoxLayout(box)
+        self.inp = QLineEdit()
+        self.inp.setPlaceholderText("https://www.youtube.com/watch?v=…   or   a folder / video file on this PC")
+        f = self.inp.font()
+        f.setPointSize(f.pointSize() + 2)
+        self.inp.setFont(f)
+        bl.addWidget(self.inp)
+        row = QHBoxLayout()
+        b = QPushButton("📁 Choose folder…")
+        b.clicked.connect(self.pick_folder)
+        row.addWidget(b)
+        b = QPushButton("🎞 Choose video file…")
+        b.clicked.connect(self.pick_file)
+        row.addWidget(b)
+        row.addStretch(1)
+        bl.addLayout(row)
+        self.msg = QLabel()
+        self.msg.setWordWrap(True)
+        bl.addWidget(self.msg)
+        self.recbox = QWidget()
+        self.recl = QVBoxLayout(self.recbox)
+        self.recl.setContentsMargins(0, 0, 0, 0)
+        self.recg = QButtonGroup(self)
+        bl.addWidget(self.recbox)
+        lay.addWidget(box)
+        # the match's name from the start (the user: "that's the match with me and J against S and J"); the teams are
+        # added in Match setup once the players are named
+        nb = QGroupBox("Match name")
+        nl = QHBoxLayout(nb)
+        nl.addWidget(QLabel("Type"))
+        self.kind = QComboBox()
+        self.kind.setEditable(True)
+        try:
+            self.kind.addItems(self.win.app.past_kinds())
+        except Exception:  # noqa: BLE001
+            self.kind.addItems(["Doubles"])
+        self.kind.setToolTip("e.g. Mixed 8.5 Doubles. Types you used before are in the list.")
+        self.kind.setMinimumWidth(190)
+        nl.addWidget(self.kind)
+        nl.addWidget(QLabel("Name"))
+        self.title = QLineEdit()
+        self.title.setPlaceholderText("Mixed 8.5 Doubles – Sat Nov 29")
+        nl.addWidget(self.title, 1)
+        self.date = ""
+        self._auto_title = True
+        self.title.textEdited.connect(lambda _: setattr(self, "_auto_title", False))
+        self.kind.currentTextChanged.connect(lambda _: self._suggest())
+        self._suggest()
+        lay.addWidget(nb)
+        # the user 2026-12-06: the players' names now, so the Players window (after the match start) only asks who is
+        # who; any names or nicknames, for this match only
+        # 2026-12-06: rows of line-ups (partners or players changing during the recording), the teams as pairs
+        pb = QGroupBox("Who played (optional: any names, initials or nicknames, for this match only)")
+        pl = QVBoxLayout(pb)
+        self.lineups = LineupsEditor(lambda rows: self._sets_title())
+        pl.addWidget(self.lineups)
+        lay.addWidget(pb)
+        sb = QGroupBox("What was played (normally leave it: best of 3)")
+        self.sb = sb
+        sbl = QVBoxLayout(sb)
+        self.sets = SetsEditor(lambda plan, tb: None)
+        self.sets.set_from({})
+        sbl.addWidget(self.sets)
+        lay.addWidget(sb)
+        lay.addWidget(QLabel(th("<span style='color:#5a6578'>Cut with your default settings (Settings tab). "
+                             "Progress shows on the match's card in the Library.</span>")))
+        self.mid = ""                                  # the picked recording when a folder holds several
+        r3 = QHBoxLayout()
+        self.go = QPushButton("Start cutting")
+        self.go.setEnabled(False)
+        self.go.setMinimumWidth(140)
+        self.go.clicked.connect(self.start)
+        r3.addWidget(self.go)
+        self.gomsg = QLabel()
+        r3.addWidget(self.gomsg, 1)
+        b = QPushButton("Cancel")
+        b.clicked.connect(self.reject)
+        r3.addWidget(b)
+        lay.addLayout(r3)
+        lay.addStretch(1)
+        self.t = QTimer(self)
+        self.t.setSingleShot(True)
+        self.t.setInterval(400)
+        self.t.timeout.connect(self.inspect)
+        self.inp.textChanged.connect(lambda _: self.t.start())
+        self.seq = 0
+        if prefill:
+            self.mid = prefill.get("mid") or ""
+            self.inp.setText(str(prefill.get("input") or ""))
+
+    def _sets_title(self):
+        many = len({json.dumps(sorted(sorted(str(x).strip().lower() for x in t) for t in r.get("teams") or []))
+                    for r in self.lineups.get()}) > 1
+        self.sb.setTitle("How each line-up was played (its own scoreboard; normally leave it: best of 3)" if many
+                         else "What was played (normally leave it: best of 3)")
+
+    def _suggest(self):
+        if self._auto_title:
+            from review import suggest_title
+            self.title.setText(th(suggest_title(self.kind.currentText(), (), self.date)))
+
+    def _start_dir(self):
+        v = self.inp.text().strip().strip('"')
+        if v and Path(v).exists():
+            return str(Path(v) if Path(v).is_dir() else Path(v).parent)
+        d = Path.home() / "Desktop" / "Tennis"
+        return str(d if d.exists() else Path.home() / "Desktop")
+
+    def pick_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Choose the folder with the GoPro chapters (GX01xxxx.MP4 …)",
+                                             self._start_dir())
+        if d:
+            self.inp.setText(th(str(Path(d))))
+
+    def pick_file(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Choose a match video", self._start_dir(),
+                                           "Videos (*.mp4 *.mov *.m4v *.mkv *.webm *.avi *.mts *.ts);;All files (*.*)")
+        if f:
+            self.inp.setText(th(str(Path(f))))
+
+    def _clear_recs(self):
+        for b in self.recg.buttons():
+            self.recg.removeButton(b)
+        while self.recl.count():
+            it = self.recl.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+
+    def inspect(self):
+        v = self.inp.text().strip()
+        self._clear_recs()
+        self.go.setEnabled(False)
+        self.info = None
+        self.seq += 1
+        seq = self.seq
+        if not v:
+            self.msg.setText("")
+            return
+        self.msg.setText("Checking…")
+
+        def done(r):
+            if seq != self.seq:
+                return
+            self.info = r
+            ok = r.get("ok")
+            try:
+                self.date = self.win.app.recording_date(v, r.get("mid"))
+            except Exception:  # noqa: BLE001
+                self.date = ""
+            self._suggest()
+            txt = ("✓ " if ok else "⚠ ") + (r.get("message") or "") + (f"  →  match id {r['mid']}" if r.get("mid") else "")
+            self.msg.setText(th(f"<span style='color:{'#1f8f5a' if ok else '#c4314b'}'>{esc(txt)}</span>"))
+            if ok and len(r.get("recordings") or []) > 1:
+                for x in r["recordings"]:
+                    rb = QRadioButton(f"Recording {x['id']}  ({x['chapters']} chapter(s), {x['gb']} GB)")
+                    rb.toggled.connect(lambda on, i=x["id"]: on and (setattr(self, "mid", i), self.go.setEnabled(True)))
+                    self.recg.addButton(rb)
+                    self.recl.addWidget(rb)
+                    if str(x["id"]) == str(self.mid):      # from the inbox: that recording
+                        rb.setChecked(True)
+                return
+            self.go.setEnabled(bool(ok))
+
+        def fail(m):
+            if seq == self.seq:
+                self.msg.setText(th(f"<span style='color:#c4314b'>⚠ {esc(m)}</span>"))
+        run_bg(self.win.app.inspect_input, v, done=done, fail=fail)
+
+    def start(self):
+        self.go.setEnabled(False)
+        body = {"input": self.inp.text().strip(), "mid": self.mid, "settings": {},
+                "title": self.title.text().strip(), "kind": self.kind.currentText().strip(),
+                "sets_plan": self.sets.plan(), "match_tb": self.sets.match_tb(),
+                "roster": self.lineups.names(), "lineups": self.lineups.get(),
+                "title_fixed": not self._auto_title}
+
+        def done(j):
+            self.win.status_msg("Cutting started. Progress shows on the match's card (details: Jobs tab).")
+            self.win.tabs.setCurrentWidget(self.win.lib)
+            self.win.lib.refresh()
+            self.accept()
+
+        def fail(m):
+            self.gomsg.setText(th(f"<span style='color:#c4314b'>⚠ {esc(m)}</span>"))
+            self.go.setEnabled(True)
+        run_bg(self.win.app.new_match_job, body, done=done, fail=fail)
+
+
+# ---------------------------------------------------------------- Jobs
+STATUS_TXT = {"queued": "Queued", "running": "Running", "done": "Done", "failed": "Failed", "cancelled": "Cancelled",
+              "needs_start": "Pick the start", "interrupted": "Interrupted"}
+STATUS_COL = {"running": "#8a6d00", "done": "#1f8f5a", "failed": "#c4314b", "needs_start": "#b36b00",
+              "interrupted": "#b36b00"}
+
+
+def job_view(app, j):
+    """The extra live fields the browser's /api/jobs added: log tail, tool output, YOLO percentage."""
+    j = dict(j)
+    j["log_tail"] = app.tail(Path(j["log"]), 60) if j["status"] != "queued" else []
+    j["tool_tail"] = []
+    if j["status"] == "running" and j.get("mid"):
+        al = app.OUT / j["mid"] / "autocut.log"
+        if al.exists() and al.stat().st_mtime >= (j.get("started") or 0):
+            j["tool_tail"] = app.tail(al, 8)
+            pm = [re.fullmatch(r"(\d+)/(\d+)", x.strip()) for x in j["tool_tail"]]
+            pm = [x for x in pm if x]
+            if pm and (j.get("step") or "").startswith("Finding the players (slowest"):   # people.py, not the helpers
+                a, b = map(int, pm[-1].groups())
+                j["detail"] = f"{100 * a / max(b, 1):.0f} %"
+    return j
+
+
+class JobsPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.cur = None
+        self.jobs = []
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("<b style='font-size:14pt'>Jobs</b>"))
+        n = QLabel("One heavy job runs at a time; the others wait. A crash (e.g. the graphics card busy) resumes by itself "
+                   "up to 4 times, keeping finished steps. Closing the app stops a running job; it can be resumed here.")
+        n.setWordWrap(True)
+        n.setStyleSheet(th("color:#5a6578"))
+        lay.addWidget(n)
+        sp = QSplitter(Qt.Vertical)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Status", "Match", "Title", "Step", "Time"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tree.setColumnWidth(0, 110)
+        self.tree.setColumnWidth(1, 120)
+        self.tree.setColumnWidth(3, 330)
+        self.tree.itemSelectionChanged.connect(self._sel)
+        sp.addWidget(self.tree)
+        det = QWidget()
+        dl = QVBoxLayout(det)
+        dl.setContentsMargins(0, 0, 0, 0)
+        self.d_title = QLabel()
+        self.d_title.setWordWrap(True)
+        self.d_title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.d_step = QLabel()
+        self.d_step.setWordWrap(True)
+        self.d_res = QLabel()
+        self.d_res.setWordWrap(True)
+        self.d_err = QLabel()
+        self.d_err.setWordWrap(True)
+        self.d_err.setStyleSheet(th("color:#c4314b"))
+        self.d_err.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.d_set = QLabel()
+        self.d_set.setStyleSheet(th("color:#5a6578"))
+        for x in (self.d_title, self.d_step, self.d_res, self.d_err, self.d_set):
+            dl.addWidget(x)
+        br = QHBoxLayout()
+        self.b_cancel = QPushButton("Cancel")
+        self.b_retry = QPushButton("Try again")
+        self.b_start = QPushButton("Pick the match start")
+        self.b_review = QPushButton("Review && score")
+        self.b_folder = QPushButton("Open folder")
+        self.b_remove = QPushButton("Remove from list")
+        for b in (self.b_cancel, self.b_retry, self.b_start, self.b_review, self.b_folder, self.b_remove):
+            br.addWidget(b)
+        br.addStretch(1)
+        dl.addLayout(br)
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setFont(QFont("Consolas", 9))
+        self.log.setLineWrapMode(QPlainTextEdit.NoWrap)
+        dl.addWidget(self.log, 1)
+        sp.addWidget(det)
+        sp.setSizes([260, 420])
+        lay.addWidget(sp, 1)
+        self.b_cancel.clicked.connect(lambda: self._op("cancel"))
+        self.b_retry.clicked.connect(lambda: self._op("retry"))
+        self.b_remove.clicked.connect(lambda: self._op("remove"))
+        self.b_start.clicked.connect(lambda: self.cur and self.cur.get("mid") and win.open_start(self.cur["mid"]))
+        self.b_review.clicked.connect(lambda: self.cur and self.cur.get("mid") and win.open_review(self.cur["mid"]))
+        self.b_folder.clicked.connect(self._open_folder)
+        self._show_detail(None)
+
+    def _open_folder(self):
+        j = self.cur
+        if not j:
+            return
+        if j.get("task") == "share":                  # the folder the copy (and the zip) went into
+            open_path(Path(j.get("input") or ""))
+        elif j.get("mid"):
+            open_path(self.win.app.OUT / j["mid"])
+
+    def select(self, jid):
+        self._want = jid
+        self.refresh()
+
+    def refresh(self):
+        app = self.win.app
+        jobs = app.JOBS.snapshot()[-60:][::-1]
+        self.jobs = jobs
+        want = getattr(self, "_want", None) or (self.cur or {}).get("id")
+        self._want = None
+        self.tree.blockSignals(True)
+        if self.tree.topLevelItemCount() != len(jobs) or any(
+                self.tree.topLevelItem(i).data(0, Qt.UserRole) != j["id"] for i, j in enumerate(jobs)):
+            self.tree.clear()
+            for j in jobs:
+                it = QTreeWidgetItem()
+                it.setData(0, Qt.UserRole, th(j["id"]))
+                self.tree.addTopLevelItem(it)
+        for i, j in enumerate(jobs):
+            it = self.tree.topLevelItem(i)
+            el = dur((j.get("ended") or time.time()) - j["started"]) if j.get("started") else ""
+            it.setText(0, th(STATUS_TXT.get(j["status"], j["status"])))
+            it.setForeground(0, QBrush(QColor(th(STATUS_COL.get(j["status"], "#5a6578")))))
+            it.setText(1, j.get("mid") or "")
+            it.setText(2, j.get("title") or j.get("input") or "")
+            it.setToolTip(2, j.get("input") or "")
+            pg = self.win.app.job_progress(j, jobs) if j["status"] == "running" else None
+            it.setText(3, th((f"{pg['text']} · " if pg else "") + (j.get("step") or "")
+                       + (f" · {j['detail']}" if j.get("detail") else "")))
+            it.setToolTip(3, th(self.win.app.progress_tip(pg)))
+            it.setText(4, th(el))
+            if j["id"] == want:
+                it.setSelected(True)
+                self.tree.setCurrentItem(it)
+        if want is None and jobs and not self.tree.selectedItems():
+            self.tree.topLevelItem(0).setSelected(True)
+        self.tree.blockSignals(False)
+        self._sel()
+
+    def _sel(self):
+        its = self.tree.selectedItems()
+        jid = its[0].data(0, Qt.UserRole) if its else None
+        j = next((x for x in self.jobs if x["id"] == jid), None)
+        self._show_detail(job_view(self.win.app, j) if j else None)
+
+    def _show_detail(self, j):
+        self.cur = j
+        for b in (self.b_cancel, self.b_retry, self.b_start, self.b_review, self.b_folder, self.b_remove):
+            b.setVisible(False)
+        if not j:
+            self.d_title.setText(th("<span style='color:#5a6578'>No jobs yet. Add a match with + New match on the Library tab.</span>"))
+            for x in (self.d_step, self.d_res, self.d_err, self.d_set):
+                x.setText("")
+            self.log.setPlainText("")
+            return
+        s = j.get("settings") or {}
+        what = f"from {hms(j['start'])}" if j.get("start") else "find points" if j.get("start") == 0 else ""
+        share = j.get("task") == "share"
+        kind = ("copy to share" if share else "graphics-card speed-up" if j.get("task") == "speedpack"
+                else "cut + render" if j.get("render") else "find points (no video yet)")
+        el = dur((j.get("ended") or time.time()) - j["started"]) if j.get("started") else ""
+        meta = " · ".join(x for x in [f"match {j['mid']}" if j.get("mid") else "", kind, what, el,
+                                      f"attempt {j['attempt']}" if j.get("attempt", 0) > 1 else ""] if x)
+        self.d_title.setText(th(f"<b>{esc(j.get('title') or j['input'])}</b><br><span style='color:#5a6578'>{esc(meta)}</span>"))
+        col = STATUS_COL.get(j["status"], "#5a6578")
+        self.d_step.setText(th(f"<b style='color:{col}'>{STATUS_TXT.get(j['status'], j['status'])}</b> · {esc(j.get('step'))}"
+                            + (f" <span style='color:#5a6578'>· {esc(j['detail'])}</span>" if j.get("detail") else "")))
+        r = j.get("result") or {}
+        res = ""
+        if r.get("points"):
+            res = f"{r['points']} points, {r.get('play_min')} min of play, {r.get('faults')} faults/lets cut"
+            if r.get("guess") is not None and j.get("start") == 0:
+                res += f", warm-up guess {hms(r['guess'])}"
+            if r.get("video"):
+                res += f" → {r['video']}"
+            if r.get("exported"):
+                res += f" (copied to {r['exported']})"
+        self.d_res.setText(th(esc(res)))
+        self.d_err.setText(th("⚠ " + j["error"] if j.get("error") else ""))
+        self.d_set.setText(th(" · ".join(x for x in ["faults " + ("shown" if s.get("show_faults") else "cut"),
+                                                   "new-game start " + str(s.get("start_new_game")),
+                                                   "other starts " + str(s.get("start_other")),
+                                                   "end " + str(s.get("end")),
+                                                   "delete download" if s.get("delete_source") else ""] if x)
+                           if not share else ""))
+        st = j["status"]
+        self.b_cancel.setVisible(st in ("running", "queued"))
+        self.b_retry.setVisible(st in ("failed", "cancelled", "interrupted"))
+        self.b_retry.setText(th("Resume" if st == "interrupted" else "Try again"))
+        self.b_start.setVisible(st == "needs_start" and bool(j.get("mid")))
+        self.b_review.setVisible(st == "done" and bool(j.get("mid")) and bool(j.get("render")))
+        self.b_folder.setVisible((bool(j.get("mid")) or (share and st == "done")) and st != "queued")
+        self.b_remove.setVisible(st != "running")
+        lines = list(j.get("log_tail") or [])
+        if j.get("tool_tail"):
+            lines += ["--- tool output ---"] + j["tool_tail"]
+        txt = "\n".join(lines)
+        if txt != self.log.toPlainText():
+            sb = self.log.verticalScrollBar()
+            at_end = sb.value() >= sb.maximum() - 2
+            self.log.setPlainText(txt)
+            if at_end:
+                sb.setValue(sb.maximum())
+
+    def _op(self, op):
+        j = self.cur
+        if not j:
+            return
+        if op == "cancel" and QMessageBox.question(self, APP_NAME, "Cancel this job? Finished steps are kept.") \
+                != QMessageBox.Yes:
+            return
+        jobs = self.win.app.JOBS
+        if op == "cancel":
+            threading.Thread(target=jobs.cancel, args=(j["id"],), daemon=True).start()
+        else:
+            {"retry": jobs.requeue, "remove": jobs.remove}[op](j["id"])
+        QTimer.singleShot(300, self.refresh)
+
+
+# ---------------------------------------------------------------- Match start check
+class StartPage(QWidget):
+    def __init__(self, win, mid):
+        super().__init__()
+        self.win, self.mid = win, mid
+        app = win.app
+        d = app.start_check(mid)
+        self.d = d
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel(th(f"<b style='font-size:14pt'>Match start: {esc(d['title'])}</b>")))
+        top.addStretch(1)
+        lay.addLayout(top)
+        cands = d["candidates"]
+
+        def near(t):
+            return min(range(len(cands)), key=lambda i: abs(cands[i]["s"] - t)) if cands else -1
+        gi = near(d["guess"]) if d.get("guess") and cands else -1
+        fi = near(d["first_now"]) if d.get("first_now") is not None and cands else -1
+        txt = ("The warm-up is often detected as points. Click a picture to watch that moment on the left, then press "
+               "<b>Match starts here</b> on the first real point (or double-click it): everything before it is dropped and "
+               "the points video is made (finished steps are reused, so this is quick apart from the video encoding).")
+        if gi >= 0:
+            txt += " <span style='color:#b36b00'>Orange</span> = the app's own warm-up guess."
+        if fi >= 0 and d.get("start"):
+            txt += f" <span style='color:#1f8f5a'>Green</span> = the current start ({hms(d['start'], True)})."
+        if d.get("start_unsure"):
+            txt += ("<br><b>The app guessed this start</b> and carried on so you didn't have to wait. It wasn't sure, "
+                    "so check the first point: if it's wrong, pick the right one here.")
+        elif d.get("start_auto"):
+            txt += ("<br><b>The app picked this start itself</b> (the end of the warm-up: four players at the "
+                    "baselines, then a break, then the first doubles set-up). If it's wrong, pick the right point.")
+        if d.get("scored"):
+            txt += (f"<br><span style='color:#c4314b'>⚠ You have already scored {d['scored']} point(s) of this match. "
+                    "Changing the start changes the point list, so the marks may no longer line up.</span>")
+        if not d.get("input"):
+            txt += ("<br><span style='color:#c4314b'>⚠ The app cannot tell where this match came from, so it cannot "
+                    "re-run it.</span>")
+        n = QLabel(th(txt))
+        n.setWordWrap(True)
+        lay.addWidget(n)
+        sp = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        proxy = app.WORK / mid / "raw_proxy.mp4"
+        self.vp = None
+        if d.get("proxy") and proxy.exists():
+            self.vp = VideoPanel(self, time_fn=lambda s: "recording " + hms(s, True))
+            self.vp.load(proxy)
+            ll.addWidget(self.vp, 1)
+        elif d.get("sheet"):
+            im = QLabel()
+            im.setPixmap(QPixmap(str(app.OUT / mid / "start_check.jpg")).scaledToWidth(640, Qt.SmoothTransformation))
+            ll.addWidget(im, 1)
+        r1 = QHBoxLayout()
+        r1.addWidget(QLabel("Or type the start time"))
+        self.mst = QLineEdit()
+        self.mst.setPlaceholderText("h:mm:ss")
+        self.mst.setMaximumWidth(110)
+        r1.addWidget(self.mst)
+        b = QPushButton("Use this time")
+        b.clicked.connect(self.use_typed)
+        r1.addWidget(b)
+        if self.vp:
+            b = QPushButton("← video position")
+            b.clicked.connect(lambda: self.mst.setText(th(hms(self.vp.position(), True))))
+            r1.addWidget(b)
+        r1.addStretch(1)
+        ll.addLayout(r1)
+        r2 = QHBoxLayout()
+        if d.get("start"):
+            b = QPushButton(f"✂ Cut again from the current start ({hms(d['start'], True)})")
+            b.setToolTip("The start is already right: cut the match again with the latest cutting rules. "
+                         "The who-won guesses and camera checks are made again too.")
+            b.setStyleSheet(th("QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"))
+            b.clicked.connect(lambda: self.confirm(float(d["start"]), hms(d["start"], True)))
+            r2.addWidget(b)
+        b = QPushButton("Keep every point (no warm-up)")
+        b.clicked.connect(lambda: self.confirm(0))
+        r2.addWidget(b)
+        if d.get("needs_start") and d.get("guess"):
+            b = QPushButton(f"Use the app's guess ({hms(d['guess'], True)})")
+            b.clicked.connect(lambda: self.confirm(None))
+            r2.addWidget(b)
+        r2.addStretch(1)
+        ll.addLayout(r2)
+        sp.addWidget(left)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(QLabel(th(f"<span style='color:#5a6578'>{len(cands)} of {d['total']} detected points, "
+                            f"in recording time</span>")))
+        self.lst = QListWidget()
+        self.lst.setViewMode(QListWidget.IconMode)
+        self.lst.setIconSize(QSize(224, 126))
+        self.lst.setGridSize(QSize(240, 172))
+        self.lst.setResizeMode(QListWidget.Adjust)
+        self.lst.setMovement(QListWidget.Static)
+        self.lst.setWordWrap(True)
+        self.lst.setUniformItemSizes(True)
+        ph = QPixmap(224, 126)
+        ph.fill(QColor(th("#000")))
+        for i, c in enumerate(cands):
+            tag = "  [guess]" if i == gi else "  [current]" if (i == fi and d.get("start")) else ""
+            it = QListWidgetItem(QIcon(ph), f"{hms(c['s'], True)}  #{i + 1} · {round(c['e'] - c['s'])} s{tag}")
+            it.setData(Qt.UserRole, th(c["s"]))
+            if i == gi:
+                it.setBackground(QColor(th("#ffe2b0")))
+            elif i == fi and d.get("start"):
+                it.setBackground(QColor(th("#c8f0d8")))
+            self.lst.addItem(it)
+        self.lst.itemClicked.connect(lambda it: self.vp and self.vp.seek(it.data(Qt.UserRole), True))
+        self.lst.itemDoubleClicked.connect(lambda it: self.pick(it))
+        rl.addWidget(self.lst, 1)
+        b = QPushButton("✂ Cut from the selected point (the match starts here)")
+        b.clicked.connect(lambda: self.lst.currentItem() and self.pick(self.lst.currentItem()))
+        rl.addWidget(b)
+        sp.addWidget(right)
+        sp.setSizes([620, 600])
+        lay.addWidget(sp, 1)
+        if self.vp and cands:                     # show a frame of the guess (or the first point) right away
+            t0 = cands[gi if gi >= 0 else 0]["s"] + 1.5
+            self.vp.seek(t0, play=False)
+            QTimer.singleShot(800, lambda: self.vp and self.vp.player.pause())
+        if d.get("proxy"):
+            for i, c in enumerate(cands):
+                run_bg(app.thumb, mid, c["s"] + 1.5, 320, done=lambda b, i=i: self._icon(i, b), fail=lambda m: None)
+        if 0 <= gi:
+            self.lst.scrollToItem(self.lst.item(gi))
+
+    def _icon(self, i, b):
+        try:
+            if b:
+                self.lst.item(i).setIcon(QIcon(jpeg_pixmap(b)))
+        except RuntimeError:
+            pass
+
+    def pick(self, it):
+        s = it.data(Qt.UserRole)
+        self.confirm(max(0.0, s - 1.0), hms(s, True))
+
+    def use_typed(self):
+        try:
+            p = [float(x) for x in self.mst.text().strip().split(":")]
+            s = 0.0
+            for x in p:
+                s = s * 60 + x
+        except ValueError:
+            QMessageBox.information(self, APP_NAME, "Type a time like 0:23:30")
+            return
+        self.confirm(s, hms(s, True))
+
+    def confirm(self, s, label=""):
+        txt = ("Use the app's warm-up guess and make the points video?" if s is None else
+               "Keep every detected point and make the points video?" if s == 0 else
+               f"Match starts at {label}: drop everything before it and make the points video?")
+        if QMessageBox.question(self, APP_NAME, txt) != QMessageBox.Yes:
+            return
+        try:
+            j = self.win.app.confirm_start(self.mid, s)
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        if self.vp:
+            self.vp.player.pause()
+        self.win.status_msg("Queued. Watch it on the Jobs tab.")
+        self.win.tabs.setCurrentWidget(self.win.jobsp)
+        self.win.jobsp.select(j["id"])
+
+    def close_page(self):
+        if self.vp:
+            self.vp.stop()
+
+
+# ---------------------------------------------------------------- Players dialog
+class NameBox(QComboBox):
+    """A player's name box in the Players window: pick one of the names typed when the match was added, or type
+    another. Same calls as the plain text box it replaces (text, setText, textChanged, setPlaceholderText)."""
+    textChanged = Signal(str)
+
+    def __init__(self, names, cur=""):
+        super().__init__()
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.NoInsert)
+        self.addItems([""] + list(names))
+        self.setEditText(cur)
+        self.editTextChanged.connect(self.textChanged.emit)
+
+    def text(self):
+        return self.currentText()
+
+    def setText(self, t):
+        self.setEditText(t)
+
+    def setPlaceholderText(self, t):
+        self.lineEdit().setPlaceholderText(t)
+
+
+class PlayersDialog(QDialog):
+    """Name the players. With player identities for the match (work/<id>/player_ids.json) it shows the first serve and
+    puts each name box at that player's feet (the user 2026-11-29), so near / far, Team 1 / Team 2 and who serves come
+    from the picture: Team 1 = the near end at the first point, and the ball button marks the server. Without them it
+    falls back to two lists of pictures with a Swap button."""
+    PIC_W = 1120
+
+    def __init__(self, rw):
+        super().__init__(rw)
+        self.rw = rw
+        m = rw.m
+        self.setWindowTitle(f"Players – {rw.titleed.text().strip() if hasattr(rw, 'titleed') else ''} ".strip(" –")
+                            or f"Players – match {m.mid}")
+        self.resize(1180, 900)
+        P = m.players
+        self.order = list(m.data.get("team_order") or [0, 1])
+        self.names = dict(m.data.get("player_names") or {})
+        self.server = None
+        self.pt_k = 0                                     # which point's serve is shown
+        self.at = None
+        # line-ups (the user 2026-12-06): one picture per line-up; names from the Who played rows
+        self.lu, self.order0, self.servers = 0, None, {}
+        self.vl = m.video_lineups() if (P.get("runs") or []) else [{"point": 0, "teams": None, "new": False}]
+        self.nm_pair, self.nm_i = None, 0
+        try:
+            best, alt = m.names_from_lineups()
+        except Exception as ex:  # noqa: BLE001
+            best = alt = None
+            log_event(f"names from line-ups failed: {ex}")
+        self.by_score = False
+        if best and alt:
+            try:                                          # the typed scores can settle which way round
+                k = m.names_by_score([best, alt])
+            except Exception as ex:  # noqa: BLE001
+                k = None
+                log_event(f"names by score failed: {ex}")
+            if k == 1:
+                best, alt = alt, best
+            self.by_score = k is not None
+        if best and not any(str(v).strip() for v in self.names.values()):
+            self.names.update(best)
+            self.nm_pair = [best, alt] if alt else None
+        try:
+            import first_serve
+            self.at = first_serve.at_start(m.mid)
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"first serve players failed: {ex}")
+        lay = QVBoxLayout(self)
+        top = QHBoxLayout()
+        top.addWidget(QLabel(th(f"Detected: <b>{esc(P.get('format'))}</b> (confidence "
+                             f"{float(P.get('format_confidence') or 0):.2f}).  Format:")))
+        self.fmt = QComboBox()
+        self.fmt.addItems(["doubles", "singles"])
+        self.fmt.setCurrentText(m.data.get("format") or P.get("format") or "doubles")
+        top.addWidget(self.fmt)
+        top.addStretch(1)
+        lay.addLayout(top)
+        self.flags = QLabel()
+        self.flags.setWordWrap(True)
+        self.flags.setStyleSheet(th("color:#c4314b"))
+        lay.addWidget(self.flags)
+        self.lu_btns = []
+        if len(self.vl) > 1:
+            lr = QHBoxLayout()
+            lr.addWidget(QLabel(th("<b>Line-ups:</b>")))
+            g = QButtonGroup(self)
+            g.setExclusive(True)
+            for j, v in enumerate(self.vl):
+                t = ("1 · from the start" if j == 0 else
+                     f"{j + 1} · from {hms(m.points[v['point']][0], True)} · {'new people' if v['new'] else 'new partners'}")
+                b = QPushButton(t)
+                b.setCheckable(True)
+                b.setChecked(j == 0)
+                b.setToolTip("Show this line-up's first serve: check the names and who serves")
+                b.clicked.connect(lambda _=0, j=j: self.show_lineup(j))
+                g.addButton(b)
+                self.lu_btns.append(b)
+                lr.addWidget(b)
+            lr.addStretch(1)
+            lay.addLayout(lr)
+        self.area = QScrollArea()
+        self.area.setFocusPolicy(Qt.NoFocus)
+        self.area.setWidgetResizable(True)
+        lay.addWidget(self.area, 1)
+        foot = QHBoxLayout()
+        # the serve as video, a few seconds on a loop (the user 2026-12-06: who serves is hard to tell from a still,
+        # flipping between line-ups without the video around it)
+        self.clip, self.clip_t, self.clip_item = None, None, None
+        self.play_btn = QPushButton("❚❚ Still picture")
+        self.play_btn.setCheckable(True)
+        self.play_btn.setToolTip("The picture plays a few seconds around the serve, on a loop (no sound). "
+                                 "Click to stop on the serve itself")
+        self.play_btn.toggled.connect(self._toggle_clip)
+        self.play_btn.setVisible(False)
+        foot.addWidget(self.play_btn)
+        self.loop_timer = QTimer(self)
+        self.loop_timer.setInterval(100)
+        self.loop_timer.timeout.connect(self._loop)
+        if self.at:
+            b = QPushButton("Show the next point")
+            b.setToolTip("Someone hidden or blurry? Look at the serve of the next point instead")
+            b.clicked.connect(self.next_point)
+            foot.addWidget(b)
+        b = QPushButton("Swap Team 1 / Team 2")
+        b.setToolTip("Team 1 = the team at the near end (closest to the camera) on the first point. Only if the "
+                     "pictures put a pair in the wrong team")
+        b.clicked.connect(self.swap)
+        # the user 2026-12-06: with the first-serve picture the ends come from the picture itself, so swapping means
+        # nothing there (and puzzled a new user); only the picture lists (no first serve found) offer it
+        b.setVisible(not self.at)
+        foot.addWidget(b)
+        if self.nm_pair:
+            b = QPushButton("Names the other way around")
+            b.setToolTip("The names come from Who played (Match setup). The video can't tell who is who by name: if "
+                         "they're on the wrong people, this swaps them all")
+            b.clicked.connect(self.flip_names)
+            foot.addWidget(b)
+        # guided: one line-up after the other (the user 2026-12-06: picking the ball "is tough when flipping between
+        # partnerings"); Save stays available on every step
+        self.next_btn = QPushButton("Next line-up →")
+        self.next_btn.setToolTip("Check the names and who serves on the next line-up's first serve")
+        self.next_btn.clicked.connect(lambda: self.show_lineup(min(self.lu + 1, len(self.vl) - 1)))
+        self.next_btn.setVisible(len(self.vl) > 1)
+        foot.addWidget(self.next_btn)
+        b = QPushButton("Who played…")
+        b.setToolTip("Change the line-ups or the scores you remember (Match setup). Names typed here are kept")
+        b.clicked.connect(self.to_who_played)
+        foot.addWidget(b)
+        b = QPushButton("Save && use these names")
+        b.setDefault(True)
+        b.clicked.connect(self.save)
+        foot.addWidget(b)
+        b = QPushButton("Close")
+        b.clicked.connect(self.reject)
+        foot.addWidget(b)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setStyleSheet(th("color:#5a6578"))
+        foot.addWidget(self.hint, 1)
+        lay.addLayout(foot)
+        if self.at:
+            self._order_from_picture()
+            self.server = self.at.get("server")
+        self.build()
+
+    def to_who_played(self):
+        """Save what is typed here, then Match setup at its Who played rows (the user 2026-12-06: the Players window
+        needs a way to the line-ups)."""
+        rw = self.rw
+        self.save()
+        rw.open_setup(focus=rw.lued)
+
+    def _saved_server(self, j):
+        """The player already saved as serving first on line-up j's scoreboard (by name), or None."""
+        m = self.rw.m
+        v = self.vl[j]
+        segs = m.segments()
+        k = m.seg_for_change(v["point"])
+        fs = (m.data.get("first_servers") or {}).get(str(k)) if k is not None else None
+        if not fs or not v.get("teams"):
+            return None
+        label = segs[k].get("first_server")
+        nm = fs.get(str(label)) if label is not None else None
+        for pid in ([p_ for t in v["teams"] for p_ in t] if nm else []):
+            if self.names.get(str(pid)) == nm:
+                return pid
+        return None
+
+    def _toggle_clip(self, still):
+        self.play_btn.setText("▶ Play the serve" if still else "❚❚ Still picture")
+        if not self.clip:
+            return
+        if still:
+            self.clip.pause()
+            self.loop_timer.stop()
+            if self.clip_item is not None:
+                self.clip_item.setVisible(False)
+        else:
+            if self.clip_item is not None:
+                self.clip_item.setVisible(True)
+            self.clip.setPosition(int(max(0.0, self.clip_t - 2.0) * 1000))
+            self.clip.play()
+            self.loop_timer.start()
+
+    def _loop(self):
+        # re-checked every tick: a seek asked for before the video has loaded is ignored, and the clip
+        # would then play from the start of the recording (people walking on) instead of the serve
+        pos = self.clip.position() if self.clip else 0
+        if self.clip and not ((self.clip_t - 2.5) * 1000 <= pos <= (self.clip_t + 2.0) * 1000):
+            self.clip.setPosition(int(max(0.0, self.clip_t - 2.0) * 1000))
+
+    def done(self, r):
+        if self.clip:
+            self.loop_timer.stop()
+            self.clip.stop()
+        super().done(r)
+
+    def who(self, p):
+        return self.names.get(str(p)) or f"player {p}"
+
+    def _teams(self):
+        """The teams of the line-up shown: the first one's (Team 1 / 2 by team_order), a later one's as [near, far]
+        at its first point (Team 1 = near, as its scoreboard)."""
+        if self.lu and self.vl[self.lu].get("teams"):
+            return self.vl[self.lu]["teams"]
+        return self.rw.m.players.get("teams") or [[], []]
+
+    def _at_first(self):
+        return self.pt_k == self.vl[self.lu]["point"]
+
+    def _earlier_people(self):
+        """People of the line-up shown who were also on court in an earlier line-up (a later line-up only)."""
+        if not self.lu:
+            return set()
+        k = self.vl[self.lu]["point"]
+        t = self.rw.m.points[k][0] if k < len(self.rw.m.points) else 0
+        lus = (self.rw.m.players or {}).get("lineups") or []
+        return {int(p) for L in lus if float(L.get("from_s", 0)) < t - 1 for p in L.get("players") or []}
+
+    def split_person(self, pid):
+        """"Different person here" (the user 2026-12-14, hazy recording: the video joined a player
+        in line-up 1 and the man who took his place in line-up 2 into one person, so naming one renamed the other)."""
+        import person_split
+        m = self.rw.m
+        k = self.vl[self.lu]["point"]
+        t = m.points[k][0] if k < len(m.points) else 0
+        lus = (m.players or {}).get("lineups") or []
+        later = [L for L in lus if float(L.get("from_s", 0)) >= t - 60] or lus[-1:]
+        L = min(later, key=lambda L: abs(float(L.get("from_s", 0)) - t))
+        old = self.who(pid)
+        if QMessageBox.question(self, APP_NAME, f"Is this someone other than {old}?\n\nFrom line-up {self.lu + 1} on, "
+                                "this player gets a name of their own; the earlier line-ups keep "
+                                f"{old}.") != QMessageBox.Yes:
+            return
+        self.names.update(self.current_names())
+        try:
+            new = person_split.split(m.mid, pid, int(L["from_point"]))
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"person split failed: {ex}")
+            new = None
+        if new is None:
+            self.hint.setText("Couldn't split this player here.")
+            return
+        log_event(f"players: person {pid} split, new person {new} from point {L['from_point']}")
+        m.load_players()
+        self.vl = m.video_lineups() if (m.players.get("runs") or []) else self.vl
+        self.names.pop(str(new), None)
+        self.show_lineup(min(self.lu, len(self.vl) - 1))
+        if str(new) in self.edits:
+            self.edits[str(new)].setFocus()
+            self.hint.setText(th("<b>Type the name of the new player.</b> The earlier line-ups keep "
+                                 f"{esc(old)}."))
+
+    def flip_names(self):
+        self.nm_i = 1 - self.nm_i
+        self.names.update(self.current_names())
+        self.names.update(self.nm_pair[self.nm_i])
+        self.build()
+
+    def show_lineup(self, j):
+        import first_serve
+        self.names.update(self.current_names())
+        if self.lu == 0:
+            self.order0 = list(self.order)
+        self.servers[self.lu] = self.server
+        k = self.vl[j]["point"]
+        pts = self.rw.m.points
+        try:
+            r = first_serve.at_start(self.rw.m.mid, pts[k], k) if k < len(pts) else None
+        except Exception as ex:  # noqa: BLE001
+            r = None
+            log_event(f"first serve players failed: {ex}")
+        self.lu, self.pt_k, self.at = j, k, r
+        self.order = list(self.order0 or self.order) if j == 0 else [0, 1]
+        sv = self._saved_server(j) if j else None
+        # what was clicked here before, else what was saved, else the app's guess from the picture (gold ring)
+        self.server = self.servers.get(j, sv if sv is not None else (r or {}).get("server"))
+        for q, b in enumerate(self.lu_btns):
+            b.setChecked(q == j)
+        self.next_btn.setVisible(j < len(self.vl) - 1)
+        self.build()
+
+    def _team_of(self, pid):
+        for t, tm in enumerate(self._teams()):
+            if pid in tm:
+                return t
+        return None
+
+    def _order_from_picture(self):
+        """Team 1 = the team at the near end in the picture."""
+        near = [p for p in self.at.get("near") or []]
+        teams = [self._team_of(int(p)) for p in near]
+        teams = [t for t in teams if t is not None]
+        if teams:
+            t1 = max(set(teams), key=teams.count)
+            self.order = [t1, 1 - t1]
+
+    def next_point(self):
+        import first_serve
+        self.names.update(self.current_names())
+        pts = self.rw.m.points
+        for k in range(self.pt_k + 1, min(len(pts), self.pt_k + 12)):
+            r = first_serve.at_start(self.rw.m.mid, pts[k], k)
+            if r:
+                self.pt_k, self.at = k, r
+                self.server = None                        # the first server is only known on the first point
+                if self.lu == 0:
+                    self._order_from_picture()
+                self.build()
+                return
+        self.hint.setText("No clear picture of the players in the next points.")
+
+    def _flags(self):
+        fl = []
+        for f in self.rw.m.players.get("flags") or []:
+            note = f.get('note', '')
+            if f.get("kind") == "new_lineup" and not f.get("new"):   # same 4 people (older players.json said "0 new")
+                note = "the partners change here (same players, new pairs)"
+            t = f"⚠ From {hms(f.get('from_s', 0), True)} in the recording: {note.rstrip('.')}."
+            if f.get("teams"):
+                t += " Now " + " vs ".join(" + ".join(self.who(p) for p in tm) for tm in f["teams"]) + "."
+            fl.append(esc(t))
+        self.flags.setText(th("<br>".join(fl)))
+        self.flags.setVisible(bool(fl))
+
+    def _roster(self):
+        """The names typed when the match was added (New match), offered to pick from."""
+        try:
+            aj = json.loads((self.rw.m.out / "app_job.json").read_text(encoding="utf-8"))
+            return [str(x) for x in aj.get("roster") or [] if str(x).strip()]
+        except (OSError, ValueError, AttributeError):
+            return []
+
+    def _edit(self, pid):
+        roster = self._roster()
+        if roster:
+            e = NameBox(roster, self.names.get(str(pid), ""))
+            e.setToolTip("Pick who this is (the names typed when the match was added), or type another")
+            e.setFixedWidth(150)
+        else:
+            e = QLineEdit(self.names.get(str(pid), ""))
+            e.setToolTip("Initials (e.g. AB) keep players anonymous in a posted video; a first name works too")
+            e.setFixedWidth(130)
+        e.setPlaceholderText("initials/name" if not roster else "pick a name")
+        e.textChanged.connect(self.preview)
+        self.edits[str(pid)] = e
+        return e
+
+    def build(self):
+        self._flags()
+        self.edits, self.tn, self.balls = {}, [], {}
+        if self.at:
+            self._build_picture()
+        else:
+            self._build_lists()
+        self.preview()
+
+    # ---- the first serve, names at the players' feet
+    def _build_picture(self):
+        import first_serve
+        m, P = self.rw.m, self.rw.m.players
+        w = QWidget()
+        v = QVBoxLayout(w)
+        img = first_serve.frame(m.mid, self.at["t"])
+        k = self.PIC_W / 1920.0
+        scene = QGraphicsScene(self)
+        boxes = {int(p): b for p, b in self.at["players"].items()}
+        # crop the sky: from a little above the highest player down to the bottom of the picture
+        import numpy as np
+        y0 = int(max(0, min([b[1] for b in boxes.values()] or [0]) - 260))
+        boxes = {p: [b[0], b[1] - y0, b[2], b[3] - y0] for p, b in boxes.items()}
+        if img is not None:
+            img = np.ascontiguousarray(img[y0:])
+            h, wd = img.shape[:2]
+            q = QImage(img.data, wd, h, wd * 3, QImage.Format_RGB888).copy()
+            scene.addPixmap(QPixmap.fromImage(q).scaledToWidth(self.PIC_W, Qt.SmoothTransformation))
+            src = first_serve.ROOT / "work" / m.mid / f"match_{m.mid}.mp4"
+            if src.exists():
+                if self.clip is None:
+                    self.clip = QMediaPlayer(self)            # no audio output: silent
+                    self.clip.setSource(QUrl.fromLocalFile(str(src)))
+                self.clip_item = QGraphicsVideoItem()
+                self.clip_item.setSize(QSizeF(self.PIC_W, 1080 * k))
+                self.clip_item.setPos(0, -y0 * k)
+                scene.addItem(self.clip_item)
+                self.clip.setVideoOutput(self.clip_item)
+                self.clip_t = float(self.at["t"])
+                QTimer.singleShot(0, lambda: self._toggle_clip(self.play_btn.isChecked()))
+        self.play_btn.setVisible(self.clip is not None)
+        H = int((1080 - y0) * k)
+        scene.setSceneRect(0, 0, self.PIC_W, H)
+        # which end is which team, on the picture (Team 1 = the near end on the first point)
+        far_top = min([b[1] for b in boxes.values()] or [0]) * k
+        for txt, col, y in (("Team 1 · near end", TEAM_COL[0], H - 34),
+                            ("Team 2 · far end", TEAM_COL[1], max(4, far_top - 34))):
+            ti = QGraphicsTextItem()
+            ti.setHtml(f"<span style='color:#ffffff; font-size:12pt; font-weight:bold'>{txt}</span>")
+            br = ti.boundingRect()
+            bg = QGraphicsRectItem(0, 0, br.width() + 8, br.height())
+            bg.setBrush(QColor(col)); bg.setPen(QPen(Qt.NoPen)); bg.setOpacity(0.85)
+            bg.setPos(10, y); ti.setPos(14, y)
+            scene.addItem(bg); scene.addItem(ti)
+        grp = QButtonGroup(self)
+        grp.setExclusive(True)
+        tab = []
+        all_ids = [pid for t in self.order for pid in self._teams()[t]]
+        missing, placed = [], []
+        for pid in all_ids:
+            b = boxes.get(pid)
+            if b is None:
+                missing.append(pid)
+                continue
+            x1, y1, x2, y2 = [c * k for c in b]
+            r = QGraphicsRectItem(x1 - 2, y1 - 2, x2 - x1 + 4, y2 - y1 + 4)
+            r.setPen(QPen(QColor(th(TEAM_COL[self.order.index(self._team_of(pid))])), 2))
+            scene.addItem(r)
+            row = QWidget()
+            row.setAttribute(Qt.WA_TranslucentBackground)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(2)
+            e = self._edit(pid)
+            rl.addWidget(e)
+            bt = QToolButton()
+            bt.setIcon(ball_icon())                      # a tennis ball = who serves (not the app's logo)
+            bt.setIconSize(QSize(18, 18))
+            bt.setCheckable(True)
+            # the chosen server must show (the user 2026-12-06: a click changed nothing visible)
+            bt.setStyleSheet("QToolButton{border:2px solid transparent; border-radius:13px; padding:2px;"
+                             " background:transparent}"
+                             "QToolButton:hover{border:2px solid #9aa3b2}"
+                             "QToolButton:checked{border:3px solid #f0b400; background:#fff1b8}")
+            bt.setCursor(Qt.PointingHandCursor)
+            bt.setToolTip("Click the ball beside the player who serves this first point")
+            bt.setFocusPolicy(Qt.NoFocus)
+            bt.setChecked(pid == self.server)
+            bt.toggled.connect(lambda on, pid=pid: on and self._set_server(pid))
+            grp.addButton(bt)
+            self.balls[pid] = bt
+            bt.setVisible(self._at_first())
+            rl.addWidget(bt)
+            px = scene.addWidget(row)
+            pw = row.sizeHint().width()
+            far = pid in [int(x) for x in self.at.get("far") or []]
+            # far end: the box above the head (in the background, clear of the net); near end: at the feet
+            py = max(2, y1 - row.sizeHint().height() - 4) if far else min(H - 30, y2 + 4)
+            ph = row.sizeHint().height()
+            pxx = max(2, min(self.PIC_W - pw - 2, (x1 + x2) / 2 - pw / 2))
+            for _ in range(6):                           # two players side by side: stack their boxes
+                if not any(QRectF(pxx, py, pw, ph).intersects(r_) for r_ in placed):
+                    break
+                py = py - ph - 3 if far else py + ph + 3
+            py = max(2, min(H - ph - 2, py))
+            placed.append(QRectF(pxx, py, pw, ph))
+            px.setPos(pxx, py)
+            px.setZValue(3)
+            tab.append(e)
+        view = QGraphicsView(scene)
+        view.setFixedSize(self.PIC_W + 4, H + 4)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        v.addWidget(view, 0, Qt.AlignHCenter)
+        if missing:
+            mr = QHBoxLayout()
+            mr.addWidget(QLabel("The app didn't find in this picture:"))
+            for pid in missing:
+                mr.addWidget(QLabel(th(f"<span style='color:{TEAM_COL[self.order.index(self._team_of(pid))]}'>"
+                                    f"Team {self.order.index(self._team_of(pid)) + 1}</span>")))
+                e = self._edit(pid)
+                mr.addWidget(e)
+                tab.append(e)
+            mr.addStretch(1)
+            v.addLayout(mr)
+        # close-ups (the old picture strips), named live
+        cl = QHBoxLayout()
+        for pid in all_ids:
+            pl = next((x for x in P["players"] if x["id"] == pid), None)
+            if not pl:
+                continue
+            gb = QGroupBox()
+            gl = QVBoxLayout(gb)
+            title = QLabel()
+            self.tn.append((title, pid))
+            gl.addWidget(title)
+            il = QHBoxLayout()
+            for u in (pl.get("crops") or [])[:2]:
+                f = m.out / u
+                if not f.exists():
+                    continue
+                lb = QLabel()
+                pm = QPixmap(str(f))
+                lb.setPixmap(pm.scaledToHeight(110, Qt.SmoothTransformation))
+                lb.setCursor(Qt.PointingHandCursor)
+                lb.mousePressEvent = lambda ev, pm=pm, pid=pid: self.big(pm, pid)
+                il.addWidget(lb)
+            gl.addLayout(il)
+            if pid in self._earlier_people():
+                sb = QPushButton("Different person here")
+                sb.setToolTip("The app thinks this is someone who also played in an earlier line-up. If it is "
+                              "someone else, click to give them their own name from this line-up on")
+                sb.clicked.connect(lambda _=0, pid=pid: self.split_person(pid))
+                gl.addWidget(sb)
+            cl.addWidget(gb)
+        cl.addStretch(1)
+        v.addLayout(cl)
+        v.addStretch(1)
+        self.area.setWidget(w)
+        tab = [self.edits[str(p)] for p in all_ids if str(p) in self.edits]   # teammate after teammate
+        for a_, b_ in zip(tab, tab[1:]):
+            QWidget.setTabOrder(a_, b_)
+        if tab:
+            QTimer.singleShot(0, tab[0].setFocus)
+        step = (f"<b>Line-up {self.lu + 1} of {len(self.vl)}.</b> " if len(self.vl) > 1 else "")
+        self.hint.setText(th(step + ("<b>Names filled in from Who played; they fit the scores you typed.</b> " if self.by_score and self.nm_pair else "") +
+                             ("Type a name under each player. Click the ball beside whoever serves first. " if self._at_first()
+                           else f"Point {self.pt_k + 1}. ") +
+                          "Team 1 = the near end at the first point. Click a close-up to enlarge it."))
+        if self._at_first() and self.server is not None and self.server in self.balls:
+            self._set_server(self.server)             # the app's guess of the server: say so (gold ring)
+
+    def _set_server(self, pid):
+        self.server = pid
+        n = self.current_names().get(str(pid)) or f"player {pid}"
+        step = (f"<b>Line-up {self.lu + 1} of {len(self.vl)}.</b> " if len(self.vl) > 1 else "")
+        self.hint.setText(th(step + f"<b>Serves first:</b> {esc(n)} (gold ring: the app's guess until you click). "
+                             "Click another ball to change it."))
+
+    # ---- fallback: two lists of pictures
+    def _build_lists(self):
+        P, m = self.rw.m.players, self.rw.m
+        w = QWidget()
+        hl = QHBoxLayout(w)
+        for k, t in enumerate(self.order):
+            box = QGroupBox()
+            bl = QVBoxLayout(box)
+            title = QLabel()
+            self.tn.append((title, ("team", k, t)))
+            bl.addWidget(title)
+            for pid in self._teams()[t]:
+                pl = next((x for x in P["players"] if x["id"] == pid), None)
+                if not pl:
+                    continue
+                row = QHBoxLayout()
+                row.addWidget(self._edit(pid))
+                imgs = QWidget()
+                il = QHBoxLayout(imgs)
+                il.setContentsMargins(0, 0, 0, 0)
+                for u in pl.get("crops") or []:
+                    f = m.out / u
+                    if not f.exists():
+                        continue
+                    lb = QLabel()
+                    pm = QPixmap(str(f))
+                    lb.setPixmap(pm.scaledToHeight(130, Qt.SmoothTransformation))
+                    lb.setCursor(Qt.PointingHandCursor)
+                    lb.mousePressEvent = lambda ev, pm=pm, pid=pid: self.big(pm, pid)
+                    il.addWidget(lb)
+                il.addStretch(1)
+                sc = QScrollArea()
+                sc.setWidget(imgs)
+                sc.setWidgetResizable(True)
+                sc.setFixedHeight(160)
+                sc.setFocusPolicy(Qt.NoFocus)          # Tab goes straight from one name box to the next
+                row.addWidget(sc, 1)
+                bl.addLayout(row)
+            bl.addStretch(1)
+            hl.addWidget(box, 1)
+        self.area.setWidget(w)
+        self.hint.setText("Type initials or a name per player; the team names become e.g. AB/CD or Sam/Alex. "
+                          "Click a picture to enlarge it.")
+
+    def big(self, pm, pid):
+        d = QDialog(self)
+        d.setWindowTitle(self.who(pid))
+        lb = QLabel()
+        lb.setPixmap(pm.scaledToHeight(min(700, max(300, pm.height() * 2)), Qt.SmoothTransformation))
+        QVBoxLayout(d).addWidget(lb)
+        d.exec()
+
+    def current_names(self):
+        return {k: e.text().strip() for k, e in self.edits.items()}
+
+    def preview(self):
+        pn = self.current_names()
+        P = self.rw.m.players
+        if self.server is not None and self._at_first() and "Serves first" in self.hint.text():
+            self._set_server(self.server)             # the server's name as it is typed
+        for title, key in self.tn:
+            if isinstance(key, tuple):                       # list view: a team heading
+                _, k, t = key
+                n = "/".join(x for x in (pn.get(str(p), "") for p in self._teams()[t]) if x)
+                title.setText(th(f"<b>Team {k + 1}</b> <span style='color:#8a6d00'>{'— ' + esc(n) if n else ''}</span>"))
+            else:                                            # picture view: a close-up's caption
+                t = self._team_of(key)
+                k = self.order.index(t) if t in self.order else 0
+                title.setText(th(f"<b style='color:{TEAM_COL[k]}'>{esc(pn.get(str(key)) or '?')}</b> "
+                              f"<span style='color:#5a6578'>Team {k + 1}</span>"))
+
+    def swap(self):
+        self.names.update(self.current_names())
+        self.order = [self.order[1], self.order[0]]
+        self.build()
+
+    def save(self):
+        with self.rw.m.undo_group("players"):
+            self._save()
+
+    def _save(self):
+        m = self.rw.m
+        names = {k: v for k, v in {**self.names, **self.current_names()}.items() if str(v).strip()}
+        self.servers[self.lu] = self.server
+        if self.lu:                                      # the first line-up's Team 1 / 2 and server are the match's
+            self.lu, self.pt_k, self.order = 0, 0, list(self.order0 or [0, 1])
+            self.server = self.servers.get(0)
+        later = {j: pid for j, pid in self.servers.items() if j}
+        m.set_players({"player_names": names, "team_order": self.order, "format": self.fmt.currentText()})
+        if self.at and self.server is not None and self.pt_k == 0 and names.get(str(self.server)):
+            # the ball in the picture settles who serves first: the team, and the player for the rotation
+            t = self._team_of(self.server)
+            label = self.order.index(t) if t in self.order else None
+            if label is not None:
+                self.rw.fs.setCurrentIndex(label)
+                m.setup({"first_server": label})
+                fs = dict((m.data.get("first_servers") or {}).get("0") or {})
+                fs[str(label)] = names[str(self.server)]
+                other = str(1 - label)
+                pl_other = [names.get(str(p), "") for p in (m.players.get("teams") or [[], []])[self.order[1 - label]]]
+                if fs.get(other) not in pl_other:
+                    fs.pop(other, None)                      # an old name: the app's own guess takes over
+                    try:
+                        auto = m.auto_first_servers(0, getattr(m, "last_states", None) or m.resolve()[2])
+                        if auto.get(other) in pl_other:
+                            fs[other] = auto[other]
+                    except Exception:  # noqa: BLE001
+                        pass
+                m.set_first_servers(0, fs)
+        # later line-ups: the ball picked there settles who serves first on that scoreboard
+        segs = m.segments()
+        for j, pid in later.items():
+            v = self.vl[j]
+            k = m.seg_for_change(v["point"])         # the user's P scoreboard for this change counts too (3278)
+            if pid is None or k is None or not v.get("teams") or not names.get(str(pid)):
+                continue
+            label = 0 if pid in v["teams"][0] else 1
+            # which team is Team 1 on that scoreboard: by name when it was set by hand (its start can be at the other
+            # end from where the video saw the change)
+            own = [str(n).split("/") for n in segs[k].get("names") or []]
+            hit = [q for q, t in enumerate(own) if names[str(pid)] in t]
+            if len(hit) == 1:
+                label = hit[0]
+            for x in m.data.get("segments") or []:
+                if int(x["from"]) == int(segs[k]["from"]):
+                    x["first_server"] = label
+            m.set_first_servers(k, {str(label): names[str(pid)]})
+        m.save()
+        self.rw.after_players()
+        self.accept()
+
+
+# ---------------------------------------------------------------- Review & score window
+def score_box(st, names, out_scale=2.0, history=(), style=None, tag=None):
+    """Drawn at 2x the 1080p size; the video view shrinks it smoothly, so it stays sharp at any window size."""
+    from scoreboard_overlay import draw as _draw
+    return _draw(st, names, scale=1.0, out_scale=out_scale, history=history, style=style, tag=tag)
+
+
+TEAM_COL = ("#1f6fd1", "#d1561f")
+# a colour pair per pairing of partners (the user 2026-12-04: "Sunday mixed" = a new partner each set; each pairing
+# stands apart): blue / orange, then green / purple, then teal / magenta, then round again
+PAIR_COLS = (TEAM_COL, ("#2e8540", "#8e44ad"), ("#00838f", "#c2185b"))
+
+
+def pair_cols(m, i):
+    """The two team colours at point i of match m (Team 1, Team 2 of that point's scoreboard)."""
+    try:
+        n, sw = m.pairing_of(i)
+    except Exception:  # noqa: BLE001
+        return TEAM_COL
+    c = PAIR_COLS[n % len(PAIR_COLS)]
+    return (c[1], c[0]) if sw else c
+JUMP_S = 5.0                                # Ctrl+←/→ jump (the user 2026-12-04)
+SCORING_LEAD, SCORING_TAIL = 0.5, 3.0      # scoring view: from 0.5 s before the cut to 3 s after it          # Team 1 blue, Team 2 red: names, marks and score numbers
+
+
+def score_html(sc, big=False, cols=TEAM_COL):
+    """Score before the point, SERVER FIRST (how it is called on court), sets | games | points, each number in its
+    team's colour. sc = one entry of Match.scores()."""
+    if not sc or sc.get("done") or "games" not in sc:
+        return esc(sc["label"]) if sc else ""
+    if sc.get("winner") == "x":
+        return ("<span style='color:#7d8796'>(kept clip, not a point)</span>" if sc.get("keep_clip") else
+                "<span style='color:#7d8796'>(not a point)</span>")
+    if sc.get("unsure"):
+        # not settled yet: the best guess with a small "?" tag; the other score it could be is in the tooltip (list)
+        # or on a small line under it (the user 2026-12-02: "40-15 or 1-2 | 15-40 (not settled yet)" was hard to read)
+        best = score_html(dict(sc, unsure=False), big, cols)
+        tag = ("<span style='background:#fff1d6; color:#8a6d00; font-size:8pt; font-weight:600'>&nbsp;?&nbsp;</span>")
+        if not big:
+            return best + "&nbsp;&nbsp;" + tag
+        b = _plain_score(sc["alt"]) if sc.get("alt") else "?"
+        return (best + "&nbsp;" + tag + f"<br><span style='color:#8a93a3; font-size:9pt'>not settled: could be "
+                f"{esc(b)}</span>")
+    sv = sc["server"]
+    rv = 1 - sv
+
+    def pair(a, b, ta, tb):
+        return (f"<span style='color:{cols[ta]}'>{a}</span><span style='color:#7d8796'>-</span>"
+                f"<span style='color:{cols[tb]}'>{b}</span>")
+    sep = "<span style='color:#b0b7c3'>&nbsp;|&nbsp;</span>"
+    sets = " ".join(pair(x[sv], x[rv], sv, rv) for x in sc.get("sets") or [])
+    games = pair(sc["games"][sv], sc["games"][rv], sv, rv)
+    p = sc["points"]
+    if sc.get("tb"):
+        pts = "TB " + pair(p[sv], p[rv], sv, rv)
+    else:
+        a, b = p[sv], p[rv]
+        if a >= 3 and b >= 3:
+            pts = pair("40", "40", sv, rv) if a == b else (
+                f"<span style='color:{cols[sv]}'>AD</span><span style='color:#7d8796'>-in</span>" if a > b else
+                f"<span style='color:{cols[rv]}'>AD</span><span style='color:#7d8796'>-out</span>")
+        else:
+            P = ("0", "15", "30", "40")
+            pts = pair(P[a], P[b], sv, rv)
+    out = (sets + sep if sets else "") + games + sep + "<b>" + pts + "</b>"
+    return f"<span style='font-size:16pt; font-weight:600'>{out}</span>" if big else out
+
+
+def _plain_score(d):
+    """Server-first 'games | points' text of a score dict (Match.scores entry or its "alt")."""
+    if d.get("done"):
+        return "match over"
+    sv, rv = d["server"], 1 - d["server"]
+    g = f"{d['games'][sv]}-{d['games'][rv]}"
+    p = d["points"]
+    if d.get("tb"):
+        pts = f"TB {p[sv]}-{p[rv]}"
+    else:
+        a, b = p[sv], p[rv]
+        P = ("0", "15", "30", "40")
+        pts = ("40-40" if a == b else "AD-in" if a > b else "AD-out") if a >= 3 and b >= 3 else f"{P[a]}-{P[b]}"
+    return f"{g} | {pts}"
+
+
+class HtmlDelegate(QStyledItemDelegate):
+    """Draws a column's Qt.UserRole + 1 text as rich text (coloured score numbers)."""
+    def paint(self, painter, option, index):
+        html = index.data(Qt.UserRole + 1)
+        if not html:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        opt.widget.style().drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+        doc = QTextDocument()
+        doc.setDefaultFont(opt.font)
+        doc.setHtml(th(html))
+        painter.save()
+        painter.translate(opt.rect.left() + 3, opt.rect.top() + (opt.rect.height() - doc.size().height()) / 2)
+        doc.drawContents(painter)
+        painter.restore()
+
+
+def show_quick_start(parent, topic=None):
+    """The usage guide (QUICK_START.txt next to src/, written in Markdown) in a help window (the user 2026-12-04: the
+    old one-page plain text was a mess): the topics on the left, a search box above them, the topic on the right with
+    tables for the keys. topic = the start of a heading to open on (e.g. "3")."""
+    f = ROOT / "QUICK_START.txt"
+    try:
+        txt = f.read_text(encoding="utf-8")
+    except OSError:
+        txt = f"# Help\n\nQuick start guide not found: {f}"
+    parts = re.split(r"(?m)^## ", txt)
+    intro = parts[0].strip()
+    secs = []
+    for p_ in parts[1:]:
+        head, _, body = p_.partition("\n")
+        secs.append((head.strip(), body.strip()))
+    if not secs:
+        secs = [("Help", intro)]
+        intro = ""
+    d = QDialog(parent)
+    d.setWindowTitle(f"Help – {APP_NAME}")
+    d.resize(1100, 760)
+    lay = QHBoxLayout(d)
+    left = QVBoxLayout()
+    search = QLineEdit()
+    search.setPlaceholderText("Search the help…")
+    search.setClearButtonEnabled(True)
+    left.addWidget(search)
+    lst = QListWidget()
+    lst.setMaximumWidth(260)
+    left.addWidget(lst, 1)
+    lay.addLayout(left)
+    right = QVBoxLayout()
+    view = QTextBrowser()
+    view.setOpenExternalLinks(True)
+    view.document().setDefaultStyleSheet(th(
+        "table { border-collapse: collapse; margin: 4px 0 10px 0; }"
+        "th { background: #e7ebf0; padding: 4px 10px; text-align: left; }"
+        "td { padding: 4px 10px; border-bottom: 1px solid #dfe4ea; }"
+        "h1, h2 { color: #1f6fd1; }"))
+    right.addWidget(view, 1)
+    b = QPushButton("Close")
+    b.clicked.connect(d.close)
+    right.addWidget(b, 0, Qt.AlignRight)
+    lay.addLayout(right, 1)
+
+    def show(k, needle=""):
+        head, body = secs[k]
+        md = (intro + "\n\n" if k == 0 and intro else "") + f"## {head}\n\n{body}\n"
+        view.setMarkdown(md)
+        view.document().setDefaultStyleSheet(view.document().defaultStyleSheet())
+        if needle:
+            view.find(needle)
+        else:
+            view.verticalScrollBar().setValue(0)
+
+    def fill(needle=""):
+        lst.blockSignals(True)
+        lst.clear()
+        n = needle.lower().strip()
+        for k, (head, body) in enumerate(secs):
+            if not n or n in head.lower() or n in body.lower():
+                it = QListWidgetItem(head)
+                it.setData(Qt.UserRole, k)
+                lst.addItem(it)
+        lst.blockSignals(False)
+        if lst.count():
+            lst.setCurrentRow(0)
+            show(lst.item(0).data(Qt.UserRole), needle.strip())
+        else:
+            view.setMarkdown(f"Nothing in the help mentions “{needle}”.")
+
+    lst.currentItemChanged.connect(lambda it, _p: it and show(it.data(Qt.UserRole), search.text().strip()))
+    search.textChanged.connect(fill)
+    fill()
+    if topic:
+        for r in range(lst.count()):
+            if lst.item(r).text().startswith(str(topic)):
+                lst.setCurrentRow(r)
+                break
+    d.show()
+    parent._quick_start = d                    # keep a reference so it isn't garbage-collected
+    return d
+
+
+class Cam2Window(QWidget):
+    """Camera B (the second camera) at the same moment as the review's main video: it follows the main player's
+    position and play / pause. Muted; times map through work/<id>/camB.json (cam2.py sync)."""
+
+    def __init__(self, rw, cfg):
+        super().__init__(None, Qt.Window)
+        self.rw, self.cfg = rw, cfg
+        self.setWindowTitle(f"{APP_NAME} · camera 2 · {rw.m.mid}")
+        self.resize(800, 470)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.view = QVideoWidget()
+        lay.addWidget(self.view, 1)
+        self.info = QLabel()
+        self.info.setStyleSheet(th("color:#5a6578; padding:2px 6px"))
+        lay.addWidget(self.info)
+        self.player = QMediaPlayer(self)
+        self.player.setVideoOutput(self.view)              # no audio output: muted
+        self.player.setSource(QUrl.fromLocalFile(cfg["file"]))
+        self.t = QTimer(self)
+        self.t.timeout.connect(self.follow)
+        self.t.start(200)
+
+    def follow(self):
+        import cam2
+        rw = self.rw
+        if not getattr(rw, "raw_mode", False):
+            self.info.setText("Camera 2 follows the Scoring view (full recording). Tick Scoring view.")
+            self.player.pause()
+            return
+        tb = cam2.to_b(self.cfg, rw.vp.position())
+        playing = rw.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if tb < 0 or (self.player.duration() > 0 and tb * 1000 > self.player.duration()):
+            self.info.setText("Camera 2 wasn't recording at this moment.")
+            self.player.pause()
+            return
+        self.info.setText(th(f"camera 2 at {hms(tb, True)} · synced by sound (offset {self.cfg['a']:+.1f} s)"))
+        if abs(self.player.position() / 1000.0 - tb) > (0.35 if playing else 0.05):
+            self.player.setPosition(int(tb * 1000))
+        mine = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if playing and not mine:
+            self.player.play()
+        elif not playing and mine:
+            self.player.pause()
+
+    def closeEvent(self, e):
+        self.t.stop()
+        self.player.stop()
+        self.player.setSource(QUrl())
+        super().closeEvent(e)
+
+
+class FlowLayout(QLayout):
+    """Lays widgets left to right and wraps onto more lines when the window is narrow (so a toolbar never forces a
+    minimum window width). addWidget(w, glue=True) keeps w on the same line as the widget before it (label + box)."""
+
+    def __init__(self, parent=None, spacing=6):
+        super().__init__(parent)
+        self._items, self._glue = [], []
+        self.setSpacing(spacing)
+        self.setContentsMargins(4, 2, 4, 2)
+
+    def addItem(self, item):
+        self._items.append(item)
+        if len(self._glue) < len(self._items):
+            self._glue.append(False)
+
+    def addWidget(self, w, stretch=0, glue=False):
+        self._glue.append(bool(glue))
+        super().addWidget(w)
+
+    def addSpacing(self, n):
+        self._glue.append(False)
+        self.addItem(QSpacerItem(n, 1, QSizePolicy.Fixed, QSizePolicy.Minimum))
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        if 0 <= i < len(self._items):
+            self._glue.pop(i)
+            return self._items.pop(i)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._do(QRect(0, 0, w, 0), True)
+
+    def setGeometry(self, r):
+        super().setGeometry(r)
+        self._do(r, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        sz = QSize()
+        for g in self._groups():
+            sz = sz.expandedTo(QSize(sum(i.sizeHint().width() for i in g) + self.spacing() * (len(g) - 1),
+                                     max(i.sizeHint().height() for i in g)))
+        m = self.contentsMargins()
+        return sz + QSize(m.left() + m.right(), m.top() + m.bottom())
+
+    def _groups(self):
+        out = []
+        for it, g in zip(self._items, self._glue):
+            if it.widget() is not None and not it.widget().isVisibleTo(it.widget().parentWidget() or it.widget()):
+                continue
+            if g and out:
+                out[-1].append(it)
+            else:
+                out.append([it])
+        return out
+
+    def _do(self, rect, test):
+        m = self.contentsMargins()
+        r = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
+        x, y, line_h, sp = r.x(), r.y(), 0, self.spacing()
+        line = []                                     # (item, x) on the current line: placed once its height is known
+
+        def place():
+            # every item centred on the line's middle (a short label used to sit high, like superscript)
+            if not test:
+                for it, ix in line:
+                    hs = it.sizeHint()
+                    it.setGeometry(QRect(QPoint(ix, y + (line_h - hs.height()) // 2), hs))
+            line.clear()
+
+        for g in self._groups():
+            gw = sum(i.sizeHint().width() for i in g) + sp * (len(g) - 1)
+            gh = max(i.sizeHint().height() for i in g)
+            if x > r.x() and x + gw > r.right() + 1:
+                place()
+                x, y, line_h = r.x(), y + line_h + sp, 0
+            for i in g:
+                line.append((i, x))
+                x += i.sizeHint().width() + sp
+            line_h = max(line_h, gh)
+        place()
+        return y + line_h - rect.y() + m.bottom()
+
+
+class _Done(QObject):
+    done = Signal(str)
+
+
+class ReviewWindow(QMainWindow):
+    def __init__(self, win, m, players=False):
+        super().__init__()
+        self.win, self.m = win, m
+        if "watermark" not in m.data:              # a match that never chose: the last Match setup choice (not saved)
+            try:
+                m.data["watermark"] = win.app.load_settings().get("watermark_default", "off")
+            except Exception:  # noqa: BLE001
+                pass
+        self.cur = 0
+        self.rp_start = None
+        self.rp_k = None
+        self.setWindowTitle(f"Review & score – match {m.mid} – {APP_NAME}")
+        self.setWindowIcon(win.windowIcon())
+        self.resize(1500, 900)
+        self.scores = m.scores()
+        # header
+        # three tidy rows (the user 2026-11-29): the match and its setup / the view toggles / the actions. Each row
+        # still wraps on a narrow window.
+        hdr = QWidget()
+        hv = QVBoxLayout(hdr)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(2)
+        rows = []
+        for _ in range(3):
+            rw_ = QWidget()
+            rows.append(FlowLayout(rw_))
+            hv.addWidget(rw_)
+        hl1, hl2, hl3 = rows
+        # the top bar holds only what is used while cutting and scoring; what is set once per match (name, teams,
+        # who serves, 3rd set, ending, scoreboard style, camera 2) is in Match setup (the user 2026-11-29)
+        self.titlelbl = QLabel()
+        hl1.addWidget(self.titlelbl)
+        self.setupbtn = QPushButton("⚙ Match setup")
+        self.setupbtn.setToolTip("Match name, teams and players, who serves, 3rd set, ending, scoreboard style, camera 2")
+        self.setupbtn.setFocusPolicy(Qt.NoFocus)
+        self.setupbtn.clicked.connect(lambda: self.open_setup())
+        hl1.addWidget(self.setupbtn)
+        tip = ("Team 1 = the team at the NEAR end (closest to the camera) on the FIRST point of the match; Team 2 = the "
+               "far end. They keep these numbers after changing ends. Key 1 = Team 1, key 2 = Team 2.")
+        self.teamlbl = QLabel()
+        self.teamlbl.setToolTip(th(tip))
+        hl1.addWidget(self.teamlbl)
+        self.nA = QLineEdit("" if m.data["names"][0] in ("Team 1", "TEAM A") else m.data["names"][0])
+        self.nB = QLineEdit("" if m.data["names"][1] in ("Team 2", "TEAM B") else m.data["names"][1])
+        for e in (self.nA, self.nB):
+            e.setMinimumWidth(160)
+        # names as "Player/Partner" (the serve marker splits on "/"); Tab goes Team 1 -> Team 2
+        self.nA.setPlaceholderText("Name1/Name2")
+        self.nB.setPlaceholderText("Name3/Name4")
+        self.fs = QComboBox()
+        self.fs.addItems(["Team 1", "Team 2"])
+        self.fs.setCurrentIndex(int(m.data.get("first_server", 0)))
+        self.fs.setFocusPolicy(Qt.ClickFocus)
+        self.mtb = QCheckBox("3rd set = 10-pt tiebreak")
+        self.mtb.setChecked(m.data.get("match_tb", True) is not False)
+        self.mtb.setFocusPolicy(Qt.NoFocus)
+        self.guesses = QCheckBox("Show the app's guesses")
+        self.guesses.setToolTip("Off: you mark every point yourself with 1 / 2 (the score uses only your marks). "
+                                "On: the Suggested column shows the app's guess, unmarked points count as the guess, "
+                                "and Enter confirms one.")
+        self.guesses.setChecked(bool(m.data.get("show_guesses", False)))
+        self.boxchk = QCheckBox("Scoreboard on video")
+        self.boxchk.setToolTip("Shows the score box the scored video will have, for the current point")
+        self.boxchk.setChecked(True)
+        self.boxchk.setFocusPolicy(Qt.NoFocus)
+        self.boxchk.toggled.connect(lambda _: self.draw())
+        self.rawchk = QCheckBox(f"Scoring view (+{SCORING_TAIL:.0f} s after each point)")
+        self.rawchk.setToolTip("Plays each point from the full recording and keeps going 3 s past the cut, then pauses "
+                               "until you mark it (Space keeps playing if the point isn't over). "
+                               "Off: plays the points-only video, exactly as cut.")
+        self.rawchk.setFocusPolicy(Qt.NoFocus)
+        self.guesses.setFocusPolicy(Qt.NoFocus)
+        hl2.addWidget(self.guesses)
+        self.focuschk = QCheckBox("Only points to check")
+        self.focuschk.setToolTip("Shows only the points worth a look (unmarked, flagged in the Check column, or where the "
+                                 "score stops being settled), in match "
+                                 "order. ← / → and marking move through just these. When you reach the end, → looks "
+                                 "again in case your marks made other guesses uncertain. Untick to see every point.")
+        self.focuschk.setFocusPolicy(Qt.NoFocus)
+        self.focus = None                                  # snapshot of the points to check while the filter is on
+        # the user 2026-12-04: "Scoring view" and "only maybe-long" go (the full recording is always used; the step
+        # line replaces the maybe-long shortcut), "Scoreboard on video" became Match setup's Scoreboard: None.
+        # The boxes stay as hidden objects so their settings still drive the code.
+        self.boxchk.setVisible(False)
+        self.rawchk.setVisible(False)
+        self.focuschk.setVisible(False)                    # the step line's "Only these" button drives it
+        self.prevchk = QCheckBox("Preview cuts")
+        self.prevchk.setToolTip("Plays each point exactly as the rendered video will (no lead-in, no extra seconds after "
+                                "the cut) and rolls straight into the next point, skipping 'not a point' clips. "
+                                "[ start 1 s earlier, Shift+[ start 1 s later, ] end 1 s later, Shift+] end 1 s earlier; "
+                                "each replays the change.")
+        self.prevchk.setFocusPolicy(Qt.NoFocus)
+        hl2.addWidget(self.prevchk)
+        # how long clips play in Preview cuts (the user 2026-12-11, long rallies): whole, or just the start and the end
+        # with the middle fast (4x, no sound) or skipped; clips of EDGE_MIN s or less always play whole
+        self.edgebox = QComboBox()
+        for k, v in (("whole", "Whole clips"), ("fast", "Start + end, fast middle"), ("edges", "Start + end only")):
+            self.edgebox.addItem(v, k)
+        self.edgebox.setCurrentIndex(max(0, self.edgebox.findData(
+            win.app.load_settings().get("preview_edges", "whole"))))
+        self.edgebox.setToolTip(f"For checking where clips start and end: long clips play their first and last "
+                                f"{self.EDGE_S:g} s at normal speed, the middle at 4× (sound off) or not at all. Clips "
+                                f"of {self.EDGE_MIN:g} s or less play whole.")
+        self.edgebox.setFocusPolicy(Qt.NoFocus)
+        self.edgebox.activated.connect(lambda _: win.app.save_settings({"preview_edges": self.edgebox.currentData()}))
+        hl2.addWidget(self.edgebox)
+        self._edge_fast = False
+        self.longchk = QCheckBox("only maybe-long")
+        self.longchk.setToolTip("Preview just the clips that may run on after the point is over (striped on the timeline: "
+                                "the part after the last racket hit). A short list to check, not a verdict: about 1 in 3 "
+                                "really is long, and it finds about half of the long ones.")
+        self.longchk.setFocusPolicy(Qt.NoFocus)
+        self.longchk.toggled.connect(self._long_only)
+        self.longchk.setVisible(False)
+        # the step line (the user 2026-12-04): step 1 score the points worth a check, step 2 watch the video as it will
+        # be, then render; it says where you are and offers the next action
+        self.stepbar = QFrame()
+        self.stepbar.setObjectName("stepbar")
+        sbl = QHBoxLayout(self.stepbar)
+        sbl.setContentsMargins(10, 4, 6, 4)
+        self.steplbl = QLabel()
+        self.steplbl.setWordWrap(True)
+        sbl.addWidget(self.steplbl, 1)
+        self.stepchk = QCheckBox("Show only these")   # a tick box: clearly on / off (the user 2026-12-04)
+        self.stepchk.setFocusPolicy(Qt.NoFocus)
+        self.stepchk.setToolTip("Show only the points worth a check in the list; ← / → and marking move through just "
+                                "these")
+        self.stepchk.toggled.connect(self.focuschk.setChecked)
+        sbl.addWidget(self.stepchk)
+        self.stepfix = QPushButton()            # what clears the current point (the user 2026-12-04: K was a secret)
+        self.stepfix.setFocusPolicy(Qt.NoFocus)
+        self.stepfix.clicked.connect(self._step_fix)
+        sbl.addWidget(self.stepfix)
+        self.stepbtn = QPushButton()
+        self.stepbtn.setFocusPolicy(Qt.NoFocus)
+        self.stepbtn.clicked.connect(self._step_action)
+        sbl.addWidget(self.stepbtn)
+        hv.addWidget(self.stepbar)
+        self.endbox = QComboBox()
+        for key, label in type(m).ENDINGS.items():
+            self.endbox.addItem(label, key)
+        self.endbox.setCurrentIndex(max(0, self.endbox.findData(m.data.get("ending", "walkoff"))))
+        self.endbox.setToolTip("How the scored video ends after the last point")
+        self.endbox.setFocusPolicy(Qt.ClickFocus)
+        self.endbox.activated.connect(lambda _: (self.m.setup({"ending": self.endbox.currentData()}),
+                                                 self.tree.setFocus()))
+        self.findbtn = QPushButton("Find missing point…")
+        self.findbtn.setToolTip("Watch the raw footage between the previous point and this one, then press A at the "
+                                "serve to add a point the cut missed (F).")
+        self.findbtn.setFocusPolicy(Qt.NoFocus)
+        self.findbtn.clicked.connect(self.find_missing)
+        hl3.addWidget(self.findbtn)
+        self.rmkbtn = QPushButton("Re-mark a stretch…")
+        self.rmkbtn.setToolTip("Watch the raw footage straight through and mark each serve and who won (M). "
+                               "Replaces the points in the stretch with yours.")
+        self.rmkbtn.setFocusPolicy(Qt.NoFocus)
+        self.rmkbtn.clicked.connect(self.remark_start)
+        hl3.addWidget(self.rmkbtn)
+        self.cam2btn = QPushButton("Camera 2…")
+        self.cam2btn.setToolTip("Show the second camera (other end of the court) at the same moment (V). "
+                                "The first time, pick its footage; the app lines it up by sound.")
+        self.cam2btn.setFocusPolicy(Qt.NoFocus)
+        self.cam2btn.clicked.connect(self.toggle_cam2)
+        self.srvbtn = QPushButton("Who serves…")
+        self.srvbtn.setToolTip("Which player serves first for each team: the scoreboard then puts the ball beside "
+                               "the server and follows the doubles rotation.")
+        self.srvbtn.setFocusPolicy(Qt.NoFocus)
+        self.srvbtn.clicked.connect(self.servers_dialog)
+        self.rmbtn = QPushButton("Remove this added point")
+        self.rmbtn.setToolTip("Undo a point you added with Find missing point (only shows on those points).")
+        self.rmbtn.setFocusPolicy(Qt.NoFocus)
+        self.rmbtn.clicked.connect(self.remove_added)
+        self.rmbtn.setVisible(False)
+        hl3.addWidget(self.rmbtn)
+        self.segbtn = QPushButton("New scoreboard here…")
+        self.segbtn.setToolTip("Partners changed, or a tiebreak to wrap up: a fresh scoreboard from this point (P). "
+                               "The earlier result shrinks under the live box.")
+        self.segbtn.setFocusPolicy(Qt.NoFocus)
+        self.segbtn.clicked.connect(self.segment_dialog)
+        hl3.addWidget(self.segbtn)
+        self.pbtn = QPushButton("Players")
+        self.pbtn.setVisible(bool(m.players))
+        self.pbtn.setFocusPolicy(Qt.NoFocus)
+        self.pbtn.clicked.connect(self.open_players)
+        self.sbtn = QPushButton("Guess winners again")
+        self.sbtn.setToolTip("The cut already guessed who won each point (the Suggested column). This works the guesses "
+                             "out again from the ball, the serves and the score rules, e.g. after naming the players. "
+                             "Your own marks are never changed; Enter accepts a guess.")
+        self.sbtn.setFocusPolicy(Qt.NoFocus)
+        self.sbtn.setVisible((SRC / "suggest_winners.py").exists())
+        self.sbtn.clicked.connect(self.suggest)
+        hb = QPushButton("?")
+        hb.setToolTip("Quick start: keys, who Team 1 / Team 2 are, how to score (F1)")
+        hb.setFixedWidth(30)
+        hb.setFocusPolicy(Qt.NoFocus)
+        hb.clicked.connect(lambda: show_quick_start(self, "3"))
+        hl1.addWidget(hb)
+        self.rbtn = QPushButton("Render scored video")
+        self.rbtn.setFocusPolicy(Qt.NoFocus)
+        self.rbtn.clicked.connect(self.render)
+        hl3.addWidget(self.rbtn)
+        self.undobtn = QPushButton("↶ Undo")
+        self.undobtn.setFocusPolicy(Qt.NoFocus)
+        self.undobtn.clicked.connect(lambda: self.undo())
+        hl3.addWidget(self.undobtn)
+        self.redobtn = QPushButton("↷ Redo")
+        self.redobtn.setFocusPolicy(Qt.NoFocus)
+        self.redobtn.clicked.connect(lambda: self.undo(redo=True))
+        hl3.addWidget(self.redobtn)
+        for ks, f in ((QKeySequence.Undo, lambda: self.undo()), (QKeySequence.Redo, lambda: self.undo(redo=True)),
+                      (QKeySequence("Ctrl+Shift+Z"), lambda: self.undo(redo=True))):
+            sc_ = QShortcut(ks, self)
+            sc_.setContext(Qt.WindowShortcut)
+            sc_.activated.connect(f)
+        self.status = QLabel()          # until the video panel exists; then the banner over the video (below)
+        self.playout = QPushButton("Play scored video")
+        self.playout.setVisible(False)
+        self.playout.setFocusPolicy(Qt.NoFocus)
+        self.playout.clicked.connect(lambda: play_file(m.out / f"{m.mid}_scored.mp4"))
+        hl3.addWidget(self.playout)
+        if getattr(m, "warning", ""):
+            self.status.setText(th(f"<span style='color:#c4314b'>⚠ {esc(m.warning)}</span>"))
+        self._build_setup()
+        # left: video + replay panel + now bar
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.vp = VideoPanel(self, time_fn=self._time_text)
+        _st = self.status.text()
+        self.status = StatusBanner(self.vp)      # messages float over the video: no strip above it (2026-12-09)
+        if _st:
+            self.status.setText(_st)
+        self.raw_file = ROOT / "work" / m.mid / f"match_{m.mid}.mp4"   # the full recording (raw times)
+        self._stop_at = None
+        self.preview = False                 # "Preview cuts": play exactly the rendered clips, back to back
+        self._hold = False                   # preview: after a [ / ] replay, stop at the clip end (don't roll on)
+        self._held_end = False               # preview: paused at a clip end by _hold; Space then goes on
+        self.raw_mode = self.raw_file.exists()            # the full recording whenever it is on this PC
+        self.vp.load(self.raw_file if self.raw_mode else m.video)
+        self._boost_audio()
+        self.vp.positionChanged.connect(self._pos)
+        self.rawchk.setChecked(self.raw_mode)
+        self.rawchk.setEnabled(self.raw_file.exists())
+        if not self.raw_file.exists():
+            self.rawchk.setToolTip("Needs the full recording (work/<id>/match_<id>.mp4), which isn't on this PC.")
+        self.rawchk.toggled.connect(self.set_raw_mode)
+        self.prevchk.setEnabled(self.raw_file.exists())
+        self.prevchk.toggled.connect(self.set_preview)
+        self.vp.view.clicked.connect(self._vclick)
+        self.vp.view.boxClicked.connect(lambda: self.open_setup(self.stylebox))
+        self.vp.view.overlayMoved.connect(self._overlay_moved)
+        self.vp.view.overlayDouble.connect(self._overlay_double)
+        self._tilt_data = None
+        ll.addWidget(self.vp, 1)
+        self.tline = RawTimeline(self)                   # the whole raw recording, with the cut points as blocks
+        self.tline.seekRequested.connect(self._tl_seek)
+        self.tline.edgeDragged.connect(self._tl_edge)
+        self.tline.edgeMoving.connect(self._tl_edge_moving)
+        self.tline.textChanged.connect(self._text_moved)
+        self.tline.textEdit.connect(self.edit_text)
+        self.tline.clipEdit.connect(self.clip_round_trip)
+        self.tline.textDelete.connect(self.delete_text)
+        self.peekw = FramePeek(self)
+        self.tline.hovered.connect(lambda t, g: self.peekw.peek(self.raw_file if self.raw_mode else None, t, g))
+        self.tline.setVisible(self.raw_mode)
+        ll.addWidget(self.tline)
+        self.rp = QGroupBox("Slo-mo replay")
+        rl = QHBoxLayout(self.rp)
+        rl.addWidget(QLabel("Caption"))
+        self.rptext = QLineEdit()
+        self.rptext.setPlaceholderText("optional text")
+        self.rptext.setMinimumWidth(220)
+        rl.addWidget(self.rptext, 1)
+        rl.addWidget(QLabel("Speed"))
+        self.rpspeed = QComboBox()
+        for v in ("0.5", "0.35", "0.25", "0.2"):
+            self.rpspeed.addItem(v + "×", float(v))
+        rl.addWidget(self.rpspeed)
+        rl.addWidget(QLabel("Zoom"))
+        self.rpzoom = QComboBox()
+        for t, v in (("none", 1.0), ("1.5×", 1.5), ("2×", 2.0), ("3×", 3.0)):
+            self.rpzoom.addItem(t, v)
+        rl.addWidget(self.rpzoom)
+        rl.addWidget(QLabel("Sound"))
+        self.rpaudio = QComboBox()
+        self.rpaudio.addItem("court sound, slowed", "slow")
+        self.rpaudio.addItem("silent", "mute")
+        rl.addWidget(self.rpaudio)
+        for t, f in (("Preview", self.rp_preview), ("Delete", self.rp_delete), ("Done", self.rp_close)):
+            b = QPushButton(t)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(f)
+            rl.addWidget(b)
+        self.rpnote = QLabel("Shift+click the video to set the zoom centre.")
+        self.rpnote.setStyleSheet(th("color:#5a6578"))
+        self.rpnote.setWordWrap(True)
+        self.rpnote.setMaximumWidth(200)
+        rl.addWidget(self.rpnote)
+        self.rp.setVisible(False)
+        self.rptext.editingFinished.connect(self.rp_update)
+        for c in (self.rpspeed, self.rpzoom, self.rpaudio):
+            c.setFocusPolicy(Qt.ClickFocus)
+            c.activated.connect(lambda _: self.rp_update())
+        ll.addWidget(self.rp)
+        now = QFrame()
+        now.setFrameShape(QFrame.StyledPanel)
+        nl = QHBoxLayout(now)
+        # point, score and suggestion stacked in one narrow column, so the keys get the rest (the user 2026-12-02)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        nl.addLayout(col)
+        self.curN = QLabel()
+        col.addWidget(self.curN)
+        self.curScore = QLabel()
+        self.curScore.setStyleSheet(th("font-size:16pt; font-weight:600"))
+        col.addWidget(self.curScore)
+        self.curSug = QLabel()
+        # these lines wrap instead of widening the window: with full player names the suggestion line used to push the
+        # window past the screen, and the top bar's boxes slid away from where they were drawn (the user 2026-11-29)
+        for lb in (self.curN, self.curScore, self.curSug):
+            lb.setWordWrap(True)
+            lb.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+            lb.setFixedWidth(185)                        # wraps: leaves the room to the keys (2026-12-09: was 240)
+        col.addWidget(self.curSug)
+        col.addStretch(1)
+        def cell(k, d):
+            return (f"<td style='padding:1px 3px 1px 10px; color:#1d2633' align='right'><b>{k}</b></td>"
+                    f"<td style='padding:1px 3px; color:#5a6578'>{d}</td>")
+        # short wording so three groups fit beside the point info (the user 2026-12-02); the full table is the tooltip
+        # one column per kind of key (the user 2026-12-04: keys were filled in row by row, so "find a missed point"
+        # sat under Who won); the first three fit beside the point info, all four show on hover / a wide window
+        cols = [
+            [("↑ / ↓", "far / near won"),
+             (f"<span style='color:{TEAM_COL[0]}'>1</span> / <span style='color:{TEAM_COL[1]}'>2</span>", "Team 1 / 2 won"),
+             ("Enter", "accept the guess"), ("U", "don't know"), ("X", "not a point"), ("Backspace", "clear point")],
+            [("N", "new game here"), ("Shift 1 / 2", "missing point: 1 / 2 won"), ("P", "new scoreboard"),
+             ("C / Shift C", "next / prev to check"), ("K", "clear the Check note"), ("J", "join with the next point")],
+            [("← / →", "prev / next point"), ("Shift ← / →", "game start / next game"), ("E", "back one point"),
+             ("Space", "play / pause"), ("R", "replay point (RR = back one)"), ("Ctrl ← / →", "back / ahead 5 s"),
+             ("Ctrl ↑ / ↓", "faster / slower")],
+            [("[ / ]", "clip starts earlier / ends later"), ("Shift [ / ]", "starts later / ends earlier"),
+             ("Drag ↔", "trim the orange clip"), ("B / D", "point starts / ends here"),
+             ("F, A", "find, add a missed point"), ("M", "re-mark a stretch"), ("S", "slo-mo start / end"),
+             ("T", "text box over the video"), ("Shift X", "keep in the video, not a point")],
+        ]
+        rows = [[c[r] if r < len(c) else ("", "") for c in cols] for r in range(max(len(c) for c in cols))]
+        heads = ("Who won → next point", "Score fixes", "Move & play", "Cuts & on the video")
+
+        def table(n):                                 # the first n column groups
+            head = "".join(f"<th colspan='2' align='left' style='padding:0 3px 3px 10px; color:#8a93a3; "
+                           f"font-weight:600'>{h}</th>" for h in heads[:n])
+            body = "".join("<tr>" + "".join(cell(k, d) if k else "<td colspan='2'></td>" for k, d in r[:n]) + "</tr>"
+                           for r in rows if any(k for k, _ in r[:n]))
+            more = ("" if n == len(heads) else f"<tr><td colspan='{2 * n}' style='padding:3px 4px 0 14px; "
+                    f"color:#8a93a3'>More keys: hover here · F1 = all the help</td></tr>")
+            # (the narrowest variant offered is 3 groups when the window allows; 2 / 1 only on a narrow window)
+            return th("<table cellspacing='0'><tr>" + head + "</tr>" + body + more + "</table>")
+        keys = KeysHelp([table(n) for n in range(len(heads), 0, -1)])
+        nl.addWidget(keys, 3)
+        ll.addWidget(now)
+        # right: point list
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["#", "Video · recording", "Score (server first): sets | games | points", "Won by", "Suggested", "Check ▾"])
+        self.tree.setItemDelegateForColumn(2, HtmlDelegate(self.tree))
+        self.tree.setStyleSheet(th("QTreeWidget::item:selected { background: #fde8a6; color: #1d2633; }"
+                                "QTreeWidget::item:selected:!active { background: #fde8a6; color: #1d2633; }"))
+        self.tree.setRootIsDecorated(False)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setAlternatingRowColors(True)
+        for c, w in enumerate((52, 48, 190, 72, 96)):
+            self.tree.setColumnWidth(c, w)
+        self.tree.itemClicked.connect(lambda it, c: it.data(0, Qt.UserRole) is not None and
+                                      self.go(it.data(0, Qt.UserRole)))
+        self.tree.itemDoubleClicked.connect(self._dbl)
+        self.tree.headerItem().setText(3, "Won by ▾")
+        self.tree.headerItem().setToolTip(3, "Click to show only the points one team won (or not decided / not a point)")
+        self.tree.header().setSectionsClickable(True)
+        self.tree.header().sectionClicked.connect(self._won_menu)
+        self.countl = QLabel()
+        self.countl.setStyleSheet(th("color:#5a6578; padding:3px 6px"))
+        for i, ((s, e), off) in enumerate(zip(m.points, m.offsets)):
+            it = QTreeWidgetItem([str(i + 1), f"{hms(off)} · {hms(s, True)}", "", "", "", ""])
+            gap = s - m.points[i - 1][1] if i else None
+            it.setToolTip(1, th(f"{hms(off)} into the points video · {hms(s, True)} into the full recording"
+                             + (f"\n{gap:.0f} s of recording between the previous point and this one"
+                                if gap is not None else "")))
+            it.setData(0, Qt.UserRole, th(i))
+            self.tree.addTopLevelItem(it)
+        self.final_item = QTreeWidgetItem(["Final", "", "", "", "", ""])
+        self.final_item.setData(0, Qt.UserRole, None)
+        self.final_item.setFlags(Qt.ItemIsEnabled)
+        self.tree.addTopLevelItem(self.final_item)
+        sp = QSplitter(Qt.Horizontal)
+        sp.addWidget(left)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.rmpanel = QListWidget()                     # re-mark (M): the points being marked, as they are marked
+        self.rmpanel.setVisible(False)
+        self.rmpanel.setFocusPolicy(Qt.NoFocus)
+        self.rmpanel.setMaximumHeight(230)
+        self.rmpanel.setStyleSheet(th("QListWidget{background:#fff8e6;border:1px solid #c47f00;font-size:10pt}"))
+        rl.addWidget(self.rmpanel)
+        # game chips: top right, beside the buttons, one row per set (the user 2026-12-04: the space was empty)
+        self.chips = QWidget()
+        chl = QVBoxLayout(self.chips)
+        chl.setContentsMargins(0, 0, 4, 0)
+        chl.setSpacing(3)
+        self.chips.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Maximum)
+        self._chip_key = None
+        rl.addWidget(self.tree, 1)
+        rl.addWidget(self.countl)
+        sp.addWidget(right)
+        sp.setSizes([1000, 500])
+        self.split = sp
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        top = QWidget()
+        tl = QHBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        lc = QWidget()
+        lcl = QVBoxLayout(lc)
+        lcl.setContentsMargins(0, 0, 0, 0)
+        lcl.addWidget(hdr)
+        tl.addWidget(lc, 1)
+        tl.addWidget(self.chips, 0, Qt.AlignTop | Qt.AlignRight)
+        cl.addWidget(top)
+        cl.addWidget(sp, 1)
+        self.setCentralWidget(central)
+        # setup fields
+        for e in (self.nA, self.nB):
+            e.editingFinished.connect(self.setup)
+            e.returnPressed.connect(self.tree.setFocus)
+            e.setFocusPolicy(Qt.ClickFocus)
+        self.fs.activated.connect(lambda _: self.setup())
+        self.mtb.toggled.connect(lambda _: self.setup())
+        self.guesses.toggled.connect(lambda _: self.setup())
+        self.focuschk.toggled.connect(self.set_focus)
+        self.focuschk.toggled.connect(lambda on: (self.stepchk.blockSignals(True), self.stepchk.setChecked(on),
+                                                  self.stepchk.blockSignals(False)))
+        # keys: read straight from the keyboard (an application-wide event filter) whatever widget has the focus, so
+        # the point list / slider / video can't swallow the arrows. A text box being edited keeps its own typing.
+        K = Qt.Key
+        self._keys = {
+            (K.Key_1, False): lambda: self.mark(0), (K.Key_2, False): lambda: self.mark(1),
+            (K.Key_X, False): lambda: self.mark("x"), (K.Key_U, False): lambda: self.mark("?"),
+            (K.Key_X, True): self.keep_key,
+            (K.Key_N, False): self.toggle_game_start,
+            (K.Key_Exclam, True): lambda: self.missing_key(0), (K.Key_1, True): lambda: self.missing_key(0),
+            (K.Key_At, True): lambda: self.missing_key(1), (K.Key_2, True): lambda: self.missing_key(1), (K.Key_Backspace, False): lambda: self.mark(None),
+            (K.Key_Right, False): lambda: self.step(1), (K.Key_Left, False): lambda: self.step(-1),
+            (K.Key_E, False): lambda: self.step(-1), (K.Key_Space, False): self.space_key,
+            (K.Key_R, False): self.replay_key, (K.Key_Up, False): lambda: self.mark_end("far"),
+            (K.Key_Down, False): lambda: self.mark_end("near"),
+            (K.Key_Left, True): lambda: self.go_game(-1), (K.Key_Right, True): lambda: self.go_game(1),
+            (K.Key_PageUp, False): lambda: self.go_game(-1), (K.Key_PageDown, False): lambda: self.go_game(1),
+            (K.Key_S, False): self.slomo_key, (K.Key_Return, False): self.accept_suggestion,
+            (K.Key_C, False): lambda: self.next_check(1), (K.Key_C, True): lambda: self.next_check(-1),
+            (K.Key_P, False): self.segment_dialog, (K.Key_K, False): self.clear_key, (K.Key_T, False): self.add_text,
+            (K.Key_F, False): self.find_missing, (K.Key_A, False): self.add_found,
+            (K.Key_M, False): self.remark_start, (K.Key_V, False): self.toggle_cam2,
+            (K.Key_J, False): self.join_next,
+            (K.Key_B, False): lambda: self.mark_here("start"), (K.Key_D, False): lambda: self.mark_here("end"),
+            (K.Key_BracketLeft, False): lambda: self.adjust_clip(-1.0, 0.0),     # [ start 1 s earlier
+            (K.Key_BraceLeft, True): lambda: self.adjust_clip(1.0, 0.0),         # Shift+[ start 1 s later
+            (K.Key_BracketRight, False): lambda: self.adjust_clip(0.0, 1.0),     # ] end 1 s later
+            (K.Key_BraceRight, True): lambda: self.adjust_clip(0.0, -1.0),       # Shift+] end 1 s earlier
+            (K.Key_Enter, False): self.accept_suggestion, (K.Key_F1, False): lambda: show_quick_start(self, "3"),
+            (K.Key_Question, False): lambda: show_quick_start(self, "3"), (K.Key_Question, True): lambda: show_quick_start(self, "3"),
+            (K.Key_Greater, True): lambda: self._rate(1), (K.Key_Less, True): lambda: self._rate(-1),   # also Ctrl+↑/↓
+            (K.Key_Period, True): lambda: self._rate(1), (K.Key_Comma, True): lambda: self._rate(-1),
+        }
+        QApplication.instance().installEventFilter(self)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(2000)
+        self.draw()
+        self.go(0, play=False)
+        self.tree.setFocus()
+        if m.players and (players or not m.data.get("player_names")):
+            QTimer.singleShot(300, self.open_players)
+
+    # ---- Match setup (set once per match)
+    def _build_setup(self):
+        m = self.m
+        d = self.setup_dlg = QDialog(self)
+        d.setWindowTitle("Match setup")
+        form = QFormLayout(d)
+        try:
+            import app as appmod
+            kinds = appmod.past_kinds()
+            self._date = appmod.match_date(m.mid)
+            start_title = appmod.match_title(m.mid)
+        except Exception:  # noqa: BLE001
+            kinds, self._date, start_title = ["Doubles"], "", m.mid
+        if re.fullmatch(r"GoPro recording \d+|\d+", start_title or ""):
+            start_title = ""
+        self.kindbox = QComboBox()
+        self.kindbox.setEditable(True)
+        self.kindbox.addItems(kinds)
+        # the type is the part before " – " of an automatic name; a name without one (the user's own, e.g. "Mixed
+        # Sunday Madness") is not a type (the user 2026-12-06: Match type showed the match's name)
+        kind = m.data.get("kind") or (start_title.split(" – ")[0] if " – " in (start_title or "") else "")
+        if kind and kind == (m.data.get("title") or start_title):
+            kind = ""
+        if kind:
+            self.kindbox.setCurrentText(kind)
+        self.kindbox.setToolTip("e.g. Mixed 8.5 Doubles. Types you used before are in the list.")
+        form.addRow("Match type", self.kindbox)
+        self.titleed = QLineEdit(m.data.get("title") or start_title)
+        self.titleed.setMinimumWidth(380)
+        self.titleed.setToolTip("Shown in the Library and used to name the scored video. Fills itself in from the type, "
+                                "the teams and the day until you type your own.")
+        form.addRow("Match name", self.titleed)
+        try:
+            fixed = bool((json.loads((m.out / "app_job.json").read_text(encoding="utf-8")) or {}).get("title_fixed"))
+        except (OSError, ValueError, AttributeError):
+            fixed = False
+        self._title_auto = m.data.get("title_auto", not (m.data.get("title") or fixed))
+        self.titleed.textEdited.connect(lambda _: setattr(self, "_title_auto", False))
+        self.titleed.editingFinished.connect(self._save_title)
+        self.kindbox.currentTextChanged.connect(lambda _: self._auto_title())
+        self.nA.setPlaceholderText("Name1/Name2")
+        self.nB.setPlaceholderText("Name3/Name4")
+        if m.players:
+            # the user 2026-12-02: typing the teams here looked like the way to do it, but who is who comes from the
+            # court picture; so with players found, the picture is the one place to name them and the team boxes
+            # only show the result
+            self.pbtn.setText("Name the players on the court picture…")
+            self.pbtn.setStyleSheet(th("QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"))
+            form.addRow("Players", self.pbtn)
+            for e in (self.nA, self.nB):
+                e.setReadOnly(True)
+                e.setToolTip("Made from the player names. To change or swap them, use the court picture above.")
+                e.setPlaceholderText("from the court picture")
+            form.addRow("Team 1 – near end at the 1st point", self.nA)
+            form.addRow("Team 2 – far end at the 1st point", self.nB)
+        else:
+            form.addRow("Team 1 – near end at the 1st point (key 1)", self.nA)
+            form.addRow("Team 2 – far end at the 1st point (key 2)", self.nB)
+            QWidget.setTabOrder(self.nA, self.nB)
+        row = QHBoxLayout()
+        row.addWidget(self.fs)
+        row.addWidget(self.srvbtn)
+        row.addStretch(1)
+        form.addRow("Serves first", row)
+        self.setsed = SetsEditor(self._save_sets)
+        self.setsed.set_from(m.data)
+        form.addRow("What was played", self.setsed)
+        self.lued = LineupsEditor(self._save_lineups, singles=(m.data.get("format") == "singles"))
+        self.lued.set_rows(m.lineups_told())
+        form.addRow("Who played", self.lued)
+        self._sets_label(form)
+        # the final score as remembered (optional, the user 2026-12-02): a mismatch points at the games to look at
+        self.memed = QLineEdit()
+        self.memed.setPlaceholderText("optional, e.g. 7-5 6-2")
+        mem = m.data.get("remembered") or []
+        self.memed.setText(" ".join(f"{a}-{b}" for a, b in mem))
+        self.memed.editingFinished.connect(self._save_remembered)
+        self.memnote = QLabel()
+        self.memnote.setWordWrap(True)
+        mrow = QVBoxLayout()
+        mrow.addWidget(self.memed)
+        mrow.addWidget(self.memnote)
+        form.addRow("Final score you remember", mrow)
+        self._mem_note()
+        form.addRow("Ending", self.endbox)
+        # "Guess winners again" lives here (the user 2026-12-04: rarely needed, so out of the top bar, with the why)
+        gw = QVBoxLayout()
+        gwr = QHBoxLayout()
+        gwr.addWidget(self.sbtn)
+        gwr.addStretch(1)
+        gw.addLayout(gwr)
+        gwn = QLabel(th(
+            "<span style='color:#5a6578'>Rarely needed. The cut already guessed who won every point, and the guesses "
+            "follow your marks as you score. Run it again when what the guesses are built on has changed:"
+            "<br>&nbsp;• you named the players or fixed Team 1 / Team 2 or who serves,"
+            "<br>&nbsp;• you added, removed or re-marked points, or moved clip ends a lot,"
+            "<br>&nbsp;• the guesses look wrong in a whole stretch (e.g. the ends seem swapped)."
+            "<br>Takes about 5-10 seconds. Your own marks never change, but many guesses can (a third of them on one "
+            "match), so the points to check may change too.</span>"))
+        gwn.setWordWrap(True)
+        gw.addWidget(gwn)
+        form.addRow("Guesses", gw)
+        from scoreboard_overlay import STYLES, DEFAULT_STYLE
+        self.stylebox = QComboBox()
+        for k, v in STYLES.items():
+            self.stylebox.addItem(v["label"], k)
+        self.stylebox.addItem("None (no scoreboard)", "none")
+        self.stylebox.setCurrentIndex(max(0, self.stylebox.findData(m.data.get("board_style") or DEFAULT_STYLE)))
+        self.stylebox.setToolTip("The look of the score box in the scored video (it changes on the video here too)")
+        self.stylebox.activated.connect(lambda _: self._set_style())
+        self.stylepv = QLabel()
+        sr = QVBoxLayout()
+        sr.addWidget(self.stylebox)
+        # break / set / match point tab under the scoreboard (the user 2026-12-11): on unless turned off here
+        self.bigchk = QCheckBox("Show break point, set point and match point under the scoreboard")
+        self.bigchk.setChecked(m.data.get("big_points", True) is not False)
+        self.bigchk.setToolTip("A small tab under the score box on the points that could decide a game against the "
+                               "server, a set or the match (on the video here and in the scored video)")
+        self.bigchk.setFocusPolicy(Qt.ClickFocus)
+        self.bigchk.toggled.connect(self._set_big_points)
+        sr.addWidget(self.bigchk)
+        sr.addWidget(self.stylepv)
+        form.addRow("Scoreboard", sr)
+        # the Bweh mark in the corner of the scored video (the user 2026-12-02); a new match starts with the last choice
+        self.wmbox = QComboBox()
+        for k, v in self.m.WATERMARKS.items():
+            self.wmbox.addItem(v, k)
+        cur = m.data.get("watermark") or self.win.app.load_settings().get("watermark_default", "off")
+        self.wmbox.setCurrentIndex(max(0, self.wmbox.findData(cur)))
+        self.wmbox.setToolTip("The bweh mark (heartbeat line + ball) in a corner of the scored video. Top right sits "
+                              "level with the scoreboard, away from the play.")
+        self.wmbox.activated.connect(lambda _: self._set_watermark())
+        wmr = QHBoxLayout()
+        wmr.addWidget(self.wmbox)
+        wmp = QLabel()
+        wmf = SRC / "brand" / "watermark.png"
+        if wmf.exists():
+            wmp.setPixmap(QPixmap(str(wmf)).scaledToHeight(30, Qt.SmoothTransformation))
+        wmr.addWidget(wmp)
+        wmr.addStretch(1)
+        form.addRow("Bweh mark", wmr)
+        # the user 2026-12-06: "what is Reset positions? I have no idea what that button is for"
+        rpos = QPushButton("Move back to the usual places")
+        rpos.setToolTip("Put the scoreboard and the Bweh mark back in their usual places (they can be dragged on the "
+                        "video; new matches start where you last left them)")
+
+        def _reset_pos():
+            with self.m.undo_group("reset positions"):
+                self.m.reset_layout()
+            self._box_key = None
+            self._mark_key = None
+            self.draw()
+            self.status.setText("Scoreboard and Bweh mark back in their usual places.")
+        rpos.clicked.connect(_reset_pos)
+        rpr = QHBoxLayout()
+        rpr.addWidget(rpos)
+        rph = QLabel("Drag the scoreboard or the Bweh mark on the video to move them.")
+        rph.setStyleSheet(th("color:#5a6578"))
+        rpr.addWidget(rph, 1)
+        form.addRow("Scoreboard, mark", rpr)
+        form.addRow("Camera 2", self.cam2btn)
+        bb = QPushButton("Done")
+        bb.clicked.connect(d.close)
+        form.addRow("", bb)
+        self._style_preview()
+        self._show_title()
+
+    def _sets_label(self, form=None):
+        """Several line-ups (the user 2026-12-06: What was played seemed beside the point there): each line-up has a
+        scoreboard of its own, scored this way, and its typed score decides how far it went."""
+        form = form or getattr(self, "_setup_form", None)
+        self._setup_form = form
+        lb = form.labelForField(self.setsed) if form else None
+        if lb is None:
+            return
+        many = len({json.dumps(sorted(sorted(str(x).strip().lower() for x in t) for t in r.get("teams") or []))
+                    for r in self.lued.get()}) > 1
+        lb.setText("How each line-up\nwas played" if many else "What was played")
+        self.setsed.setToolTip("Several line-ups: each gets its own scoreboard, scored this way; the scores typed in "
+                               "Who played say how far each one went" if many else "")
+
+    def open_setup(self, focus=None):
+        if not getattr(self, "_setup_sized", False):
+            # the user 2026-12-06: a little shorter and wider at first (wider = the notes wrap onto fewer lines)
+            self._setup_sized = True
+            hint = self.setup_dlg.sizeHint()
+            scr = self.setup_dlg.screen().availableGeometry() if self.setup_dlg.screen() else None
+            w = max(hint.width(), 1300)
+            h = hint.height() - 60
+            try:                       # the user 2026-12-12: still too tall and skinny: his own size wins from now on
+                sw, sh = (int(x) for x in str(self.win.app.load_settings().get("setup_size") or "").split(","))
+                if sw >= 600 and sh >= 400:
+                    w, h = sw, sh
+            except (ValueError, AttributeError):
+                pass
+            if not getattr(self, "_setup_saves", False):
+                self._setup_saves = True
+                self.setup_dlg.finished.connect(self._save_setup_size)
+            if scr is not None:
+                w, h = min(w, scr.width() - 40), min(h, scr.height() - 60)
+            self.setup_dlg.resize(w, h)
+        self.setup_dlg.show()
+        self.setup_dlg.raise_()
+        self.setup_dlg.activateWindow()
+        (focus or self.titleed).setFocus()
+
+    def _save_setup_size(self, *_):
+        try:
+            g = self.setup_dlg.size()
+            self.win.app.save_settings({"setup_size": f"{g.width()},{g.height()}"})
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"setup size not saved: {ex}")
+
+    def _style_preview(self):
+        try:
+            from scoreboard_overlay import draw
+            from scoring import State
+            nm = [n.replace("*", "") for n in self.names()]
+            nm[1] = nm[1].split("/")[0] + "*" + ("/" + "/".join(nm[1].split("/")[1:]) if "/" in nm[1] else "")
+            if self.stylebox.currentData() == "none":
+                self.stylepv.clear()
+                return
+            big = getattr(self, "bigchk", None) is None or self.bigchk.isChecked()
+            im = draw(State(sets=((6, 4),), games=(3, 5), points=(1, 3), server=1), tuple(nm), scale=0.5,
+                      out_scale=0.5, style=self.stylebox.currentData(), tag="SET POINT" if big else None)
+            bg = QPixmap(im.width + 16, im.height + 16)
+            bg.fill(QColor(th("#7d8fa6")))
+            p = QPainter(bg)
+            p.drawImage(8, 8, QImage(im.tobytes("raw", "RGBA"), im.width, im.height, im.width * 4,
+                                     QImage.Format_RGBA8888).copy())
+            p.end()
+            self.stylepv.setPixmap(bg)
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"style preview failed: {ex}")
+
+    def _set_big_points(self, on):
+        self.m.setup({"big_points": bool(on)})
+        self._box_key = None
+        self._style_preview()
+        self.draw()
+
+    def _set_style(self):
+        self.m.setup({"board_style": self.stylebox.currentData()})
+        self._style_preview()
+        self.draw()
+
+    def _auto_title(self):
+        if self._title_auto:
+            from review import suggest_title
+            self.titleed.setText(th(suggest_title(self.kindbox.currentText(), self.names(), self._date)))
+        self._save_title()
+
+    def _save_title(self):
+        t = self.titleed.text().strip()
+        self.m.setup({"title": t, "kind": self.kindbox.currentText().strip(), "title_auto": bool(self._title_auto)})
+        self._show_title()
+
+    def _show_title(self):
+        t = self.titleed.text().strip() if hasattr(self, "titleed") else ""
+        self.titlelbl.setText(th(f"<b style='font-size:13pt'>{esc(t or 'Match ' + self.m.mid)}</b>"))
+        self.setWindowTitle(f"Review & score – {t or 'match ' + self.m.mid} – {APP_NAME}")
+        nm = self.names()
+        self.fs.setItemText(0, f"Team 1 ({nm[0]})")
+        self.fs.setItemText(1, f"Team 2 ({nm[1]})")
+        self.teamlbl.setText(th(f"<span style='color:{TEAM_COL[0]}'><b>1</b> {esc(nm[0])}</span>"
+                             f" <span style='color:#5a6578'>vs</span> "
+                             f"<span style='color:{TEAM_COL[1]}'><b>2</b> {esc(nm[1])}</span>"))
+
+    # ---- straightened picture (scoring view: the raw recording, shown level like the finished video)
+    def _tilt_at(self, t):
+        if self._tilt_data is None:
+            f = ROOT / "work" / self.m.mid / "straighten.json"
+            try:
+                self._tilt_data = json.loads(f.read_text()) if f.exists() else []
+            except Exception:  # noqa: BLE001
+                self._tilt_data = []
+        try:
+            import straighten
+            st = straighten.style()
+        except Exception:  # noqa: BLE001
+            return 0.0, 1.0
+        for x in self._tilt_data:
+            if x["from"] <= t < x["to"] and x.get("roll") and st != "off":
+                deg = float(x["roll"])
+                return deg, (straighten.zoom_for(deg) if st == "zoom" else 1.0)
+        return 0.0, 1.0
+
+    # ---- drawing
+    def names(self):
+        return [self.nA.text() or "Team 1", self.nB.text() or "Team 2"]
+
+    def _draw_final(self, nm):
+        try:
+            fin = self.m.final()
+        except Exception:  # noqa: BLE001
+            fin = None
+        it = self.final_item
+        if not fin:
+            it.setData(2, th(Qt.UserRole + 1), "")
+            it.setText(3, "")
+            return
+        fc = pair_cols(self.m, max(0, len(self.m.points) - 1))
+        sets = " ".join(f"<span style='color:{fc[0]}'>{a}</span>-<span style='color:{fc[1]}'>{b}</span>"
+                        for a, b in fin["sets"])
+        from scoring import match_winner
+        mw = match_winner([tuple(x) for x in fin["sets"]])
+        won = [1, 0] if mw == 0 else [0, 1] if mw == 1 else [0, 0]
+        it.setData(2, th(Qt.UserRole + 1), th(("<b>" + sets + "</b>" if fin["over"] else sets + " (not finished)") +
+                   (" <span style='color:#8a93a3'>(not settled)</span>" if fin["unsure"] else "")))
+        it.setText(3, th((nm[0] if won[0] > won[1] else nm[1]) + " won" if fin["over"] else ""))
+        it.setForeground(3, QBrush(QColor(th(fc[0] if won[0] > won[1] else fc[1]))))
+
+    def draw(self):
+        self._refresh_undo()
+        if getattr(self, "_rescoring", False):   # the new score is on its way: only move the selection for now
+            self._select_row()
+            return
+        self._draw()
+
+    # caches review.Match fills while scoring; a background copy computes them and hands them back
+    _SCORE_CACHES = ("_afs", "_base", "_calls_c", "_cue_cache", "_sug_cache", "_guess_key", "_guess_val", "_pcol", "_pn",
+                     "_resolve_alt", "_resolve_alt_nears", "last_alt_nears", "_resolve_key", "_resolve_val", "_scol", "_sf", "last_alt", "last_states",
+                     "last_unsure")
+
+    def _rescore_async(self):
+        """Work the score out on a copy of the match on a worker thread, then adopt its results (only if nothing
+        changed in the meantime; otherwise go again with the newest marks)."""
+        if getattr(self, "_rescoring", False):
+            self._rescore_again = True
+            return
+        import copy
+        m = self.m
+        clone = copy.copy(m)
+        clone.data = copy.deepcopy(m.data)
+        for k in ("_cue_cache", "_sug_cache"):
+            if isinstance(getattr(m, k, None), dict):
+                setattr(clone, k, dict(getattr(m, k)))
+        snap = json.dumps(m.data, sort_keys=True, default=str)
+        self._rescoring, self._rescore_again = True, False
+
+        def work():
+            sc = clone.scores()
+            clone.guesses() if clone.data.get("show_guesses") else None
+            clone.seg_results()
+            return sc
+
+        def done(sc):
+            self._rescoring = False
+            if self.m is m and json.dumps(m.data, sort_keys=True, default=str) == snap:
+                for k in self._SCORE_CACHES:
+                    if hasattr(clone, k):
+                        setattr(m, k, getattr(clone, k))
+                self.scores = sc
+            else:
+                self.scores = self.m.scores() if not self._rescore_again else self.scores
+            if self._rescore_again:
+                self._rescore_again = False
+                self._rescore_async()
+                return
+            self.draw()
+
+        def fail(msg):
+            self._rescoring = False
+            log_event(f"background scoring failed: {msg}")
+            self.scores = self.m.scores()
+            self.draw()
+        run_bg(work, done=done, fail=fail)
+
+    def _draw(self):
+        self._won = {}
+        if hasattr(self, "rmbtn"):
+            self.rmbtn.setVisible(self.cur in self.m.added)
+        self._refresh_tl()
+        nm = self.names()
+        self._draw_final(nm)
+        show = bool(self.m.data.get("show_guesses", False))
+        self.tree.setColumnHidden(4, not show)
+        reps = {r.get("point") for r in self.m.data.get("replays", []) or []}
+        try:
+            txt_pts = {j for _, _, pcs in self._text_spans() for j, _, _ in pcs}    # points with a text box (💬)
+        except Exception:  # noqa: BLE001
+            txt_pts = set()
+        for i in range(len(self.m.points)):
+            nm = list(self.m.names_at(i)) if self.m.seg_of(i)[0] else self.names()
+            it = self.tree.topLevelItem(i)
+            sc = self.scores[i] if i < len(self.scores) else None
+            w = self.m.data["winners"].get(str(i))
+            lab = sc["label"] if sc else ""
+            ng = bool(sc and sc.get("new_game") and w != "x" and lab and not sc.get("unsure"))
+            tmark = (" 💬" if i in txt_pts else "") + (" 🎞" if self.m.is_keep_clip(i) else "")
+            if sc is not None and w == "x":
+                sc["keep_clip"] = self.m.is_keep_clip(i)
+            it.setText(0, th(("▶ " if ng else "") + f"{i + 1}" + (" 🎬" if i in reps else "") + tmark))
+            it.setToolTip(0, th((f"first point of a game: {nm[sc['server']]} serve" +
+                              (" (you marked it with N)" if sc.get("game_start_mark") else "")) if ng else ""))
+            if sc and sc.get("seg_start"):
+                k, sg_ = self.m.seg_of(i)
+                it.setText(0, th("◆ " + it.text(0)))
+                it.setToolTip(0, th(f"new scoreboard from here: {self.m.SEG_KINDS.get(sg_['kind'], sg_['kind'])}, "
+                                 f"{sg_['names'][0]} (near) vs {sg_['names'][1]} (P to change)"))
+            if sc and sc.get("game_start_mark"):
+                it.setText(0, th("N▶ " + f"{i + 1}" + (" 🎬" if i in reps else "") + tmark))
+            it.setText(2, "")
+            pc = pair_cols(self.m, i)
+            it.setData(2, th(Qt.UserRole + 1), th(score_html(sc, cols=pc) if sc else ""))
+            it.setToolTip(2, (th(f"{nm[sc['server']]} serving (server's score first)" if sc and "games" in sc else "")
+                              + (f"\n? = not settled yet (an earlier point is unsure); it could also be "
+                                 f"{_plain_score(sc['alt'])}" if sc and sc.get("unsure") and sc.get("alt") else "")))
+            gw = w if w is not None else (sc["winner"] if sc and sc.get("suggested") else None)
+            inf_ = sc.get("inferred") if (sc and w == "?") else None
+            self._won[i] = ("x" if w == "x" else w if w in (0, 1) else inf_ if inf_ in (0, 1) else
+                            "?" if w == "?" else gw if gw in (0, 1) else None, w is None)
+            if w == "?":
+                inf = sc.get("inferred") if sc else None
+                it.setText(3, th(f"? → {nm[inf]}" if inf in (0, 1) else "? (not yet)"))
+                it.setToolTip(3, th("you didn't see who won; the points after it decide it" if inf is None else
+                              "you didn't see who won; the rest of the game says it must have been this team"))
+            elif w is not None:
+                it.setText(3, th(nm[0] if w == 0 else nm[1] if w == 1 else
+                                 "kept clip" if self.m.is_keep_clip(i) else "not a pt"))
+            else:
+                it.setText(3, th(f"({nm[gw]}?)" if gw in (0, 1) else ""))
+            if w != "?":
+                it.setToolTip(3, th("the app's guess, used in the score until you press 1 / 2 / Enter" if w is None and gw in (0, 1) else ""))
+            col3 = pc[w] if w in (0, 1) else pc[sc["inferred"]] if (w == "?" and sc and sc.get("inferred") in (0, 1)) else "#7d8796"
+            it.setForeground(3, QBrush(QColor(th(col3))))
+            gb = QBrush(QColor(th("#e8f0fb"))) if ng else QBrush()
+            for c in (0, 1, 2):
+                it.setBackground(c, gb)
+            sg = self.m.suggestion(i)
+            it.setText(4, th(f"{nm[sg[0]]} {round(sg[1] * 100)} %" if sg else ""))
+            it.setForeground(4, QBrush(QColor(th("#7d8796" if not sg or sg[1] >= LOW_CONF else "#8a4b00"))))
+            it.setBackground(4, QBrush(QColor(th("#ffe2b0"))) if sg and sg[1] < LOW_CONF else QBrush())
+            it.setToolTip(4, th("low confidence: check this one" if sg and sg[1] < LOW_CONF else ""))
+            flag = sc.get("flag") if sc else ""
+            clr = (sc.get("cleared") or "") if sc else ""
+            why = (getattr(self.m, "check_why", None) or {}).get(i) if not flag and not clr else None
+            it.setText(5, th(("⚠ " + short_note(flag)) if flag else ("✓ " + clr) if clr else
+                             f"↳ check guess ({why + 1})" if why is not None else ""))
+            it.setToolTip(5, flag or (f"You cleared this (K): {clr}. K again brings it back." if clr else
+                                      f"Point {why + 1} has a point assumed missing before it, to make the score fit. "
+                                      "If nothing is missing there, one of the guesses just before it is wrong: "
+                                      "watch this one and mark who won (Enter if the guess is right)."
+                                      if why is not None else ""))
+            it.setForeground(5, QBrush(QColor(th("#c4314b" if flag else "#8a4b00" if why is not None else "#7d8796"))))
+            f = it.font(0)
+            f.setBold(i == self.cur)
+            for c in range(6):
+                it.setFont(c, f)
+        if self.focus is not None:     # Show only these: points that became worth a check since it was ticked join the
+            try:                       # list (the user 2026-12-11: a new missing point's "check guess" points didn't
+                new = [k for k in self.to_check() if k not in set(self.focus)]      # show until re-ticked); fixed ones
+                if new:                                                             # stay, so nothing vanishes mid-work
+                    self.focus = sorted(set(self.focus) | set(new))
+            except Exception as ex:  # noqa: BLE001
+                log_event(f"focus refresh failed: {ex}")
+        self._apply_focus()
+        self._draw_chips()
+        self._draw_steps()
+        if not getattr(self, "_cols_fitted", False):
+            self._fit_cols()
+        sc = self.scores[self.cur] if self.cur < len(self.scores) else None
+        self._update_box(sc)
+        self.curN.setText(th(f"Point <b>{self.cur + 1} / {len(self.m.points)}</b>"))
+        self.curScore.setText(th(score_html(sc, cols=pair_cols(self.m, self.cur)) if sc else "mark the earlier points first"))
+        nm = list(self.m.names_at(self.cur)) if self.m.seg_of(self.cur)[0] else self.names()
+        # the teams at the top follow the line-up of the point you're on (the user 2026-12-09: they always showed the
+        # first line-up, so "1" / "2" were a guess in the later ones)
+        try:
+            tc = pair_cols(self.m, self.cur)
+            self.teamlbl.setText(th(f"<span style='color:{tc[0]}'><b>1</b> {esc(nm[0])}</span>"
+                                    f" <span style='color:#5a6578'>vs</span> "
+                                    f"<span style='color:{tc[1]}'><b>2</b> {esc(nm[1])}</span>"))
+        except Exception:  # noqa: BLE001
+            pass
+        if sc and sc.get("near") is not None and not sc.get("unsure"):
+            self.curN.setText(th(f"Point <b>{self.cur + 1} / {len(self.m.points)}</b><br>"
+                              f"<span style='color:#5a6578'>far ↑ {esc(nm[1 - sc['near']])}<br>"
+                              f"near ↓ {esc(nm[sc['near']])}</span>"))
+        sg = self.m.suggestion(self.cur) if show else None
+        self.curSug.setText(th((f"<span style='color:{'#b36b00' if sg[1] < LOW_CONF else '#5a6578'}'>suggested: "
+                             f"{esc(nm[sg[0]])} ({round(sg[1] * 100)} %){' – low confidence' if sg[1] < LOW_CONF else ''}"
+                             f" · Enter accepts</span>") if sg else ""))
+        if sc and sc.get("missing_before") and sc.get("missing_winner") not in (0, 1):
+            # say what to do about it right here (the user 2026-12-02: Shift+1 / 2 wasn't written anywhere)
+            n = sc["missing_before"]
+            self.curSug.setText(th(self.curSug.text() + ("<br>" if self.curSug.text() else "") +
+                                   f"<span style='color:#b36b00'>⚠ {n} point{'s' if n > 1 else ''} missing just "
+                                   f"before this one. <b>F</b> = find it in the video · <b>Shift 1 / 2</b> = not in "
+                                   f"the video: Team 1 / 2 won it</span>"))
+        try:
+            why = self.m.why(self.cur, nm)
+        except Exception:  # noqa: BLE001
+            why = []
+        tip = th("<b>Why this guess</b><br>" + "<br>".join(esc(x) for x in why)) if why else ""
+        self.curSug.setToolTip(tip)
+        it_cur = self.tree.topLevelItem(self.cur) if self.cur < self.tree.topLevelItemCount() else None
+        if it_cur is not None and tip:
+            it_cur.setToolTip(4, tip)
+        if show:
+            left = len(self.to_check())
+            self.curSug.setText(th(self.curSug.text() + (f"<br><span style='color:#5a6578'>{left} point{'s' if left != 1 else ''} "
+                                f"left to check · C = next</span>" if left else
+                                "<br><span style='color:#2e7d32'>nothing left to check</span>")))
+
+    def _update_box(self, sc):
+        st = None
+        sts = getattr(self.m, "last_states", None) or []
+        if (self.m.data.get("board_style") != "none" and sc and self.cur < len(sts) and not sc.get("unsure")
+                and (sc.get("winner") != "x" or self.m.is_keep_clip(self.cur))):
+            st = sts[self.cur]
+        cur_names = self.m.names_at(self.cur) if self.m.seg_of(self.cur)[0] else tuple(self.names())
+        if st is not None:
+            cur_names = self.m.serve_names(self.cur, cur_names, sts)
+        hist = tuple((n, tuple(x)) for n, x in self.m.history_at(self.cur)) if st is not None else ()
+        style = self.m.data.get("board_style")
+        fw, fh = self.vp.view.frame_size()
+        key = (st, cur_names, hist, style, json.dumps(self.m.layout("board"), sort_keys=True), fw, fh,
+               self.m.data.get("big_points", True))
+        if key == getattr(self, "_box_key", None):
+            return
+        self._box_key = key
+        try:
+            if st is None:
+                self.vp.view.set_box(None)
+            else:
+                img = score_box(st, cur_names, history=hist, style=style,
+                                tag=self.m.big_point(self.cur, st))                 # drawn at 2x
+                self.vp.view.set_box(img, self.m.board_rect(fw, fh, img.width / 2, img.height / 2))
+        except Exception as ex:  # noqa: BLE001  (a missing font must never break scoring)
+            log_event(f"score box failed: {ex}")
+            self.vp.view.set_box(None)
+        self._update_mark()
+
+    # ---- the Bweh mark and text boxes on the video (the user 2026-12-04)
+    def _update_mark(self):
+        fw, fh = self.vp.view.frame_size()
+        key = (self.m.data.get("watermark"), json.dumps(self.m.layout("mark"), sort_keys=True), fw, fh)
+        if key == getattr(self, "_mark_key", None):
+            return
+        self._mark_key = key
+        try:
+            from PIL import Image
+            if getattr(self, "_wm_img", None) is None:
+                self._wm_img = Image.open(SRC / "brand" / "watermark.png").convert("RGBA")
+            im = self._wm_img
+            r = self.m.mark_rect(fw, fh, im.width, im.height)
+            self.vp.view.set_overlay("mark", im if r else None, r, z=3)
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"mark overlay failed: {ex}")
+            self.vp.view.set_overlay("mark", None)
+
+    def _text_spans(self):
+        """[(n, text box, [(point, raw a, raw b)])] (cached until the texts or the points change)."""
+        key = (json.dumps(self.m.texts(), sort_keys=True), tuple(map(tuple, self.m.points)),
+               tuple(self.m.kept_points()))
+        if getattr(self, "_tspan_key", None) != key:
+            self._tspan_key = key
+            self._tspans = [(n, tx, self.m.text_pieces(tx)) for n, tx in enumerate(self.m.texts())]
+        return self._tspans
+
+    def _text_img(self, tx):
+        """The text box picture at 2x (sharp when the window is big), cached by words and size."""
+        c = getattr(self, "_timg", None)
+        if c is None:
+            c = self._timg = {}
+        k = (tx.get("text", ""), float(tx.get("s", 1.0)))
+        if k not in c:
+            c[k] = self.m.text_png(k[0], 2.0 * k[1])
+        return c[k]
+
+    def _update_texts(self, t=None):
+        """Show the text boxes whose stretch holds the raw moment t (scoring view / Preview cuts only)."""
+        t = self.vp.position() if t is None else t
+        fw, fh = self.vp.view.frame_size()
+        shown = set()
+        if self.raw_mode:
+            for n, tx, pieces in self._text_spans():
+                if any(a <= t <= b for _, a, b in pieces):
+                    img = self._text_img(tx)
+                    self.vp.view.set_overlay(f"text:{n}", img, (float(tx.get("x", 0.3)) * fw, float(tx.get("y", 0.75)) * fh,
+                                                               img.width / 2 * fh / 1080, img.height / 2 * fh / 1080), z=5)
+                    shown.add(f"text:{n}")
+        for name in list(self.vp.view.ovl):
+            if name.startswith("text:") and name not in shown:
+                self.vp.view.set_overlay(name, None)
+
+    def _overlay_moved(self, name, x, y, ratio):
+        if name in ("board", "mark"):
+            with self.m.undo_group("scoreboard place" if name == "board" else "Bweh mark place"):
+                L = self.m.layout(name)
+                self.m.set_layout(name, x, y, float(L.get("s", 1.0)) * ratio)
+            self._box_key = None
+            self._mark_key = None
+            self._update_box(self.scores[self.cur] if self.cur < len(self.scores or []) else None)
+            self._update_mark()
+            self.status.setText(th(("Scoreboard" if name == "board" else "Bweh mark") + " moved: the scored video puts "
+                                   "it there too (and new matches start with it there). Match setup → Move back to the usual places "
+                                   "puts it back."))
+        elif name.startswith("text:"):
+            n = int(name.split(":")[1])
+            txs = self.m.texts()
+            if n < len(txs):
+                txs[n].update(x=round(x, 5), y=round(y, 5), s=round(float(txs[n].get("s", 1.0)) * ratio, 4))
+                with self.m.undo_group("text box"):
+                    self.m.set_texts(txs)
+                self._update_texts()
+                self._refresh_tl()
+
+    def _overlay_double(self, name):
+        if name.startswith("text:"):
+            self.edit_text(int(name.split(":")[1]))
+
+    def add_text(self):
+        """T (the user 2026-12-04): a text box over the video from this moment, 3 s of the video by default (drag
+        its end on the text track for longer, across clips too). Drag it on the video to place it."""
+        if not self.raw_mode:
+            self.status.setText("Text boxes need the scoring view (tick Scoring view).")
+            return
+        t = self.vp.position()
+        kept = self.m.kept_points()
+        j = next((k for k in kept if self.m.points[k][0] - 0.01 <= t <= self.m.points[k][1]), None)
+        if j is None:
+            j = next((k for k in kept if self.m.points[k][0] >= t), None)
+            if j is None:
+                self.status.setText("No point after this moment to put a text box on.")
+                return
+            t = self.m.points[j][0]
+        was = self.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        self.vp.player.pause()
+        txt, ok = QInputDialog.getMultiLineText(self, "Text box", "Words to show over the video (Enter = new line):")
+        if not ok or not txt.strip():
+            if was:
+                self.vp.player.play()
+            return
+        img = self.m.text_png(txt.strip(), 1.0)
+        fw = 1920
+        x = max(0.0, 0.5 - img.width / fw / 2)
+        txs = self.m.texts()
+        txs.append({"point": j, "at": round(t, 2), "dur": 3.0, "text": txt.strip(), "x": round(x, 5), "y": 0.72,
+                    "s": 1.0})
+        with self.m.undo_group("text box"):
+            self.m.set_texts(txs)
+        log_event(f"text box at point {j + 1}")
+        self._update_texts(t)
+        self.draw()
+        self.status.setText(th(f"Text box added at point {j + 1}, for 3 s. Drag it on the video to place it; on the text "
+                               "track under the timeline, drag its end to show it longer, double-click to change it, "
+                               "right-click to delete."))
+
+    def edit_text(self, n):
+        txs = self.m.texts()
+        if not 0 <= n < len(txs):
+            return
+        txt, ok = QInputDialog.getMultiLineText(self, "Text box", "Words to show over the video:", txs[n].get("text", ""))
+        if not ok:
+            return
+        if not txt.strip():
+            return self.delete_text(n)
+        txs[n]["text"] = txt.strip()
+        with self.m.undo_group("text box"):
+            self.m.set_texts(txs)
+        self._update_texts()
+        self.draw()
+
+    def delete_text(self, n):
+        txs = self.m.texts()
+        if not 0 <= n < len(txs):
+            return
+        gone = txs.pop(n)
+        with self.m.undo_group("delete text box"):
+            self.m.set_texts(txs)
+        self._update_texts()
+        self.draw()
+        self.status.setText(th(f"Text box “{esc(gone.get('text', ''))[:40]}” deleted (Ctrl+Z brings it back)."))
+
+    def _text_moved(self, n, raw_t, dur):
+        """Dragged on the text track: a new start (raw second) and / or length (seconds of the video)."""
+        txs = self.m.texts()
+        if not 0 <= n < len(txs):
+            return
+        kept = self.m.kept_points()
+        j = next((k for k in kept if self.m.points[k][0] - 0.01 <= raw_t <= self.m.points[k][1] + 0.01), None)
+        if j is None:
+            j = next((k for k in kept if self.m.points[k][0] >= raw_t), kept[-1] if kept else 0)
+            raw_t = self.m.points[j][0]
+        txs[n].update(point=j, at=round(raw_t, 2), dur=round(dur, 1))
+        with self.m.undo_group("text box"):
+            self.m.set_texts(txs)
+        self._update_texts()
+        self.draw()
+
+    def _select_row(self, scroll=True):
+        it = self.tree.topLevelItem(self.cur)
+        if it:
+            self.tree.blockSignals(True)
+            self.tree.setCurrentItem(it)
+            self.tree.blockSignals(False)
+            if scroll:
+                self.tree.scrollToItem(it, QAbstractItemView.PositionAtCenter)
+
+    # ---- navigation / marking
+    @staticmethod
+    def _people_groups(rows):
+        out = []
+        for r in rows or []:
+            ppl = frozenset(" ".join(str(x).lower().split()) for t in r.get("teams") or [] for x in t if str(x).strip())
+            if ppl and (not out or out[-1] != ppl):
+                out.append(ppl)
+        return out
+
+    def _save_lineups(self, rows):
+        """Match setup's Who played changed: save it (one undo step), its scores become the final score you remember,
+        and when the number of line-ups with different people no longer fits the players found, find them again."""
+        old = self.m.lineups_told()
+        self._sets_label()
+        if rows == old:
+            return
+        with self.m.undo_group("who played"):
+            self.m.data["lineups"] = rows
+            mem = [list(x) for r in rows for x in r.get("sets") or []]
+            if mem:
+                self.m.data["remembered"] = mem
+                self.memed.setText(" ".join(f"{a}-{b}" for a, b in mem))
+            self.m.save()
+        self.scores = self.m.scores()
+        self.draw()
+        self._mem_note()
+        have = len((self.m.players or {}).get("lineups") or []) or 1
+        want = len(self._people_groups(rows)) or 1
+        if want != have:
+            self._refind_players()
+
+    def _refind_players(self):
+        """Players found again for the line-ups (players.py, a few minutes in the background). The old player numbers
+        no longer hold, so their names, Team 1 / 2 and the scoreboards made from them are cleared; the names come back
+        from the Who played rows in the Players window."""
+        if getattr(self, "_refinding", False) or os.environ.get("BWEH_NO_REFIND") == "1":
+            return
+        self._refinding = True
+        self.status.setText(th("Finding who is who again for these line-ups (a few minutes; keep working)…"))
+        self._refind_sig = _Done(self)
+        self._refind_sig.done.connect(self._refind_done)
+        mid, sig = self.m.mid, self._refind_sig
+
+        def work():
+            env = dict(os.environ, PLAYERS_OVERWRITE="1", PYTHONIOENCODING="utf-8")
+            try:
+                r = subprocess.run([console_python(), str(Path(__file__).resolve().parent / "players.py"), mid],   # not pythonw: its ffmpeg calls would each open a console window (2026-12-09)
+                                   capture_output=True, text=True, env=env, cwd=str(Path(__file__).resolve().parent),
+                                   creationflags=0x08000000 if sys.platform == "win32" else 0)
+                msg = "" if r.returncode == 0 else (r.stderr or "failed")[-300:]
+            except Exception as ex:  # noqa: BLE001
+                msg = str(ex)
+            try:
+                sig.done.emit(msg)
+            except RuntimeError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _refind_done(self, err):
+        self._refinding = False
+        if err:
+            log_event(f"players again failed: {err}")
+            self.status.setText(th("Couldn't find the players again (see the log)."))
+            return
+        with self.m.undo_group("players found again"):
+            for k in ("player_names", "team_order", "auto_segments_made"):
+                self.m.data.pop(k, None)
+            self.m.data["segments"] = [x for x in self.m.data.get("segments") or [] if not x.get("auto")]
+            self.m.load_players()
+            self.m.save()
+        self.scores = self.m.scores()
+        self.draw()
+        n = len((self.m.players or {}).get("lineups") or []) or 1
+        self.status.setText(th(f"Players found again: {n} line-up{'s' if n > 1 else ''}. Name them in Players."))
+        QTimer.singleShot(300, self.open_players)
+
+    def _boost_audio(self):
+        """A very quiet recording (audio_boost.py): play its sound levelled louder. Measured once per recording in the
+        background (~2 min the first time); the window works as usual meanwhile."""
+        if not self.raw_mode or os.environ.get("BWEH_AUDIO_BOOST") == "0":
+            return
+        import audio_boost
+        p = audio_boost.ready(self.raw_file)
+        if p:
+            self.vp.use_audio(p)
+            return
+        if audio_boost.decided(self.raw_file) or getattr(self, "_boosting", False):
+            return
+        self._boosting = True
+        self._boost_sig = _Done(self)
+        self._boost_sig.done.connect(self._boost_done)
+        raw, sig = self.raw_file, self._boost_sig
+
+        def work():
+            try:
+                r = audio_boost.ensure(raw)
+            except Exception:  # noqa: BLE001
+                r = None
+            try:
+                sig.done.emit(str(r or ""))
+            except RuntimeError:                       # the window was closed meanwhile
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _boost_done(self, p):
+        self._boosting = False
+        if p and self.raw_mode:
+            self.vp.use_audio(p)
+            self.status.setText(th("This recording's sound is very quiet: it now plays levelled louder."))
+
+    def set_raw_mode(self, on):
+        if not on and getattr(self, "preview", False):
+            self.prevchk.blockSignals(True)
+            self.prevchk.setChecked(False)
+            self.prevchk.blockSignals(False)
+            self.preview = False
+        self.raw_mode = bool(on) and self.raw_file.exists()
+        self.m.data["scoring_view"] = bool(on)
+        self.m.save()
+        cur = self.cur
+        self.vp.load(self.raw_file if self.raw_mode else self.m.video)
+        self._boost_audio()
+        self.cur = cur
+        if hasattr(self, "tline"):
+            self.tline.setVisible(self.raw_mode)
+        s, e = self.m.points[cur]
+        t = max(0.0, s - self._lead()) if self.raw_mode else self.m.offsets[cur] + 0.05
+        self._stop_at = e + self._tail() if self.raw_mode else None
+        self.vp._pending = (int(t * 1000), False)       # applied once the new file has loaded
+        self.draw()
+
+    def _time_text(self, t):
+        if not getattr(self, "raw_mode", False):
+            return hms(t)
+        where, k = self._where(t)
+        if where == "in":
+            return f"point {k + 1}: {t - self.m.points[k][0]:+.1f} s · {hms(t, True)}"
+        if k == 0:
+            return f"before point 1 · {hms(t, True)}"
+        if k >= len(self.m.points):
+            return f"after the last point · {hms(t, True)}"
+        return f"between points {k} and {k + 1} · {hms(t, True)}"
+
+    def space_key(self):
+        """Space: pause / play. In the scoring view, playing on after the automatic pause keeps going (the point
+        wasn't over when the cut ended). While previewing cuts the clip end still applies."""
+        if self.preview and self._held_end:          # paused at a nudged clip's end: carry on to the next point
+            self._held_end = False
+            self._preview_next()
+            return
+        if not self.preview:
+            self._stop_at = None
+        self.vp.toggle()
+
+    def _lead(self):
+        return 0.0 if self.preview else SCORING_LEAD
+
+    def _tail(self):
+        return 0.0 if self.preview else SCORING_TAIL
+
+    def set_preview(self, on):
+        """Preview cuts: the raw footage played clip by clip exactly as the render will cut it."""
+        self.preview = bool(on)
+        if on:
+            self._pv_back = False
+        log_event(f"preview cuts {'on' if on else 'off'}")
+        self.m.edit_context = "watching" if self.preview else "scoring"     # for the cut edits log
+        if self.preview and not self.raw_mode:
+            self.rawchk.setChecked(True)          # previewing needs the full recording (set_raw_mode reloads it)
+        if self.preview and not self.m.in_video(self.cur):
+            self.cur -= 1                         # on a "not a point" clip: start from the next kept point
+            self._preview_next()
+            return
+        self.go(self.cur, play=self.preview)
+
+    def clip_round_trip(self):
+        """For mouse users (the user 2026-12-11): in Preview cuts, a double-click on the timeline opens the current clip
+        in the raw view, where its edges can be dragged (with the footage around it); a double-click again or Esc goes
+        back to Preview cuts, which replays the clip. ([ / ] do the same from the keyboard without leaving.)"""
+        if self.preview:
+            self._pv_back = True
+            self.prevchk.setChecked(False)
+            self.go(self.cur, play=False)
+            self.status.setText(th(f"Point {self.cur + 1} in the full recording: drag the clip's edges, then "
+                                   "double-click the timeline or press Esc to go back to Preview cuts."))
+        elif getattr(self, "_pv_back", False):
+            self._pv_back = False
+            self.prevchk.setChecked(True)              # Preview cuts plays from the current (just fixed) clip
+
+    def _long_ok(self, j):
+        return not (getattr(self, "longchk", None) and self.longchk.isChecked()) or j in self.m.maybe_long()
+
+    def _long_only(self, on):
+        if on:
+            n = len(self.m.maybe_long())
+            if not n:
+                self.status.setText("No clip looks long: nothing to preview.")
+                self.longchk.blockSignals(True)
+                self.longchk.setChecked(False)
+                self.longchk.blockSignals(False)
+                return
+            self.status.setText(th(f"Previewing the {n} clips that may run long. [ / ] fix an end; → goes on."))
+            if not self.prevchk.isChecked():
+                self.prevchk.setChecked(True)
+            if not self._long_ok(self.cur):
+                self._preview_next()
+
+    EDGE_S, EDGE_MIN = 4.0, 8.0
+
+    def _edges(self, t):
+        """Preview cuts with "Start + end": the middle of a long clip at 4x (sound off) or skipped."""
+        mode = self.edgebox.currentData() if hasattr(self, "edgebox") else "whole"
+        mid = None
+        if mode != "whole" and 0 <= self.cur < len(self.m.points) and not self._hold:
+            s, e = self.m.points[self.cur]
+            if e - s > self.EDGE_MIN:
+                mid = (s + self.EDGE_S, e - self.EDGE_S)
+        inside = mid is not None and mid[0] <= t < mid[1]
+        if inside and mode == "edges":
+            key = (self.cur, self.m.points[self.cur][0])
+            if getattr(self, "_edge_skipped", None) != key:     # once per clip: a seek back into the middle stays
+                self._edge_skipped = key
+                self.vp.seek(mid[1], True)
+            return
+        if inside != self._edge_fast:
+            self._edge_fast = inside
+            self.vp.fast(inside)
+
+    def _preview_next(self):
+        """End of a clip while previewing: on to the next clip the render keeps (skips 'not a point')."""
+        if 0 <= self.cur < len(self.m.points) and self.vp.position() >= self.m.points[self.cur][1] - 0.8:
+            self._note_watched(self.cur)          # played to its end (not a jump past a 'not a point' clip)
+        w = self.m.data.get("winners", {})
+        j = self.cur + 1
+        while j < len(self.m.points) and (not self.m.in_video(j) or not self._long_ok(j)):
+            j += 1
+        if j >= len(self.m.points):
+            self.vp.player.pause()
+            return
+        self.go(j, play=True)
+
+    def _note_watched(self, i):
+        """Step 2: how far the video has been watched in Preview cuts (the last clip played to its end)."""
+        if i > int(self.m.data.get("watched", -1)):
+            self.m.data["watched"] = int(i)
+            self.m.save()
+            self._draw_steps()
+
+    def _draw_steps(self):
+        """The step line: 1 score the points worth a check, 2 watch the video as it will be, then render."""
+        if not hasattr(self, "stepbar"):
+            return
+        n = len(self.to_check()) if self.scores else 0
+        kept = self.m.kept_points()
+        last = kept[-1] if kept else -1
+        watched = int(self.m.data.get("watched", -1))
+        mins = max(1, round(sum(self.m.points[k][1] - self.m.points[k][0] for k in kept) / 60))
+        vid = self.m.out / f"{self.m.mid}_scored.mp4"
+        rendered = vid.exists() and self.m.store.exists() and vid.stat().st_mtime >= self.m.store.stat().st_mtime
+        fix = ""
+        if n:
+            self._step = "check"
+            chk = self.to_check()
+            sc = self.scores[self.cur] if self.cur < len(self.scores or []) else {}
+            here = ""
+            if self.cur in chk:
+                why = (getattr(self.m, "check_why", None) or {}).get(self.cur)
+                if sc.get("flag"):
+                    here = (f" <b>This point:</b> {esc(sc['flag'])}. Fix what it points at, or if you've looked and "
+                            "it's wrong, clear it.")
+                    fix = "The note is wrong (K)"
+                elif why is not None:
+                    here = (f" <b>This point:</b> point {why + 1} needs a point assumed missing before it. If nothing "
+                            "is missing there, one of the guesses just before it is wrong: mark who won here, or keep "
+                            "the guess if it's right.")
+                    fix = "Keep the guess (Enter)" if self.m.suggestion(self.cur) else ""
+                elif self.m.data.get("winners", {}).get(str(self.cur)) is None:
+                    here = " <b>This point:</b> the guess is unsure. Mark who won (1 / 2, ↑ / ↓), or keep the guess."
+                    fix = "Keep the guess (Enter)" if self.m.suggestion(self.cur) else ""
+                else:
+                    here = (" <b>This point:</b> the score stops adding up here: an earlier mark or a missing point "
+                            "is likely wrong (the Check column and the ? say more).")
+            else:
+                here = " <b>This point</b> isn't on the list: Next to check goes to the next one that is."
+            txt = (f"<b>Step 1 of 2 · Score:</b> {n} point{'s' if n != 1 else ''} worth a check. A point leaves the "
+                   f"list when you mark who won, keep the guess, or clear a Check note that's wrong.{here}")
+            btn = "Next to check"
+        elif watched < last:
+            self._step = "watch"
+            where = f", from point {watched + 2} where you stopped" if 0 <= watched < last else ""
+            txt = (f"<b>Step 2 of 2 · Watch it:</b> the score is settled. Play the video as it will be (about {mins} "
+                   f"min{where}) and fix what you see: [ / ] or drag an edge for a clip that runs on, 1 / 2 for a "
+                   f"wrong winner.")
+            btn = "Carry on watching" if watched >= 0 else "Start watching"
+        elif not rendered:
+            self._step = "render"
+            txt = "<b>Ready:</b> scored and watched. Make the finished video."
+            btn = "Render scored video"
+        else:
+            self._step = "done"
+            txt = "<b>Done:</b> the scored video is made. Upload it from its Library card (step 7)."
+            btn = ""
+        dark = _THEME["dark"]               # its own colours per theme (the user 2026-12-04: light box in dark mode)
+        self.stepbar.setStyleSheet("#stepbar { background: %s; border: 1px solid %s; border-radius: 6px; }"
+                                   % (("#1c2b40", "#34507a") if dark else ("#e3eefc", "#b9d0ee")))
+        self.steplbl.setStyleSheet("color: %s;" % ("#dce6f5" if dark else "#1d2633"))
+        self.steplbl.setText(th(txt))
+        self.stepbtn.setText(btn)
+        self.stepbtn.setVisible(bool(btn))
+        self.stepchk.setVisible(self._step == "check")
+        self.stepfix.setText(fix)
+        self.stepfix.setVisible(bool(fix))
+
+    def _step_fix(self):
+        t = self.stepfix.text()
+        if t.startswith("The note is wrong"):
+            self.clear_key()
+        elif t.startswith("Keep the guess"):
+            self.accept_suggestion()
+
+    def _step_action(self):
+        st = getattr(self, "_step", "")
+        if st == "check":
+            self.next_check(1)
+        elif st == "watch":
+            kept = self.m.kept_points()
+            w = int(self.m.data.get("watched", -1))
+            j = next((k for k in kept if k > w), kept[0] if kept else 0)
+            if self.focuschk.isChecked():
+                self.focuschk.setChecked(False)
+            if not self.prevchk.isChecked():
+                self.cur = j
+                self.prevchk.setChecked(True)          # Preview cuts starts playing from the current point
+            else:
+                self.go(j, play=True)
+        elif st == "render":
+            self.render()
+
+    def go(self, i, play=True):
+        self._hold = self._held_end = False
+        n = len(self.m.points)
+        if not n:
+            return
+        self._finding = None
+        self._remark = None
+        if hasattr(self, "rmpanel"):
+            self.rmpanel.setVisible(False)
+        self.cur = max(0, min(n - 1, i))
+        log_event(f"go to point {self.cur + 1} (play={play})")
+        if self.raw_mode:
+            s, e = self.m.points[self.cur]
+            self._stop_at = e + self._tail()
+            self.vp.seek(max(0.0, s - self._lead()), play)
+        else:
+            self.vp.seek(self.m.offsets[self.cur] + 0.05, play)
+        self.draw()
+        self._select_row()
+
+    def replay_key(self):
+        """R = replay this point; R twice within 1 s = go back to the previous point."""
+        now = time.monotonic()
+        if now - getattr(self, "_last_r", 0) < 1.0:
+            self._last_r = 0
+            self.go(self.cur - 1)
+        else:
+            self._last_r = now
+            self.go(self.cur)
+
+    def go_game(self, d):
+        """Jump to the first point of the current game (or the previous one if already there), or the next game."""
+        starts = [k for k, sc in enumerate(self.scores) if sc.get("new_game") and sc.get("winner") != "x"]
+        if not starts:
+            return
+        if d < 0:
+            back = [k for k in starts if k < self.cur]
+            here = [k for k in starts if k <= self.cur]
+            # inside a game -> its first point; already on a game's first point -> the previous game's first point
+            tgt = (here[-1] if here and here[-1] != self.cur else (back[-1] if back else 0))
+        else:
+            nxt = [k for k in starts if k > self.cur]
+            tgt = nxt[0] if nxt else self.cur
+        self.go(tgt)
+
+    def _refresh_tl(self):
+        if not hasattr(self, "tline"):
+            return
+        w = self.m.data.get("winners") or {}
+        d = self.vp.player.duration() / 1000.0 if self.raw_mode else None
+        self.tline.set_data(self.m.points, self.m.added, {int(k) for k in w if str(k).isdigit()}, self.cur, d or None)
+        if self.preview:              # Preview cuts: the timeline is the video as rendered, clips end to end
+            reps = {}
+            for rp in self.m.data.get("replays") or []:
+                k = int(rp.get("point", -1))
+                reps[k] = reps.get(k, 0.0) + (float(rp["t1"]) - float(rp["t0"])) / max(0.05, float(rp.get("speed", 0.35)))
+            self.tline.set_cut({"pieces": [(k, *self.m.points[k]) for k in self.m.kept_points()], "reps": reps})
+        else:
+            self.tline.set_cut(None)
+        try:
+            self.tline.set_texts([([(a, b) for _, a, b in pieces], tx.get("text", "").replace("\n", " "))
+                                  for _, tx, pieces in self._text_spans()])
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"text track failed: {ex}")
+        try:
+            chk = set(self.to_check())
+            tr = {i: ("flag" if (sc or {}).get("flag") else "check")
+                  for i, sc in enumerate(self.scores or []) if i in chk or (sc or {}).get("flag")}
+            self.tline.set_marks(tr, self.m.maybe_long())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _tl_seek(self, t):
+        """Click / drag on the timeline: go to that moment of the raw recording (switching to the scoring view).
+        In Preview cuts the timeline is the cut: the clip there becomes the current point and playing rolls on."""
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)
+        playing = self.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if self.preview:
+            j = next((k for k in self.m.kept_points() if self.m.points[k][0] - 0.01 <= t <= self.m.points[k][1] + 0.01),
+                     None)
+            if j is not None:
+                if j != self.cur:
+                    self.go(j, play=playing)
+                self.vp.seek(t, playing)
+                self._stop_at = self.m.points[j][1]
+                self.tline.set_pos(t)
+                return
+        self._stop_at = None
+        if getattr(self, "_finding", None) is not None:
+            self._finding, self._fcands = None, None
+            self.findbtn.setText("Find missing point…")
+        # a click on a clip makes it the current point, with its handles (the user 2026-12-09: while finding, a clip
+        # he had added was right there but had no handles to trim it)
+        if getattr(self.tline, "clicked_clip", False):
+            j = next((k for k, (a, b) in enumerate(self.m.points) if a - 0.01 <= t <= b + 0.01), None)
+            if j is not None and j != self.cur:
+                self.go(j, play=False)
+        self.vp.seek(t, playing)
+        self.tline.set_pos(t)
+
+    def _tl_edge_moving(self, t):
+        """Dragging a clip handle: show that frame (paused), so the new start / end can be seen."""
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)
+        self._stop_at = None
+        self._finding = None
+        self.vp.seek(t, False)
+
+    def _tl_edge(self, which, d):
+        """A clip handle was dropped: the same change as pressing [ / ] (Shift+[ / ]) d seconds' worth."""
+        if which == "start":
+            self.adjust_clip(d, 0.0)
+        else:
+            self.adjust_clip(0.0, d)
+        self._refresh_tl()
+        self.tline.focus = True             # adjust_clip's replay seek may land just outside the old clip view
+        self.tline.update()
+
+    def _where(self, t):
+        """("in", k) inside point k's clip, or ("gap", k) between point k-1 and point k (k = len: after the last)."""
+        for k, (s, e) in enumerate(self.m.points):
+            if t < s:
+                return "gap", k
+            if t <= e:
+                return "in", k
+        return "gap", len(self.m.points)
+
+    def mark_here(self, what):
+        """B = a point starts here, D = the point ends here, at the playhead of the raw recording. In a gap B adds a
+        point (or, just before a clip, moves that clip's start back); inside a clip B splits it there (or, in its
+        first 3 s, moves its start). D moves the end of the clip it is in, or of the clip just before it."""
+        if not self.raw_mode:
+            self.status.setText("B / D work in the scoring view (raw footage): tick it, or click the timeline.")
+            return
+        t = self.vp.position()
+        where, k = self._where(t)
+        pts = self.m.points
+        self._stop_at = None
+        try:
+            if what == "end":
+                i = k if where == "in" else k - 1
+                if i < 0:
+                    self.status.setText("There is no point before the playhead to end here.")
+                    return
+                s0, e0 = pts[i]
+                s, e = self.m.adjust_point(i, e=t)
+                self._clips_changed = True
+                log_event(f"timeline: point {i + 1} ends at {e:.1f} (was {e0:.1f})")
+                self.cur = i
+                self.status.setText(th(f"<b>Point {i + 1}</b> now ends at {hms(e, True)} ({e - e0:+.1f} s). The points "
+                                    "video is made again when you close this window."))
+                self.draw()
+                return
+            st = max(0.0, t - 0.5)
+            if (where == "gap" and k < len(pts) and pts[k][0] - t < 4.0) or (where == "in" and t - pts[k][0] <= 3.0):
+                s0 = pts[k][0]
+                self.m.adjust_point(k, s=st)
+                self._clips_changed = True
+                log_event(f"timeline: point {k + 1} starts at {st:.1f} (was {s0:.1f})")
+                self.cur = k
+                self.status.setText(th(f"<b>Point {k + 1}</b> now starts at {hms(st, True)} ({st - s0:+.1f} s). The "
+                                    "points video is made again when you close this window."))
+                self.draw()
+                return
+            if where == "in":                       # split clip k: a new point from here to its end
+                i, e_new = k + 1, pts[k][1]
+                msg = (f"Split point {k + 1} here? It ends just before this moment, and a new point {k + 2} runs from "
+                       f"{hms(st, True)} to {hms(e_new, True)}.")
+            else:                                   # a new point in the gap before point k
+                i, e_new = k, self.m.suggest_end(k, t)
+                msg = f"Add a point from {hms(st, True)} to {hms(e_new, True)} as the new point {k + 1}?"
+            self.vp.player.pause()
+            if QMessageBox.question(self, APP_NAME, msg + "\n\nYour marks on later points move along with them. The "
+                                    "points video is then made again (about a minute) and this window reopens on the "
+                                    "new point.") != QMessageBox.Yes:
+                return
+            self.m.insert_point(i, st, e_new)
+        except Exception as ex:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        log_event(f"timeline: added point {i + 1}: {st:.1f}-{e_new:.1f}")
+        mid, win = self.m.mid, self.win
+        self._clips_changed = False                 # the remake below covers any [ / ] changes too
+        self.close()
+
+        def done(_):
+            win.status_msg(f"{mid}: points video updated with the new point.")
+            win.open_review(mid)
+            rw = win.reviews.get(mid)
+            if rw:
+                rw.go(i, play=False)
+
+        def fail(msg):
+            QMessageBox.warning(win, APP_NAME, f"The point was added, but the video could not be made again: {msg}")
+        remake_video(win, mid, done=done, fail=fail)
+
+    def _pos(self, t):
+        if self.raw_mode and hasattr(self, "tline"):
+            self.tline.set_pos(t)
+        if self.m.data.get("texts") or any(k.startswith("text:") for k in self.vp.view.ovl):
+            self._update_texts(t)
+        # the points-only video is already straightened when it is made; the raw recording is turned here
+        self.vp.view.set_tilt(*(self._tilt_at(t) if self.raw_mode else (0.0, 1.0)))
+        if self.raw_mode:                      # the list follows the keys, not the playhead; pause after the tail
+            if self.preview or self._edge_fast:
+                self._edges(t) if self.preview else (setattr(self, "_edge_fast", False), self.vp.fast(False))
+            if self._stop_at is not None and t >= self._stop_at:
+                self._stop_at = None
+                if self.preview and self._hold:      # replay after [ / ]: stay on this point for more nudges
+                    self._hold = False
+                    self._held_end = True
+                    self.vp.player.pause()
+                elif self.preview:
+                    self._preview_next()
+                else:
+                    self.vp.player.pause()
+            return
+        if self.vp._pending:                    # a seek is waiting for the file to load: ignore the old position
+            return
+        offs = self.m.offsets
+        i = len(offs) - 1
+        while i > 0 and offs[i] > t + 0.01:
+            i -= 1
+        if i != self.cur:
+            self.cur = i
+            self.draw()
+            self._select_row(scroll=False)
+            it = self.tree.topLevelItem(i)
+            if it:
+                self.tree.scrollToItem(it)
+
+    def mark(self, w):
+        i = self.cur
+        log_event(f"mark point {i + 1}: {w}")
+        if w is not None:                       # when the user knew the point was over: raw-video time of the playhead
+            try:
+                playing = self.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+                t = self.vp.position()
+                if not self.raw_mode and i < len(self.m.offsets):
+                    t = self.m.points[i][0] + (t - self.m.offsets[i])
+                self.m.note_mark_time(i, t, playing)
+            except Exception:
+                pass
+        self.m.set_winner(i, w)
+        self._toast_mark(i, w)
+        if w is not None:
+            self._rescore_async()                # the score is worked out in the background (0.5-1 s with guesses on)
+            self.step(1)                         # while the video already moves on (the user 2026-12-02: lag)
+        else:
+            self.scores = self.m.scores()
+            self.draw()
+
+    def _toast_mark(self, i, w):
+        if not hasattr(self, "toast"):
+            self.toast = UndoToast(self.vp, self._toast_undo)
+        names = list(self.m.names_at(i)) if self.m.seg_of(i)[0] else (self.m.data.get("names") or ["Team 1", "Team 2"])
+        pc = pair_cols(self.m, i)
+        what = ("cleared" if w is None else "not a point" if w == "x" else "don't know" if w == "?" else
+                f"<b style='color:{DARK.get(pc[w], pc[w])}'>{esc(names[w])}</b> won"
+                if w in (0, 1) else str(w))
+        self._toast_point = i
+        self.toast.pop(f"Point {i + 1}: {what}")
+
+    def _toast_undo(self):
+        i = self._toast_point
+        self.undo()
+        if hasattr(self, "go") and 0 <= i < len(self.m.points):
+            self.go(i, play=False)
+
+    def missing_key(self, w):
+        """Shift+1 / Shift+2: the point missing from the video just before this one was won by Team 1 / Team 2.
+        Pressing the same again clears it."""
+        sc = self.scores[self.cur] if self.cur < len(self.scores) else None
+        if not sc or not sc.get("missing_before"):
+            self.status.setText(th("<span style='color:#c4314b'>Shift+1 / Shift+2 are for a point the app thinks is missing "
+                                "from the video just before this one (Check column); there's none here.</span>"))
+            return
+        cur = sc.get("missing_winner")
+        log_event(f"missing point before {self.cur + 1}: {None if cur == w else w}")
+        self.m.set_missing_winner(self.cur, None if cur == w else w)
+        self.status.setText("")
+        self.scores = self.m.scores()
+        self.draw()
+
+    def keep_key(self):
+        """Shift+X (the user 2026-12-05): "keep, not a point": a clip that isn't a point (a funny moment, a chat at the
+        net) stays in the video; the score skips it. Shift+X again: back to a plain 'not a point'."""
+        i = self.cur
+        on = self.m.toggle_keep(i)
+        log_event(f"keep clip {i + 1}: {on}")
+        self.status.setText(th(f"Point {i + 1}: " + ("kept in the video, not a point (🎞). Shift+X again: leave it out."
+                                                    if on else "not a point, left out of the video.")))
+        self._rescore_async()
+        self.scores = self.m.scores()
+        self.draw()
+
+    def clear_key(self):
+        """K (the user 2026-12-04): "I've looked, the Check note is wrong here": hides it (and takes the point off the
+        to-check list) while the app's note stays the same. K again brings it back. Marks and score are untouched."""
+        sc = self.scores[self.cur] if self.cur < len(self.scores or []) else None
+        if not sc:
+            return
+        if sc.get("flag"):
+            log_event(f"clear check note at point {self.cur + 1}")
+            self.m.toggle_cleared(self.cur, sc["flag"])
+            self.status.setText(th(f"Point {self.cur + 1}: Check note cleared. K again brings it back."))
+        elif sc.get("cleared"):
+            log_event(f"bring back check note at point {self.cur + 1}")
+            self.m.toggle_cleared(self.cur, "")
+            self.status.setText(th(f"Point {self.cur + 1}: Check note back."))
+        else:
+            self.status.setText("Nothing in the Check column to clear on this point.")
+            return
+        self.scores = self.m.scores()
+        self.draw()
+
+    def toggle_game_start(self):
+        """N: "a new game starts at this point" (e.g. you can see the other team serving). The score is forced to
+        0-0 here; any points the video is missing before it are assumed and shown in the Check column."""
+        log_event(f"toggle game start at point {self.cur + 1}")
+        self.m.toggle_game_start(self.cur)
+        self.scores = self.m.scores()
+        self.draw()
+
+    def mark_end(self, end):
+        """Up = the far team won the point, Down = the near team. Which team is near comes from the score so far
+        (ends change after odd games), so it needs the earlier points marked."""
+        sc = self.scores[self.cur] if self.cur < len(self.scores) else None
+        if not sc or sc.get("near") is None:
+            self.status.setText(th("<span style='color:#c4314b'>Up / Down need the earlier points marked "
+                                "(the app works out who is at which end from the score).</span>"))
+            return
+        near = sc["near"]
+        if sc.get("unsure") and not sc.get("near_sure"):
+            # the score here depends on a "?" point that isn't settled; ask the video who is standing at the near end
+            vn = self.m.video_near(self.cur) if self.m.video_near_trusted() else None
+            if vn is None:
+                self.status.setText(th("<span style='color:#c4314b'>Not sure who is at which end here (an earlier ? "
+                                    "point isn't settled, and the video can't tell). Use 1 / 2.</span>"))
+                return
+            near = vn
+        self.status.setText("")
+        self.mark(near if end == "near" else 1 - near)
+
+    def to_check(self):
+        """The points worth the user's eyes (review.Match.to_check; the Library card counts the same list)."""
+        return self.m.to_check(self.scores or [], LOW_CONF)
+
+    def set_focus(self, on):
+        """'Only points to check': snapshot the list (so rows don't vanish while you mark them) and hide the rest."""
+        self.focus = self.to_check() if on else None
+        if on and not self.focus:
+            self.status.setText("Nothing to check: every point is marked, nothing is flagged and the score is settled.")
+            self.focuschk.blockSignals(True); self.focuschk.setChecked(False); self.focuschk.blockSignals(False)
+            self.focus = None
+        elif on:
+            self.status.setText(th(f"{len(self.focus)} point{'s' if len(self.focus) != 1 else ''} to check: unmarked with "
+                                "the app's guess under 65 % sure, flagged in the Check column (e.g. a missing point), "
+                                "or where the score stops being settled."))
+        self._apply_focus()
+        if self.focus:
+            self.go(next((k for k in self.focus if k >= self.cur), self.focus[0]))
+        elif not on:                   # all points back: keep the current one in view, about a third of the way down
+            QTimer.singleShot(0, self._cur_third)     # (the user 2026-12-11: it jumped back to point 1 at the top)
+
+    def _cur_third(self):
+        if not (0 <= self.cur < self.tree.topLevelItemCount()):
+            return
+        it = self.tree.topLevelItem(self.cur)
+        self.tree.scrollToItem(it, QAbstractItemView.PositionAtTop)
+        rh = max(1, self.tree.visualItemRect(it).height())
+        rows = self.tree.viewport().height() // rh
+        sb = self.tree.verticalScrollBar()
+        step = rows // 3 if self.tree.verticalScrollMode() == QAbstractItemView.ScrollPerItem else rows // 3 * rh
+        sb.setValue(max(0, sb.value() - step))
+
+    def _apply_focus(self):
+        keep = set(self.focus) if self.focus is not None else None
+        wf = getattr(self, "won_filter", None)
+        cf = getattr(self, "check_filter", None)
+        cids = self._check_ids(cf) if cf else None
+        won = getattr(self, "_won", {})
+        shown = []
+        for i in range(len(self.m.points)):             # the final-score row below stays visible
+            v, _guess = won.get(i, (None, True))
+            hide = ((keep is not None and i not in keep) or (wf is not None and v != wf)
+                    or (cids is not None and i not in cids))
+            self.tree.topLevelItem(i).setHidden(hide)
+            if not hide:
+                shown.append(i)
+        self._count_line(shown)
+
+    # ---- column widths (the user 2026-12-02: resizing them every time to read everything was annoying)
+    COL_MAX = (70, 150, 330, 190, 170, 600)
+
+    def _fit_cols(self):
+        """Your own widths if you have dragged a column before; otherwise fit each column to what's in it, capped so
+        a long name can't push the rest away (longer text ends in "…"; hovering shows it all)."""
+        self._cols_fitted = True
+        hdr = self.tree.header()
+        saved = [int(x) for x in str(self.win.app.load_settings().get("review_cols") or "").split(",") if x.isdigit()]
+        self._fitting = True
+        try:
+            if len(saved) >= 5:
+                for c, w in enumerate(saved[:6]):
+                    self.tree.setColumnWidth(c, w)
+            else:
+                doc = QTextDocument()
+                doc.setDefaultFont(self.tree.font())
+                for c in range(5):
+                    if c == 2:                     # rich text: measure the widest score
+                        w = 0
+                        for i in range(0, len(self.m.points), max(1, len(self.m.points) // 60)):
+                            doc.setHtml(self.tree.topLevelItem(i).data(2, Qt.UserRole + 1) or "")
+                            w = max(w, int(doc.idealWidth()) + 12)
+                        w = max(w, hdr.sectionSizeHint(2))
+                    else:
+                        self.tree.resizeColumnToContents(c)
+                        w = self.tree.columnWidth(c) + 8
+                    self.tree.setColumnWidth(c, min(max(w, 40), self.COL_MAX[c]))
+        finally:
+            self._fitting = False
+        if not getattr(self, "_cols_hooked", False):
+            self._cols_hooked = True
+            self._cols_timer = QTimer(self)
+            self._cols_timer.setSingleShot(True)
+            self._cols_timer.timeout.connect(self._save_cols)
+            hdr.sectionResized.connect(lambda *_: None if self._fitting else self._cols_timer.start(800))
+
+    def _save_cols(self):
+        try:
+            self.win.app.save_settings({"review_cols": ",".join(str(self.tree.columnWidth(c)) for c in range(6))})
+        except Exception:
+            pass
+
+    # ---- "Won by" filter (the user 2026-12-02: like an Excel column filter, with the count at the bottom)
+    WON_OPTS = ((None, "All points"), (0, None), (1, None), ("?", "Don't know (not decided yet)"), ("x", "Not a point"))
+
+    CHECK_OPTS = ((None, "All points"), ("check", "Worth a check"), ("flag", "With a note"), ("cleared", "Cleared (K)"))
+
+    def _check_ids(self, v):
+        sc = self.scores or []
+        if v == "check":
+            return set(self.to_check())
+        key = "flag" if v == "flag" else "cleared"
+        return {i for i, e in enumerate(sc) if e and e.get(key)}
+
+    def _check_menu(self):
+        """Check column filter (the user 2026-12-04), like Won by's."""
+        menu = QMenu(self)
+        for v, label in self.CHECK_OPTS:
+            n = len(self.m.points) if v is None else len(self._check_ids(v))
+            act = menu.addAction(f"{label}  ({n})")
+            act.setCheckable(True)
+            act.setChecked(getattr(self, "check_filter", None) == v)
+            act.triggered.connect(lambda _=False, v=v: self._set_check_filter(v))
+        hdr = self.tree.header()
+        menu.exec(hdr.mapToGlobal(QPoint(hdr.sectionViewportPosition(5), hdr.height())))
+
+    def _set_check_filter(self, v):
+        self.check_filter = v
+        self.tree.headerItem().setText(5, "Check ▾" if v is None else f"Check: {dict(self.CHECK_OPTS)[v].lower()} ▾")
+        self._apply_focus()
+        ids = self._check_ids(v) if v else set()
+        if v and ids and self.cur not in ids:
+            self.go(min(ids, key=lambda k: (k < self.cur, k)), play=False)
+
+    def _won_menu(self, col):
+        if col == 5:
+            return self._check_menu()
+        if col != 3:
+            return
+        nm = self.names()
+        menu = QMenu(self)
+        for v, label in self.WON_OPTS:
+            n = sum(1 for i in range(len(self.m.points)) if v is None or getattr(self, "_won", {}).get(i, (None,))[0] == v)
+            act = menu.addAction(f"{label or nm[v] + ' won'}  ({n})")
+            act.setCheckable(True)
+            act.setChecked(getattr(self, "won_filter", None) == v)
+            act.triggered.connect(lambda _=False, v=v: self._set_won_filter(v))
+        hdr = self.tree.header()
+        menu.exec(hdr.mapToGlobal(QPoint(hdr.sectionViewportPosition(3), hdr.height())))
+
+    def _set_won_filter(self, v):
+        self.won_filter = v
+        nm = self.names()
+        self.tree.headerItem().setText(3, "Won by ▾" if v is None else
+                                       f"Won by: {nm[v] if v in (0, 1) else {'?': 'don’t know', 'x': 'not a pt'}[v]} ▾")
+        self._apply_focus()
+
+    def _count_line(self, shown):
+        if not hasattr(self, "countl"):
+            return
+        won = getattr(self, "_won", {})
+        nm = self.names()
+        t = [sum(1 for i in shown if won.get(i, (None,))[0] == k) for k in (0, 1)]
+        g = [sum(1 for i in shown if won.get(i, (None,))[0] == k and won[i][1]) for k in (0, 1)]
+        n = len(self.m.points)
+        head = f"<b>{len(shown)}</b> of {n} points shown" if len(shown) != n else f"<b>{n}</b> points"
+        segs = self.m.segments()
+        if len(segs) > 1:          # partners changed: "Team 1" is other people in each pairing, so count per scoreboard
+            groups = {}
+            for i in shown:
+                groups.setdefault(self.m.seg_of(i)[0], []).append(i)
+            parts = []
+            for k, ids in sorted(groups.items()):
+                snm = list(self.m.names_at(ids[0])) if k else nm
+                pc = pair_cols(self.m, ids[0])
+                c = [sum(1 for i in ids if won.get(i, (None,))[0] == j) for j in (0, 1)]
+                parts.append(" ".join(f"<span style='color:{pc[j]}'><b>{esc(snm[j])}</b> {c[j]}</span>" for j in (0, 1)))
+            self.countl.setText(th(head + " &nbsp;·&nbsp; won: " + " &nbsp;|&nbsp; ".join(parts)))
+            return
+        parts = [f"<span style='color:{TEAM_COL[k]}'><b>{esc(nm[k])}</b> {t[k]}</span>"
+                 + (f" <span style='color:#7d8796'>({g[k]} guessed)</span>" if g[k] else "") for k in (0, 1)]
+        self.countl.setText(th(head + " &nbsp;·&nbsp; won: " + " &nbsp; ".join(parts)))
+
+    def step(self, d):
+        """← / → and 'mark, then next': the neighbouring point, or with the filter on, the neighbouring point to check.
+        Past the end of the filtered list, look again (marks change the other guesses)."""
+        if not self.focus:
+            j = self.cur + d
+            if self.preview:                         # Preview cuts: "not a point" clips aren't in the video
+                w = self.m.data.get("winners", {})
+                while 0 <= j < len(self.m.points) and (not self.m.in_video(j) or not self._long_ok(j)):
+                    j += d
+                if not 0 <= j < len(self.m.points):
+                    return
+            elif getattr(self, "check_filter", None) or getattr(self, "won_filter", None) is not None:
+                while 0 <= j < len(self.m.points) and self.tree.topLevelItem(j).isHidden():   # a column filter: its rows
+                    j += d
+                if not 0 <= j < len(self.m.points):
+                    self.status.setText("No more points in this filter that way.")
+                    return
+            self.go(j)
+            return
+        nxt = [k for k in self.focus if k > self.cur] if d > 0 else [k for k in self.focus if k < self.cur][::-1]
+        if nxt:
+            self.go(nxt[0])
+            return
+        if d > 0:
+            again = [k for k in self.to_check() if k not in self.focus or k == self.cur]
+            again = [k for k in again if self.m.data["winners"].get(str(k)) is None]
+            if again:
+                self.focus = sorted(set(self.focus) | set(again))
+                self._apply_focus()
+                self.status.setText(th(f"{len(again)} more point{'s' if len(again) != 1 else ''} became uncertain after "
+                                    f"your marks: added to the list."))
+                self.go(again[0])
+            else:
+                self.status.setText("All points to check are done. Untick \"Only points to check\" to see every "
+                                    "point, or watch through for anything that looks wrong.")
+
+    def _rate(self, d):
+        r = self.vp.step_rate(d)
+        self.status.setText(th(f"Playback speed {r:g}×" + ("" if r == 1.0 else " · Ctrl+↓ = slower")))
+
+    def _jump(self, d):
+        """Ctrl+←/→: back / ahead a few seconds, playing on. Jumping past the clip's end in scoring keeps playing
+        (the user wants to see what came after); Preview cuts still rolls into the next clip there."""
+        t = max(0.0, self.vp.position() + d)
+        if d > 0 and not self.preview and self._stop_at is not None and t >= self._stop_at:
+            self._stop_at = None
+        self.vp.seek(t, True)
+        self.status.setText(th(f"{'Back' if d < 0 else 'Ahead'} {abs(d):g} s · Ctrl+←/→ again to go further"))
+
+    def toggle_cam2(self):
+        """V: open / close the camera 2 window; the first time, pick camera B's footage and sync it by sound."""
+        import cam2
+        w = getattr(self, "_cam2", None)
+        if w is not None and w.isVisible():
+            w.close()
+            self._cam2 = None
+            return
+        cfg = cam2.load(self.m.mid)
+        if cfg is None or not Path(cfg["file"]).exists():
+            if not self.raw_file.exists():
+                self.status.setText("Camera 2 needs this match's full recording (work/<id>/match_<id>.mp4).")
+                return
+            box = QMessageBox(self)
+            box.setWindowTitle(APP_NAME)
+            box.setText("Add a second camera to this match: pick its footage (a folder of its video files, or one "
+                        "file). The app lines it up with your camera by the sound of the ball, so the camera's "
+                        "date and time don't matter. Takes a minute or two.")
+            bf = box.addButton("Choose folder…", QMessageBox.AcceptRole)
+            bv = box.addButton("Choose one video…", QMessageBox.AcceptRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            start = str(Path.home() / "Desktop")
+            if box.clickedButton() is bf:
+                src = QFileDialog.getExistingDirectory(self, "Camera 2 footage folder", start)
+            elif box.clickedButton() is bv:
+                src, _ = QFileDialog.getOpenFileName(self, "Camera 2 video", start,
+                                                     "Videos (*.mp4 *.mov *.m4v *.mkv *.avi *.mts);;All files (*.*)")
+            else:
+                return
+            if not src:
+                return
+            from PySide6.QtWidgets import QProgressDialog
+            dlg = QProgressDialog("Lining up camera 2 by sound (joining its files first if there are several)…",
+                                  None, 0, 0, self)
+            dlg.setWindowTitle(APP_NAME)
+            dlg.setWindowModality(Qt.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.show()
+            lines = []
+
+            def done(cfg):
+                dlg.close()
+                log_event(f"camera 2 synced: {cfg}")
+                warn = "" if cfg.get("quality", 0) >= 1.3 else ("\n\nThe sound match is weak: check it is the "
+                                                                 "same match.")
+                QMessageBox.information(self, APP_NAME, f"Camera 2 is lined up: it runs {cfg['a']:+.1f} s from "
+                                        f"your camera, checked at {cfg['windows']} places in the match." + warn +
+                                        "\n\nThe app now also analyses camera 2 in the background (bumps, court, "
+                                        "ball, players, score calls): see the Jobs tab.")
+                try:
+                    self.win.app.cam2_job(self.m.mid)
+                except Exception as ex:  # noqa: BLE001
+                    log_event(f"camera 2 analysis not queued: {ex}")
+                self._open_cam2(cfg)
+
+            def fail(m):
+                dlg.close()
+                QMessageBox.warning(self, APP_NAME, f"Couldn't line up camera 2: {m}")
+            run_bg(lambda: cam2.setup(self.m.mid, src, log=lines.append), done=done, fail=fail)
+            return
+        self._open_cam2(cfg)
+
+    def _open_cam2(self, cfg):
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)
+        self._cam2 = Cam2Window(self, cfg)
+        self._cam2.show()
+
+    _REMARK_KEYS = (Qt.Key_S, Qt.Key_Up, Qt.Key_Down, Qt.Key_1, Qt.Key_2, Qt.Key_Left, Qt.Key_Right,
+                    Qt.Key_Backspace, Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter)
+
+    def remark_start(self):
+        """M: pick a stretch of points, then watch the raw footage straight through: S at each serve, then Up / Down
+        (or 1 / 2) for who won. Enter saves, Esc cancels. The stretch is replaced by the points you marked."""
+        if getattr(self, "_remark", None) is not None:
+            return
+        if not self.raw_file.exists():
+            self.status.setText("Re-marking needs the full recording (work/<id>/match_<id>.mp4).")
+            return
+        n = len(self.m.points)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Re-mark a stretch")
+        form = QFormLayout(dlg)
+        a, b = QSpinBox(), QSpinBox()
+        for x in (a, b):
+            x.setRange(1, n)
+        a.setValue(self.cur + 1)
+        b.setValue(min(n, self.cur + 6))
+        form.addRow("From point", a)
+        form.addRow("To point", b)
+        form.addRow(QLabel(th("<span style='color:#5a6578'>The footage plays from just before the first point to "
+                           "just after the last. Press <b>S</b> when a real point's serve starts, then <b>Up / "
+                           "Down</b> (far / near end won) or <b>1 / 2</b> when it ends. Coaching and talking: press "
+                           "nothing. <b>← / →</b> 5 s, <b>Space</b> pause, <b>Backspace</b> undo the last mark, "
+                           "<b>Enter</b> save, <b>Esc</b> cancel.</span>")))
+        row = QHBoxLayout()
+        ok = QPushButton("Start")
+        ok.setDefault(True)
+        ok.clicked.connect(dlg.accept)
+        c = QPushButton("Cancel")
+        c.clicked.connect(dlg.reject)
+        row.addWidget(ok)
+        row.addWidget(c)
+        form.addRow(row)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        i, j = sorted((a.value() - 1, b.value() - 1))
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)
+        sc = self.scores[i] if i < len(self.scores) else None
+        near = sc.get("near") if sc and not sc.get("unsure") else None
+        t0 = max(self.m.points[i - 1][0] + 1.0 if i else 0.0, self.m.points[i][0] - 8.0)
+        t1 = self.m.points[j + 1][0] if j + 1 < len(self.m.points) else self.m.points[j][1] + 30.0
+        self._remark = {"i": i, "j": j, "t1": t1, "near": near, "marks": [], "open": None}
+        self._stop_at = None
+        self.vp.seek(t0, True)
+        self._remark_status()
+
+    def _remark_status(self, extra=""):
+        r = self._remark
+        nm = self.m.names_at(r["i"])
+        # the panel above the list: your new points, numbered as they will be
+        self.rmpanel.clear()
+        self.rmpanel.addItem(f"Replacing points {r['i'] + 1}–{r['j'] + 1} with:")
+        for k, (s, e, w) in enumerate(r["marks"]):
+            self.rmpanel.addItem(f"  {r['i'] + 1 + k}.  {hms(s, True)}   {nm[w] if w in (0, 1) else '?'} won")
+        if r["open"] is not None:
+            self.rmpanel.addItem(f"  {r['i'] + 1 + len(r['marks'])}.  {hms(r['open'], True)}   ▶ playing… "
+                                 f"(Up/Down or 1/2 when it ends)")
+        else:
+            self.rmpanel.addItem("  … press S at the next serve")
+        self.rmpanel.setVisible(True)
+        self.rmpanel.scrollToBottom()
+        n = len(r["marks"]) + (r["open"] is not None)
+        st = (f"<b>Re-marking points {r['i'] + 1}–{r['j'] + 1}</b> · "
+              f"<span style='background:#fff1d6;border:1px solid #c47f00'>&nbsp;{len(r['marks'])} marked"
+              + (" · 1 in progress" if r["open"] is not None else "") + "&nbsp;</span> · "
+              + ("<b>Up/Down</b> or <b>1/2</b> when this point ends" if r["open"] is not None else
+                 "<b>S</b> at the next serve")
+              + " · <b>Enter</b> saves · <b>Esc</b> cancels" + (f" · {extra}" if extra else ""))
+        del n
+        if r["near"] is None:
+            st += " · Up/Down unavailable here (ends not sure): use 1 / 2"
+        self.status.setText(th(st))
+
+    def remark_key(self, key):
+        r = self._remark
+        t = self.vp.position()
+        if key == Qt.Key_Escape:
+            self._remark = None
+            self.status.setText("Re-marking cancelled; nothing changed.")
+            self.go(self.cur, play=False)
+            return
+        if key in (Qt.Key_Left, Qt.Key_Right):
+            playing = self.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self.vp.seek(max(0.0, t + (-5.0 if key == Qt.Key_Left else 5.0)), playing)
+            return
+        if key == Qt.Key_Backspace:
+            if r["open"] is not None:
+                r["open"] = None
+            elif r["marks"]:
+                r["marks"].pop()
+            self._remark_status("undone")
+            return
+        if key == Qt.Key_S:
+            if r["open"] is not None:
+                self._remark_status("a point is still open: say who won it first (or Backspace)")
+                return
+            r["open"] = max(0.0, t - 1.0)
+            self._remark_status()
+            return
+        if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_1, Qt.Key_2):
+            if r["open"] is None:
+                self._remark_status("press S at the serve first")
+                return
+            if key in (Qt.Key_1, Qt.Key_2):
+                w = 0 if key == Qt.Key_1 else 1
+            elif r["near"] is None:
+                self._remark_status("use 1 / 2 here")
+                return
+            else:
+                w = r["near"] if key == Qt.Key_Down else 1 - r["near"]
+            s = r["open"]
+            e = self.m.end_after(s, t, r["t1"])
+            r["marks"].append((s, e, w))
+            r["open"] = None
+            self._remark_status()
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter):
+            self.remark_save()
+
+    def remark_save(self):
+        r = self._remark
+        if r["open"] is not None:
+            self._remark_status("a point is still open: say who won it, or Backspace")
+            return
+        self.vp.player.pause()
+        n_old = r["j"] - r["i"] + 1
+        if QMessageBox.question(
+                self, APP_NAME,
+                f"Replace points {r['i'] + 1}–{r['j'] + 1} ({n_old} point(s)) with the {len(r['marks'])} point(s) "
+                "you marked?\n\nMarks on later points move along with them. The points video is then made again "
+                "(about a minute).") != QMessageBox.Yes:
+            return
+        try:
+            self.m.replace_stretch(r["i"], r["j"], r["marks"])
+        except Exception as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        log_event(f"re-marked {r['i'] + 1}-{r['j'] + 1}: {r['marks']}")
+        self._remark = None
+        mid, win, i = self.m.mid, self.win, r["i"]
+        win.status_msg(f"{mid}: stretch re-marked; making the points video again…")
+        self.close()
+
+        def done(_):
+            win.status_msg(f"{mid}: points video updated.")
+            win.open_review(mid)
+            rw = win.reviews.get(mid)
+            if rw:
+                rw.go(i, play=False)
+        remake_video(win, mid, done=done,
+               fail=lambda msg: QMessageBox.warning(win, APP_NAME, f"Saved, but the video could not be made again: "
+                                                                   f"{msg}"))
+
+    def servers_dialog(self):
+        """Which player serves first for each team on this point's scoreboard."""
+        k, seg = self.m.seg_of(self.cur)
+        teams = self.m.team_players(self.cur)
+        if any(len(p) != 2 for p in teams):
+            QMessageBox.information(self, APP_NAME, "The team names need both players, like AB/CD (Players).")
+            return
+        cur = (self.m.data.get("first_servers") or {}).get(str(k)) or {}
+        sts = getattr(self.m, "last_states", None) or self.m.resolve()[2]
+        auto = self.m.auto_first_servers(k, sts)
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Who serves first")
+        form = QFormLayout(dlg)
+        if len(self.m.segments()) > 1:          # the user 2026-12-12: it follows the point you're on, so say which
+            form.addRow(QLabel(th(f"<b>Scoreboard {k + 1} of {len(self.m.segments())}</b>, from point {int(seg['from']) + 1}: "
+                                  f"the one for the point you're on. For another line-up, go to one of its points first.")))
+        boxes = []
+        for t, pl in enumerate(teams):
+            cb = QComboBox()
+            cb.addItem("not set", "")
+            for p in pl:
+                cb.addItem(p + ("  (detected from shirt colour)" if auto.get(str(t)) == p else ""), p)
+            cb.setCurrentIndex(max(0, cb.findData(cur.get(str(t)) or auto.get(str(t), ""))))
+            form.addRow(f"First server for {'/'.join(pl)}", cb)
+            boxes.append(cb)
+        form.addRow(QLabel(th("<span style='color:#5a6578'>Partners take turns on their team's service games, so "
+                           "this sets every game of this scoreboard" + (" (from the partner change on)" if k else "")
+                           + ". The scoreboard shows the server with a * (AB*/CD).</span>")))
+        row = QHBoxLayout()
+        ok = QPushButton("Save")
+        ok.setDefault(True)
+        ok.clicked.connect(dlg.accept)
+        c = QPushButton("Cancel")
+        c.clicked.connect(dlg.reject)
+        row.addWidget(ok)
+        row.addWidget(c)
+        form.addRow(row)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.m.set_first_servers(k, {str(t): cb.currentData() for t, cb in enumerate(boxes)})
+        self._box_key = None
+        self.draw()
+
+    def join_next(self):
+        """J: this point and the next are one rally the cut split in two: join them (the user 2026-12-09). Logged as a
+        merge, so the cutter learns "one point, split", not "not a point"."""
+        i = self.cur
+        if not (0 <= i < len(self.m.points) - 1):
+            self.status.setText("There is no next point to join this one with.")
+            return
+        (s, _), (_, e) = self.m.points[i], self.m.points[i + 1]
+        self.vp.player.pause()
+        if QMessageBox.question(self, APP_NAME, f"Join points {i + 1} and {i + 2} into one point ({hms(s, True)} to "
+                                f"{hms(e, True)})? Use this when the cut split one rally in two.\n\nWho won comes "
+                                f"from point {i + 2} (the end of the rally), else point {i + 1}. Your marks on later "
+                                "points move back with them. The points video is then made again (about a minute) "
+                                "and this window reopens on the joined point.") != QMessageBox.Yes:
+            return
+        try:
+            self.m.merge_next(i)
+        except Exception as ex:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        log_event(f"joined points {i + 1} and {i + 2}: {s:.1f}-{e:.1f}")
+        mid, win = self.m.mid, self.win
+        self._clips_changed = False                 # the remake below covers any [ / ] changes too
+        win.status_msg(f"Points joined in {mid}; making the points video again…")
+        self.close()
+
+        def done(_):
+            win.status_msg(f"{mid}: points video updated.")
+            win.open_review(mid)
+            rw = win.reviews.get(mid)
+            if rw:
+                rw.go(i, play=False)
+        remake_video(win, mid, done=done,
+                     fail=lambda msg: QMessageBox.warning(win, APP_NAME, f"The points were joined, but the video "
+                                                                         f"could not be made again: {msg}"))
+
+    def remove_added(self):
+        i = self.cur
+        if i not in self.m.added:
+            return
+        s, e = self.m.points[i]
+        if QMessageBox.question(self, APP_NAME, f"Remove point {i + 1} ({hms(s, True)} to {hms(e, True)}), which you "
+                                "added? Marks on later points move back with them, and the points video is made "
+                                "again (about a minute).") != QMessageBox.Yes:
+            return
+        try:
+            self.m.remove_added_point(i)
+        except Exception as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        log_event(f"removed added point {i + 1}: {s:.1f}-{e:.1f}")
+        mid, win = self.m.mid, self.win
+        win.status_msg(f"Point removed from {mid}; making the points video again…")
+        self.close()
+
+        def done(_):
+            win.status_msg(f"{mid}: points video updated.")
+            win.open_review(mid)
+            rw = win.reviews.get(mid)
+            if rw:
+                rw.go(max(0, i - 1), play=False)
+        remake_video(win, mid, done=done,
+               fail=lambda msg: QMessageBox.warning(win, APP_NAME, f"The point was removed, but the video could not "
+                                                                   f"be made again: {msg}"))
+
+    def stop_finding(self, msg="Stopped finding."):
+        self._finding = None
+        self._fcands = None
+        self.findbtn.setText("Find missing point…")
+        self.status.setText(th(msg))
+        self.go(self.cur, play=False)
+
+    def find_missing(self):
+        """F: play the raw footage between the previous point and this one; A at the serve adds the point. On a point
+        with a missing-point note (or a "check guess" pointing at one), F goes to the gap in that game where racket
+        sounds were heard, best first, and F again tries the next one (the user 2026-12-09)."""
+        cands = getattr(self, "_fcands", None)
+        if getattr(self, "_finding", None) is not None:
+            if cands and self._fci + 1 < len(cands):
+                self._fci += 1
+                self._find_candidate()
+                return
+            self._fcands = None
+            self.stop_finding()
+            return
+        if not self.raw_file.exists():
+            self.status.setText("Finding a missed point needs the full recording (work/<id>/match_<id>.mp4).")
+            return
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)
+        i = self.cur
+        sc = self.scores[i] if i < len(self.scores or []) else {}
+        j = i if (sc or {}).get("missing_before") and (sc or {}).get("missing_winner") not in (0, 1) else \
+            (getattr(self.m, "check_why", None) or {}).get(i)
+        self._fcands = None
+        if j is not None:
+            try:
+                cands = self.m.gap_candidates(j, self.scores)
+            except Exception as ex:  # noqa: BLE001
+                cands = []
+                log_event(f"gap candidates failed: {ex}")
+            if cands:
+                self._fcands, self._fci, self._fj = cands, 0, j
+                self._find_candidate()
+                return
+        g0, g1 = self.m.gap(i)
+        if g1 - g0 < 4:
+            self.status.setText(th(f"There's no footage between point {i} and point {i + 1} (they follow straight on)."))
+            return
+        rallies = self.m.gap_rallies(i)
+        self._finding = i
+        t0 = max(self.m.points[i - 1][0] if i else 0.0, g0 - 8.0)
+        self._stop_at = g1 + 1.0
+        self.vp.seek(t0, True)
+        heard = ", ".join(hms(a - g0) for a, _ in rallies[:6])
+        self.findbtn.setText("Stop finding (Esc)")
+        self.status.setText(
+            th(f"<b>Finding a missed point before point {i + 1}</b>: {hms(g1 - g0)} between the clips, playing from 8 s "
+            f"before the gap. " + (f"Rallies heard {heard} into the gap. " if rallies else "No rally heard. ") +
+            "<b>← / →</b> jump 5 s, <b>Space</b> pause, <b>A</b> just before the serve adds the point (it may start "
+            "inside the previous clip), <b>Esc</b> stops."))
+        log_event(f"find missing before point {i + 1}: gap {g0:.1f}-{g1:.1f}, rallies {rallies}")
+
+    def _find_candidate(self):
+        """Play the gap of the current candidate from a few seconds before the first strike heard in it."""
+        k, t1, n, rallies = self._fcands[self._fci]
+        g0, g1 = self.m.gap(k)
+        self._finding = k
+        self._stop_at = g1 + 1.0
+        self.vp.seek(max(0.0, g0 - 2.0), True)
+        left = len(self._fcands) - self._fci - 1
+        what = f"the {'longest' if self._fci == 0 else 'next longest'} gap in that game ({hms(n)})"
+        self.findbtn.setText("Stop finding (Esc)")
+        self.status.setText(th(
+            f"<b>Finding the point missing before point {self._fj + 1}</b>: {what}, between point {k} and point "
+            f"{k + 1} (gap {self._fci + 1} of {len(self._fcands)}). <b>← / →</b> jump 5 s. <b>A</b> just "
+            "before the serve adds the point; " + (f"<b>F</b> tries the next gap ({left} more); " if left else "") +
+            "<b>Esc</b> stops."))
+        log_event(f"find missing before point {self._fj + 1}: candidate gap before {k + 1}, first strike {t1:.1f}, "
+                  f"{n} s")
+
+    def adjust_clip(self, ds, de):
+        """[ / ] (Shift = the other way): this point's clip starts / ends a second earlier or later, from the raw
+        footage. Marks stay put; the points video is remade when this window closes."""
+        i = self.cur
+        s0, e0 = self.m.points[i]
+        try:
+            s, e = self.m.adjust_point(i, s0 + ds, e0 + de)
+        except Exception as ex:  # noqa: BLE001
+            self.status.setText(th(f"Could not change the clip: {esc(str(ex))}"))
+            return
+        self._clips_changed = True
+        log_event(f"adjust point {i + 1}: {s0:.1f}-{e0:.1f} -> {s:.1f}-{e:.1f}")
+        hit = (ds and abs((s - s0) - ds) > 0.01) or (de and abs((e - e0) - de) > 0.01)
+        self.status.setText(
+            th(f"<b>Point {i + 1}</b>: clip now {hms(s, True)} – {hms(e, True)} (start {s - s0:+.1f} s, end {e - e0:+.1f} s)"
+            + (" — <span style='color:#c4314b'>stopped at the neighbouring point</span>" if hit else "")
+            + ". <b>[</b> / <b>]</b> start earlier / end later, with Shift the other way. The points video is made "
+              "again when you close this window."))
+        if not self.raw_mode:
+            self.rawchk.setChecked(True)          # the cut video is out of date now: watch the raw footage
+        elif self.preview and de and not ds:      # end moved: replay just the last 3 s of the new cut
+            self.cur = i
+            self._stop_at = e
+            self._hold, self._held_end = True, False
+            self.vp.seek(max(s, e - 3.0), True)
+            self._refresh_tl()                    # redraw the block with the new end (keys path too, not just handles)
+        else:
+            self.go(i, play=True)
+            if self.preview:
+                self._hold, self._held_end = True, False
+
+    def add_found(self):
+        i = getattr(self, "_finding", None)
+        if i is None:
+            self.status.setText("A adds a point while finding one: press F on the point after the gap first.")
+            return
+        t = self.vp.position()
+        g0, g1 = self.m.gap(i)
+        lo = self.m.points[i - 1][0] + 1.0 if i else 0.0
+        if not (lo <= t <= g1):
+            # backed up (or played on) past a neighbouring point: the serve belongs to that other gap (the user 3274: F on
+            # 59, then ← past 58 and 57). Use the gap the video is actually in.
+            j = next((k for k, pt in enumerate(self.m.points) if pt[0] > t), len(self.m.points))
+            lo_j = self.m.points[j - 1][0] + 1.0 if j else 0.0
+            if j >= len(self.m.points) or t < lo_j:
+                self.status.setText("The video is inside a point's serve, not in a gap. ← / → move 5 s.")
+                return
+            if QMessageBox.question(
+                    self, APP_NAME, f"The video is now before point {j + 1}, not point {i + 1} (you went past "
+                    f"point{'s' if abs(j - i) > 1 else ''} {', '.join(str(k + 1) for k in range(min(i, j), max(i, j)))}"
+                    f"). Add the missing point before point {j + 1}?") != QMessageBox.Yes:
+                return
+            i = j
+            g0, g1 = self.m.gap(i)
+            lo = lo_j
+        s = max(lo, t - 0.5)
+        e = self.m.suggest_end(i, t)
+        self.vp.player.pause()
+        if g1 - t < 4.0:
+            # the next clip starts right after this serve: it is this point, started late (3274 points 57/58). Move
+            # its start back instead of adding a 1-second point.
+            if QMessageBox.question(
+                    self, APP_NAME, f"Point {i + 1} starts only {g1 - t:.1f} s after this serve, so it is probably this "
+                    f"same point, started late." + "\n\n" + f"Start point {i + 1} here ({hms(s, True)}) instead of adding a new "
+                    "point? (Your marks stay where they are.)") == QMessageBox.Yes:
+                self._finding = None
+                self.findbtn.setText("Find missing point…")
+                self.m.adjust_point(i, s=s)
+                self._clips_changed = True
+                log_event(f"start of point {i + 1} moved to {s:.1f} (A at {t:.1f})")
+                self.go(i, play=True)
+                self.status.setText(th(f"<b>Point {i + 1}</b> now starts at {hms(s, True)}. The points video is made "
+                                    "again when you close this window."))
+                return
+        if QMessageBox.question(
+                self, APP_NAME,
+                f"Add a point from {hms(s, True)} to {hms(e, True)} (recording time) as the new point {i + 1}?"
+                + (f"\n\nPoint {i} ran on into this serve, so it will end just before it." if s < g0 else "")
+                + "\n\n"
+                "Your marks on later points move along with them. The points video is then made again "
+                "(about a minute) and this window reopens on the new point.") != QMessageBox.Yes:
+            return
+        self._finding = None
+        self.findbtn.setText("Find missing point…")
+        try:
+            self.m.insert_point(i, s, e)
+        except Exception as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        log_event(f"added point {i + 1}: {s:.1f}-{e:.1f}")
+        mid, win = self.m.mid, self.win
+        win.status_msg(f"Point added to {mid}; making the points video again…")
+        self.close()
+
+        def done(_):
+            win.status_msg(f"{mid}: points video updated with the added point.")
+            win.open_review(mid)
+            rw = win.reviews.get(mid)
+            if rw:
+                rw.go(i, play=False)
+
+        def fail(msg):
+            QMessageBox.warning(win, APP_NAME, f"The point was added, but the video could not be made again: {msg}")
+        remake_video(win, mid, done=done, fail=fail)
+
+    def _pairings(self):
+        """The line-ups typed in Who played, then every way to split the 4 named players into two teams, as (near team
+        name, far team name) both ways round, so nobody has to be identified again when partners change."""
+        pn = self.m.data.get("player_names") or {}
+        ids = [k for k in sorted(pn, key=lambda x: int(x) if str(x).isdigit() else 0) if str(pn[k]).strip()]
+        vt = self.m.video_teams(self.cur)              # line-ups: the 4 the video sees on court at this point
+        if vt and len(ids) > 4 and all(str(p) in ids for t in vt for p in t):
+            ids = [str(p) for t in vt for p in t]
+        out = []
+        # the user 2026-12-12 (3278): a new group came on and the list only offered the first 4 players. The line-ups
+        # typed in Who played come first, both ways round (near / far end)
+        try:
+            for r in self.m.lineups_told():
+                t = [("/".join(n for n in team if str(n).strip())) for team in (r.get("teams") or [])[:2]]
+                if len(t) == 2 and all(t):
+                    for pr in ((t[0], t[1]), (t[1], t[0])):
+                        if pr not in out:
+                            out.append(pr)
+        except Exception:  # noqa: BLE001
+            pass
+        if len(ids) != 4:
+            return out
+        a, b, c, d = ids
+        for t1, t2 in (((a, b), (c, d)), ((a, c), (b, d)), ((a, d), (b, c))):
+            n1 = "/".join(str(pn[x]).strip() for x in t1)
+            n2 = "/".join(str(pn[x]).strip() for x in t2)
+            for pr in ((n1, n2), (n2, n1)):
+                if pr not in out:
+                    out.append(pr)
+        return out
+
+    def segment_dialog(self):
+        """P: a fresh scoreboard from the current point (new pairing, or a tiebreak to wrap up), or remove one."""
+        i = self.cur
+        if i == 0:
+            self.status.setText("The first scoreboard is set at the top (team names, serves first). P is for a later "
+                                "point where partners change or a tiebreak starts.")
+            return
+        cur = next((x for x in self.m.data.get("segments") or [] if int(x.get("from", -1)) == i), None)
+        prev = self.m.seg_of(i - 1)[1]
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"New scoreboard from point {i + 1}")
+        form = QFormLayout(dlg)
+        kind = QComboBox()
+        for k, v in self.m.SEG_KINDS.items():
+            kind.addItem(v, k)
+        kind.setCurrentIndex(max(0, kind.findData((cur or {}).get("kind", "sets"))))
+        form.addRow("What starts here", kind)
+        opts = self._pairings()
+        pair = QComboBox()
+        pair.setEditable(False)
+        for n1, n2 in opts:
+            pair.addItem(f"{n1}  (near end)   vs   {n2}  (far end)", (n1, n2))
+        if opts:
+            # the user 2026-12-12: people the app hasn't found go through Who played (it then finds them, and the
+            # serve dot and the serve checks know who they are), never typed straight into a scoreboard
+            pair.addItem("New people on court…  (add their line-up in Who played)", "new")
+        nA, nB = QLineEdit(), QLineEdit()
+        start_names = (cur or {}).get("names") or (prev["names"] if cur is None and not opts else None)
+        if opts:
+            form.addRow("Teams", pair)
+            if start_names:
+                j = pair.findData(tuple(start_names))
+                if j >= 0:
+                    pair.setCurrentIndex(j)
+            else:                                      # suggest the first pairing that differs from the last one
+                for j, (n1, n2) in enumerate(opts):
+                    if {n1, n2} != set(prev["names"]):
+                        pair.setCurrentIndex(j)
+                        break
+        else:
+            nA.setText(th((start_names or ["", ""])[0])); nB.setText(th((start_names or ["", ""])[1]))
+            form.addRow("Team 1 (near end now) = key 1", nA)
+            form.addRow("Team 2 (far end now) = key 2", nB)
+            form.addRow(QLabel(th("<span style='color:#5a6578'>Tip: name the 4 players once (Players) and this becomes a "
+                               "pick list.</span>")))
+        fs = QComboBox()
+        fs.addItems(["Team 1 (near end)", "Team 2 (far end)"])
+        fs.setCurrentIndex(int((cur or {}).get("first_server", 0)))
+        form.addRow("Serves first", fs)
+        row = QHBoxLayout()
+        ok = QPushButton("Save")
+        ok.setDefault(True)
+        row.addWidget(ok)
+        rm = QPushButton("Remove this scoreboard")
+        rm.setVisible(cur is not None)
+        row.addWidget(rm)
+        cancel = QPushButton("Cancel")
+        row.addWidget(cancel)
+        form.addRow(row)
+        res = {}
+        ok.clicked.connect(lambda: (res.update(act="save"), dlg.accept()))
+        rm.clicked.connect(lambda: (res.update(act="remove"), dlg.accept()))
+        cancel.clicked.connect(dlg.reject)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if res.get("act") == "remove":
+            self.m.set_segment(i, None)
+            log_event(f"scoreboard at point {i + 1} removed")
+        elif opts and pair.currentData() == "new":
+            self.status.setText(th(f"Add the new line-up in Who played: the app finds the players again, then name them "
+                                   f"in Players. If the new scoreboard doesn't start at point {i + 1}, press P there again."))
+            self.open_setup(focus=self.lued)
+            return
+        else:
+            names = list(pair.currentData()) if opts else [nA.text().strip() or "Team 1", nB.text().strip() or "Team 2"]
+            self.m.set_segment(i, {"kind": kind.currentData(), "names": names, "first_server": fs.currentIndex()})
+            log_event(f"scoreboard at point {i + 1}: {kind.currentData()} {names}")
+        self.scores = self.m.scores()
+        self.draw()
+        self.tree.setFocus()
+
+    def next_check(self, d):
+        """C / Shift+C: jump to the next / previous point to check (wraps around)."""
+        if not self.m.data.get("show_guesses", False):
+            self.status.setText("Tick \"Show the app's guesses\" first: C jumps between the points the app is unsure of.")
+            return
+        todo = self.to_check()
+        if not todo:
+            self.status.setText("Nothing left to check: every point is marked or confidently guessed.")
+            return
+        nxt = [k for k in todo if k > self.cur] if d > 0 else [k for k in todo if k < self.cur][::-1]
+        self.go(nxt[0] if nxt else (todo[0] if d > 0 else todo[-1]))
+
+    def accept_suggestion(self):
+        if not self.m.data.get("show_guesses", False):
+            return
+        sg = self.m.suggestion(self.cur)
+        if sg:
+            self.mark(sg[0])
+
+    def setup(self):
+        with self.m.undo_group(None):
+            self.m.setup({"names": self.names(), "first_server": self.fs.currentIndex(),
+                          "match_tb": self.mtb.isChecked(), "show_guesses": self.guesses.isChecked()})
+            self.scores = self.m.scores()
+            if hasattr(self, "titleed"):
+                self._auto_title()             # the teams go into the match name (until the user types their own)
+                self._style_preview()
+        self.draw()
+
+    def _set_watermark(self):
+        v = self.wmbox.currentData()
+        if v == self.m.data.get("watermark"):
+            return
+        with self.m.undo_group("Bweh mark"):
+            self.m.data["watermark"] = v
+            lay = dict(self.m.data.get("layout") or {})
+            if lay.pop("mark", None) is not None:        # picked a corner: that corner, not where it was dragged
+                self.m.data["layout"] = lay
+            self.m.save()
+        try:
+            d = dict(self.win.app.load_settings().get("layout_default") or {})
+            if d.pop("mark", None) is not None:
+                self.win.app.save_settings({"layout_default": d})
+        except Exception:  # noqa: BLE001
+            pass
+        self._mark_key = None
+        self._update_mark()
+        try:
+            self.win.app.save_settings({"watermark_default": v})
+        except Exception:  # noqa: BLE001
+            pass
+        self.status.setText(th(f"Bweh mark: {self.wmbox.currentText().lower()} (Render scored video to see it)."))
+
+    def _save_remembered(self):
+        text = self.memed.text().strip()
+        sets = self.m.parse_sets(text) if text else None
+        if text and not sets:
+            self.memnote.setText(th("<span style='color:#c4314b'>Couldn't read that: type each set as games, "
+                                    "e.g. 7-5 6-2</span>"))
+            return
+        if (sets or None) == (self.m.data.get("remembered") or None):
+            return
+        with self.m.undo_group("final score you remember"):
+            if sets:
+                self.m.data["remembered"] = sets
+            else:
+                self.m.data.pop("remembered", None)
+            self.m.save()
+        self.scores = self.m.scores()
+        self.draw()
+        self._mem_note()
+
+    def _mem_note(self):
+        if not hasattr(self, "memnote"):
+            return
+        nm = self.names()
+        mem = self.m.data.get("remembered")
+        try:
+            al = self.m.app_sets()
+        except Exception:  # noqa: BLE001
+            al = []
+        app_s = " ".join(f"{x[2][0]}-{x[2][1]}" for x in al) if al else "nothing yet"
+        if len(self.m.segments()) > 1:
+            t = (f"<span style='color:#5a6578'>Every set in the order played, across partner changes; either team's "
+                 f"games first. The app's score (each set's Team 1 first): <b>{app_s}</b>.")
+        else:
+            t = (f"<span style='color:#5a6578'>Either team's games first. The app's score ({esc(nm[0])} first): "
+                 f"<b>{app_s}</b>.")
+        if mem and al:
+            appl = [x[2] for x in al]
+            same = appl[:len(mem)] == self.m.remembered_fit(mem, appl)
+            t += (" <span style='color:#2e7d32'>Matches.</span>" if same else
+                  " <span style='color:#b36b00'>Different: the games to look at are in the Check column "
+                  "(and in Only points to check).</span>")
+        else:
+            t += " If you type what you remember, a difference points at the games where the score went wrong."
+        self.memnote.setText(th(t + "</span>"))
+
+    def _save_sets(self, plan, match_tb):
+        """Match setup's What was played changed: one undo step."""
+        with self.m.undo_group("what was played"):
+            self.mtb.blockSignals(True)
+            self.mtb.setChecked(match_tb)
+            self.mtb.blockSignals(False)
+            if plan:
+                self.m.data["sets_plan"] = plan
+            else:
+                self.m.data.pop("sets_plan", None)
+            self.setup()
+
+    # ---- undo / redo (review.Match keeps the history on disk: it survives closing the window)
+    def _refresh_undo(self):
+        if not hasattr(self, "undobtn"):
+            return
+        u, r = self.m.undo_label(), self.m.redo_label()
+        self.undobtn.setEnabled(bool(u))
+        self.undobtn.setToolTip(th(f"Undo: {u} (Ctrl+Z)" if u else "Nothing to undo"))
+        self.redobtn.setEnabled(bool(r))
+        self.redobtn.setToolTip(th(f"Redo: {r} (Ctrl+Y)" if r else "Nothing to redo"))
+
+    def undo(self, redo=False):
+        res = self.m.redo() if redo else self.m.undo()
+        if not res:
+            self.status.setText(th("Nothing to redo." if redo else "Nothing to undo."))
+            return
+        label, pts_changed = res
+        word = "Redid" if redo else "Undid"
+        log_event(f"{word.lower()}: {label}")
+        if pts_changed:                           # the point list changed back: the points video is made again
+            mid, win, cur = self.m.mid, self.win, self.cur
+            self._clips_changed = False
+            self.close()
+
+            def done(_):
+                win.status_msg(f"{mid}: {word.lower()} {label}; points video updated.")
+                win.open_review(mid)
+                rw = win.reviews.get(mid)
+                if rw:
+                    rw.go(min(cur, len(rw.m.points) - 1), play=False)
+            remake_video(win, mid, done=done,
+                         fail=lambda msg: QMessageBox.warning(win, APP_NAME, f"{word} {label}, but the points video "
+                                                                             f"could not be made again: {msg}"))
+            return
+        self._reload_ui()
+        self.status.setText(th(f"↶ {word}: {label}." + ("" if redo else " Ctrl+Y puts it back.")))
+
+    def _reload_ui(self):
+        """Show the match as it is now in self.m.data (after undo / redo) without saving anything."""
+        d = self.m.data
+        ws = (self.nA, self.nB, self.fs, self.mtb, self.guesses, self.endbox)
+        for w_ in ws:
+            w_.blockSignals(True)
+        try:
+            nm = d.get("names") or ["Team 1", "Team 2"]
+            self.nA.setText(th("" if nm[0] in ("Team 1", "TEAM A") else nm[0]))
+            self.nB.setText(th("" if nm[1] in ("Team 2", "TEAM B") else nm[1]))
+            self.fs.setCurrentIndex(int(d.get("first_server", 0)))
+            self.mtb.setChecked(d.get("match_tb", True) is not False)
+            self.guesses.setChecked(bool(d.get("show_guesses", False)))
+            self.endbox.setCurrentIndex(max(0, self.endbox.findData(d.get("ending", "walkoff"))))
+            if hasattr(self, "setsed"):
+                self.setsed.set_from(d)
+        finally:
+            for w_ in ws:
+                w_.blockSignals(False)
+        if hasattr(self, "titleed"):
+            for w_ in (self.titleed, self.kindbox, self.stylebox):
+                w_.blockSignals(True)
+            self.titleed.setText(d.get("title") or self.titleed.text())
+            if d.get("kind") and d["kind"] != d.get("title"):
+                self.kindbox.setCurrentText(d["kind"])
+            from scoreboard_overlay import DEFAULT_STYLE
+            self.stylebox.setCurrentIndex(max(0, self.stylebox.findData(d.get("board_style") or DEFAULT_STYLE)))
+            if hasattr(self, "bigchk"):
+                self.bigchk.blockSignals(True)
+                self.bigchk.setChecked(d.get("big_points", True) is not False)
+                self.bigchk.blockSignals(False)
+            self._title_auto = d.get("title_auto", not d.get("title"))
+            for w_ in (self.titleed, self.kindbox, self.stylebox):
+                w_.blockSignals(False)
+            self._show_title()
+            self._style_preview()
+        self.scores = self.m.scores()
+        self._box_key = None
+        self.draw()
+        self._select_row(scroll=False)
+
+    def suggest(self):
+        self.sbtn.setEnabled(False)
+        self.sbtn.setText("Suggesting…")
+
+        def work():
+            r = subprocess.run([console_python(), "suggest_winners.py", self.m.mid, "--write"], cwd=SRC,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               stdin=subprocess.DEVNULL)
+            if r.returncode != 0:
+                raise RuntimeError((r.stdout + r.stderr).strip()[-1200:] or f"exit code {r.returncode}")
+            return r.stdout.strip().splitlines()[-1:] or [""]
+
+        def done(last):
+            self.sbtn.setEnabled(True)
+            self.sbtn.setText("Guess winners again")
+            self.m.reload_foreign()
+            self.draw()
+            n = sum(1 for i in range(len(self.m.points)) if self.m.suggestion(i))
+            fs = self.m.data.get("suggested_first_server")
+            if fs in (0, 1) and not self.m.data["winners"] and fs != self.fs.currentIndex():
+                self.fs.setCurrentIndex(fs)            # nothing marked yet: take the suggested first server too
+                self.setup()
+            self.status.setText(th(f"{n} suggested winners. Enter accepts the one for the current point; "
+                                f"orange = low confidence."
+                                + (f" Suggested first server: Team {fs + 1}." if fs in (0, 1) else "")))
+
+        def fail(msg):
+            self.sbtn.setEnabled(True)
+            self.sbtn.setText("Guess winners again")
+            QMessageBox.warning(self, APP_NAME, "Suggesting winners failed:\n\n" + msg)
+        run_bg(work, done=done, fail=fail)
+
+    def _tick(self):
+        sf = self.m.out / "suggested_winners.json"
+        sft = sf.stat().st_mtime if sf.exists() else 0
+        if self.m.reload_foreign() or sft != getattr(self, "_sft", 0):   # new suggestions written by another tool
+            self._sft = sft
+            self.draw()
+        st = self.m.render_status
+        if st:
+            col = "#c4314b" if "failed" in st else "#1f8f5a" if st.startswith("done") else "#8a6d00"
+            if st.startswith("done:"):
+                # just the file name (the full path ran off the screen); full path on hover, folder one click away
+                p = Path(st[5:].strip())
+                self.status.setText(th(f"<span style='color:{col}'>Done: <b>{esc(p.name)}</b></span> "
+                                    f"<a href='folder'>show in folder</a>"))
+                self.status.setToolTip(th(str(p)))
+                self.status.setTextInteractionFlags(Qt.TextBrowserInteraction)
+                if not getattr(self, "_folder_link", False):
+                    self.status.linkActivated.connect(lambda _: open_path(self.m.out / f"{self.m.mid}_scored.mp4"))
+                    self._folder_link = True
+            else:
+                self.status.setText(th(f"<span style='color:{col}'>{esc(st)}</span>"))
+                self.status.setToolTip(th(st if len(st) > 60 else ""))
+            self.playout.setVisible(st.startswith("done") and (self.m.out / f"{self.m.mid}_scored.mp4").exists())
+            self.rbtn.setEnabled(not st.startswith("rendering"))
+
+    def render(self):
+        ws = self.m.data.get("winners", {})
+        play = sum(e - s for i, (s, e) in enumerate(self.m.points) if ws.get(str(i)) != "x") / 60
+        info = (f"It will be about {play:.0f} min long. Making it takes roughly "
+                f"{max(1, round(play * 0.35)):.0f}-{max(2, round(play * 0.6)):.0f} min on this PC (longer while "
+                "training jobs use the graphics card).")
+        if not self._render_check(info):
+            return
+        self.m.start_render()
+        self._tick()
+
+    def _render_check(self, info):
+        """Before rendering (the user 2026-12-04): one list of what's still shaky, each line jumps to its point, so a
+        wrong set is caught before the video is made and uploaded. True = render."""
+        self.scores = self.m.scores()
+        sc = self.scores
+        w = self.m.data.get("winners", {})
+        try:
+            g = self.m.guesses()
+        except Exception:  # noqa: BLE001
+            g = {}
+        nm = self.names()
+        items = []
+        for i in self.to_check():
+            e = sc[i] if i < len(sc) else {}
+            if e.get("flag"):
+                why = "⚠ " + e["flag"]
+            elif w.get(str(i)) is None and g.get(i):
+                why = f"not marked, guess only {round(g[i][1] * 100)} % ({nm[g[i][0]]})"
+            elif w.get(str(i)) is None:
+                why = "not marked, no guess"
+            else:
+                why = "the score isn't settled from here"
+            items.append((i, f"Point {i + 1} · {e.get('label', '')} · {why}"))
+        fin = self.m.final()
+        d = QDialog(self)
+        d.setWindowTitle("Before rendering")
+        d.resize(640, 420)
+        lay = QVBoxLayout(d)
+        res = ""
+        segr = []
+        try:
+            if len(self.m.segments()) > 1:        # partners changed: a result per line-up, not one mixed-up score
+                from scoreboard_overlay import result_text
+                segr = [result_text([str(x) for x in n], [tuple(x) for x in st_]) for n, st_ in self.m.seg_results() if st_]
+        except Exception:  # noqa: BLE001
+            segr = []
+        if segr:
+            res = ("Final scores:<br>" + "".join(f"&nbsp;&nbsp;<b>{esc(t)}</b><br>" for t in segr)
+                   + ("(not settled)<br>" if fin and fin.get("unsure") else ""))
+        elif fin and fin.get("sets"):
+            try:
+                from scoreboard_overlay import result_text
+                rt = result_text([str(x) for x in (fin.get("names") or nm)], [tuple(x) for x in fin["sets"]])
+            except Exception:  # noqa: BLE001
+                rt = "  ".join(f"{a}-{b}" for a, b in fin["sets"])
+            res = "Final score: <b>" + esc(rt) + "</b>" + (" (not settled)" if fin.get("unsure") else "") + "<br>"
+        if items:
+            head = (f"{res}<b>{len(items)} thing{'s' if len(items) != 1 else ''} still worth a look.</b> Click one to go "
+                    f"there, or render anyway.")
+        else:
+            head = f"{res}<b>All clear:</b> every point is marked or confidently guessed and the score is settled."
+        lb = QLabel(th(head + f"<br><span style='color:#5a6578'>{info}</span>"))
+        lb.setWordWrap(True)
+        lay.addWidget(lb)
+        lst = QListWidget()
+        lst.setWordWrap(True)
+        for i, t in items:
+            it = QListWidgetItem(t)
+            it.setData(Qt.UserRole, i)
+            lst.addItem(it)
+        lst.setVisible(bool(items))
+        lay.addWidget(lst, 1)
+        long_n = len(self.m.maybe_long())
+        if long_n:                       # ("only maybe-long" is gone, the user 2026-12-11: point at the stripes instead)
+            ln = QLabel(th(f"<span style='color:#5a6578'>{long_n} clips may run long: they're striped on the "
+                           "timeline.</span>"))
+            ln.setWordWrap(True)
+            lay.addWidget(ln)
+        if not items:
+            lay.addStretch(1)
+        bb = QHBoxLayout()
+        bb.addStretch(1)
+        fix = QPushButton("Go back")
+        go = QPushButton("Render now" if not items else "Render anyway")
+        go.setDefault(not items)
+        fix.setDefault(bool(items))
+        bb.addWidget(fix)
+        bb.addWidget(go)
+        lay.addLayout(bb)
+        fix.clicked.connect(d.reject)
+        go.clicked.connect(d.accept)
+
+        def jump(it):
+            d.reject()
+            self.go(int(it.data(Qt.UserRole)), play=False)
+        lst.itemClicked.connect(jump)
+        self._render_dlg = d
+        log_event(f"render check: {len(items)} items")
+        return d.exec() == QDialog.Accepted
+
+    def _draw_chips(self):
+        """Game chips at the top right, a row per set (the user 2026-12-04): each set's games in order, filled in the winner's
+        colour, bold when the receivers broke serve, hollow (dashed) when a point in it is flagged or worth a check.
+        Click = go to the game's first point."""
+        sc = self.scores or []
+        chk = set(self.to_check()) if sc else set()
+        games, cur = [], None
+        seg_prev, off, top = 0, 0, 0       # partner changes: each scoreboard counts its sets from 1; number them on
+        for i, e in enumerate(sc):
+            if not e or e.get("done") or e.get("winner") == "x":   # "not a point" clips make no game (was a grey chip)
+                continue
+            sg = self.m.seg_of(i)[0]
+            if sg != seg_prev:
+                seg_prev, off = sg, top
+            if cur is None or e.get("new_game") or sg != cur["seg"]:
+                cur = {"i0": i, "set": off + len(e.get("sets") or []) + 1, "seg": sg, "server": e.get("server"),
+                       "games": list(e.get("games") or [0, 0]), "tb": bool(e.get("tb")), "bad": False}
+                top = max(top, cur["set"])
+                games.append(cur)
+            cur["i1"] = i
+            cur["w"] = e.get("winner")
+            cur["bad"] = cur["bad"] or i in chk or bool(e.get("flag"))
+        key = tuple((x["i0"], x["i1"], x["set"], x.get("w"), x["bad"], x["i0"] <= self.cur <= x["i1"])
+                    for x in games) + (tuple(self.names()),)
+        if key == self._chip_key:
+            return
+        self._chip_key = key
+        outer = self.chips.layout()
+        while outer.count():
+            it = outer.takeAt(0)
+            if it.widget():
+                it.widget().hide()               # gone at once (deleteLater runs only when the event loop gets to it)
+                it.widget().deleteLater()
+        multi = len(self.m.segments()) > 1
+        last_set, last_seg, lay = None, None, None
+        for x in games:
+            nm = list(self.m.names_at(x["i0"])) if x["seg"] else self.names()
+            pc = pair_cols(self.m, x["i0"])
+            if x["set"] != last_set or lay is None:   # one row per set
+                last_set = x["set"]
+                row = QWidget()
+                lay = QHBoxLayout(row)
+                lay.setContentsMargins(0, 0, 0, 0)
+                lay.setSpacing(3)
+                outer.addWidget(row, 0, Qt.AlignLeft)
+                lb = QLabel(th(f"<b>Set {x['set']}</b>"))
+                lb.setStyleSheet(th("color:#5a6578; padding: 0 4px 0 0"))
+                lb.setFixedWidth(lb.sizeHint().width() + 4)
+                lay.addWidget(lb)
+                if multi and x["seg"] != last_seg:      # a new pairing: its names, in its colours
+                    pl = QLabel(th(f"<span style='color:{pc[0]}'>{esc(nm[0])}</span> <span style='color:#7d8796'>v"
+                                   f"</span> <span style='color:{pc[1]}'>{esc(nm[1])}</span>"))
+                    pl.setStyleSheet("font-size: 8pt; padding-right: 4px;")
+                    lay.addWidget(pl)
+                last_seg = x["seg"]
+            wnr = x.get("w")
+            g = list(x["games"])
+            if wnr in (0, 1):
+                g[wnr] += 1
+            b = QPushButton("TB" if x["tb"] else f"{g[0]}-{g[1]}")
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)   # a short set's chips don't stretch to the longest
+            brk = wnr in (0, 1) and x["server"] in (0, 1) and wnr != x["server"]
+            here = x["i0"] <= self.cur <= x["i1"]
+            fill = pc[wnr] if wnr in (0, 1) else "#9aa3b2"
+            if x["bad"]:      # hollow = worth a check (the user 2026-12-04: a red border vanished on the red team)
+                css = (f"background:transparent; color:{fill}; "
+                       f"border:2px {'solid' if here else 'dashed'} {fill};")
+            else:
+                css = f"background:{fill}; color:white; border:2px solid {'#1d2633' if here else fill};"
+            b.setStyleSheet(th(f"QPushButton {{ {css} border-radius:4px; padding:1px 5px; min-width:0; "
+                               f"font-size:8pt; font-weight:{'bold' if brk else 'normal'}; }}"))
+            b.setToolTip(th(f"Set {x['set']}, {'tiebreak' if x['tb'] else 'game'} from point {x['i0'] + 1}: "
+                            f"{esc(nm[wnr]) + ' won' if wnr in (0, 1) else 'undecided'}"
+                            f"{' (break of serve)' if brk else ''}"
+                            f"{'<br>⚠ a point in it is worth a check' if x['bad'] else ''}"))
+            b.clicked.connect(lambda _=False, i=x["i0"]: self.go(i, play=False))
+            lay.addWidget(b)
+        if lay is not None:
+            lay.addStretch(1)
+        outer.invalidate()
+        self.chips.updateGeometry()
+
+    def open_players(self):
+        if self.m.players:
+            PlayersDialog(self).exec()
+
+    def after_players(self):
+        self.nA.setText(th(self.m.data["names"][0]))
+        self.nB.setText(th(self.m.data["names"][1]))
+        self.scores = self.m.scores()
+        self._auto_title()
+        self._style_preview()
+        self.draw()
+
+    # ---- slow-motion replays
+    def raw_at(self, vt):
+        if self.raw_mode:
+            return vt
+        s, e = self.m.points[self.cur]
+        return s + (vt - self.m.offsets[self.cur])
+
+    def slomo_key(self):
+        if self.rp_start is None:
+            self.rp_start = self.raw_at(self.vp.position())
+            self.status.setText(th(f"slo-mo starts at {hms(self.vp.position())}: press S again where it should end"))
+            return
+        t0, t1 = self.rp_start, self.raw_at(self.vp.position())
+        self.rp_start = None
+        if t1 < t0:
+            t0, t1 = t1, t0
+        if t1 - t0 < 0.4:
+            t1 = t0 + 2.0
+        reps = list(self.m.data.get("replays", []) or [])
+        reps.append({"point": self.cur, "t0": round(t0, 3), "t1": round(t1, 3), "speed": 0.35, "zoom": None,
+                     "text": "", "audio": "slow"})
+        self.m.set_replays(reps)
+        self.status.setText("")
+        self.open_replay(len(reps) - 1)
+        self.draw()
+
+    def open_replay(self, k):
+        self.rp_k = k
+        r = self.m.data["replays"][k]
+        self.rp.setTitle(f"Slo-mo after point {r['point'] + 1} ({r['t1'] - r['t0']:.1f} s)")
+        self.rptext.setText(r.get("text") or "")
+        self.rpspeed.setCurrentIndex(max(0, self.rpspeed.findData(float(r.get("speed", 0.35)))))
+        z = round(1920 / r["zoom"][2], 1) if r.get("zoom") else 1.0
+        self.rpzoom.setCurrentIndex(max(0, self.rpzoom.findData(z)))
+        self.rpaudio.setCurrentIndex(max(0, self.rpaudio.findData(r.get("audio") or "slow")))
+        self.rp.setVisible(True)
+        self.rpnote.setText("Shift+click the video to set the zoom centre.")
+        self._marker()
+
+    def rp_update(self):
+        reps = self.m.data.get("replays") or []
+        if self.rp_k is None or self.rp_k >= len(reps):
+            return
+        r = reps[self.rp_k]
+        r["text"] = self.rptext.text()
+        r["speed"] = float(self.rpspeed.currentData())
+        r["audio"] = self.rpaudio.currentData()
+        z = float(self.rpzoom.currentData())
+        r["zoom"] = [r["zoom"][0] if r.get("zoom") else 960, r["zoom"][1] if r.get("zoom") else 600,
+                     round(1920 / z)] if z > 1 else None
+        self.m.set_replays(reps)
+        self._marker()
+
+    def _marker(self):
+        reps = self.m.data.get("replays") or []
+        r = reps[self.rp_k] if self.rp_k is not None and self.rp_k < len(reps) else None
+        if not r or not r.get("zoom") or not self.rp.isVisible():
+            self.vp.view.set_marker(None)
+        else:
+            self.vp.view.set_marker(r["zoom"][0] / 1920, r["zoom"][1] / 1080)
+
+    def _vclick(self, xf, yf, mods):
+        if not (mods & Qt.ShiftModifier) or self.rp_k is None or not self.rp.isVisible():
+            return
+        if self.rpzoom.currentData() == 1.0:
+            self.rpzoom.setCurrentIndex(self.rpzoom.findData(2.0))
+        z = float(self.rpzoom.currentData())
+        r = self.m.data["replays"][self.rp_k]
+        r["zoom"] = [round(xf * 1920), round(yf * 1080), round(1920 / z)]
+        self.rp_update()
+
+    def rp_close(self):
+        self.rp_update()
+        self.rp.setVisible(False)
+        self._marker()
+        self.draw()
+
+    def rp_delete(self):
+        reps = list(self.m.data.get("replays") or [])
+        if self.rp_k is not None and self.rp_k < len(reps):
+            reps.pop(self.rp_k)
+        self.rp_k = None
+        self.m.set_replays(reps)
+        self.rp.setVisible(False)
+        self._marker()
+        self.draw()
+
+    def rp_preview(self):
+        self.rp_update()
+        k = self.rp_k
+        if k is None:
+            return
+        self.rpnote.setText("rendering preview…")
+        self.vp.player.pause()
+
+        i = self.m.data['replays'][k]['point']
+        dlg = PlayerDialog(None, f"Replay preview – end of point {i + 1}, the replay, start of the next point "
+                                 f"(no scoreboard until the real render)", self)
+        dlg.setAttribute(Qt.WA_DeleteOnClose)
+        dlg.show()                          # at once, with the busy sign; the video follows when it's made
+        alive = [True]
+        dlg.destroyed.connect(lambda *_: alive.__setitem__(0, False))
+
+        def done(f):
+            self.rpnote.setText("preview ready")
+            if alive[0] and dlg.isVisible():
+                dlg.set_path(f)
+
+        def fail(msg):
+            self.rpnote.setText(th("preview failed: " + msg))
+            if alive[0] and dlg.isVisible():
+                dlg.set_failed(msg)
+        run_bg(self.m.preview_replay_context, k, done=done, fail=fail)
+
+    def _dbl(self, it, col):
+        i = it.data(0, Qt.UserRole)
+        k = next((n for n, r in enumerate(self.m.data.get("replays") or []) if r.get("point") == i), -1)
+        if k >= 0:
+            self.open_replay(k)
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t not in (QEvent.KeyPress, QEvent.ShortcutOverride) or not self.isActiveWindow():
+            return False
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QPlainTextEdit)) or (isinstance(fw, QComboBox) and fw.isEditable()):
+            return False
+        mods = ev.modifiers() & ~Qt.KeypadModifier
+        if mods == Qt.ControlModifier and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            if t == QEvent.KeyPress:                        # Ctrl+arrows (the user 2026-12-04): seconds and speed
+                k = ev.key()
+                if k in (Qt.Key_Up, Qt.Key_Down):
+                    if not ev.isAutoRepeat():
+                        self._rate(1 if k == Qt.Key_Up else -1)
+                else:
+                    self._jump(-JUMP_S if k == Qt.Key_Left else JUMP_S)
+            ev.accept()
+            return True
+        if mods & ~Qt.ShiftModifier:
+            return False                                    # other Ctrl / Alt combinations are not ours
+        if getattr(self, "_remark", None) is not None and ev.key() in self._REMARK_KEYS:
+            if t == QEvent.KeyPress and not ev.isAutoRepeat():
+                log_event(f"remark key {ev.key()}")
+                self.remark_key(ev.key())
+            ev.accept()
+            return True
+        if getattr(self, "_pv_back", False) and ev.key() == Qt.Key_Escape and not self.preview:
+            if t == QEvent.KeyPress:
+                self.clip_round_trip()
+            ev.accept()
+            return True
+        if getattr(self, "_finding", None) is not None and ev.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Escape):
+            if t == QEvent.KeyPress:
+                if ev.key() == Qt.Key_Escape:
+                    self.stop_finding()
+                else:
+                    self._stop_at = None
+                    d = -5.0 if ev.key() == Qt.Key_Left else 5.0
+                    self.vp.seek(max(0.0, self.vp.position() + d),
+                                 self.vp.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
+            ev.accept()
+            return True
+        f = self._keys.get((ev.key(), bool(mods & Qt.ShiftModifier)))
+        if f is None:
+            return False
+        if t == QEvent.ShortcutOverride:
+            ev.accept()                                     # stop other widgets claiming the key
+            return True
+        if not ev.isAutoRepeat() or ev.key() in (Qt.Key_Left, Qt.Key_Right):
+            log_event(f"key {QKeySequence(ev.keyCombination()).toString() or ev.key()}")
+            f()
+        return True
+
+    def save_layout(self):
+        """Window size (or maximized) and the divider between the video and the score list, for next time (the user
+        2026-12-11: maximizing and dragging the divider every time)."""
+        try:
+            g = self.normalGeometry() if self.isMaximized() else self.geometry()
+            win = "max" if self.isMaximized() else f"{g.x()},{g.y()},{g.width()},{g.height()}"
+            self.win.app.save_settings({"review_layout": win + ";" + ",".join(str(x) for x in self.split.sizes())})
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"review layout not saved: {ex}")
+
+    def restore_layout(self):
+        """-> True when the window was shown (maximized or at its saved place); the divider follows once it's sized."""
+        lay = str(self.win.app.load_settings().get("review_layout") or "")
+        if not lay:
+            return False
+        win, _, spl = lay.partition(";")
+        try:
+            if win == "max":
+                self.showMaximized()
+            else:
+                x, y, w, h = (int(v) for v in win.split(","))
+                scr = QApplication.screenAt(QPoint(x + w // 2, y + 20))
+                if scr is None:                              # that screen is gone: keep the size only
+                    self.resize(w, h)
+                else:
+                    self.setGeometry(x, y, w, h)
+                self.show()
+            sizes = [int(v) for v in spl.split(",") if v.strip()]
+            if len(sizes) == 2 and min(sizes) > 0:
+                QTimer.singleShot(0, lambda: self.split.setSizes(sizes))
+            return True
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"review layout not restored: {ex}")
+            return False
+
+    def closeEvent(self, e):
+        if getattr(self, "_cam2", None) is not None:
+            self._cam2.close()
+            self._cam2 = None
+        if self.m.render_status.startswith("rendering"):
+            if QMessageBox.question(self, APP_NAME, "The scored video is still rendering. It keeps going in the "
+                                    "background while the app is open. Close this window?") != QMessageBox.Yes:
+                e.ignore()
+                return
+        QApplication.instance().removeEventFilter(self)
+        self.save_layout()
+        self.timer.stop()
+        self.vp.stop()
+        self.win.reviews.pop(self.m.mid, None)
+        super().closeEvent(e)
+        if getattr(self, "_clips_changed", False):       # [ / ] changed clip starts / ends: remake the points video
+            win, mid = self.win, self.m.mid
+            remake_video(win, mid, reopens=False, done=lambda _: win.status_msg(f"{mid}: points video updated."),
+                         fail=lambda msg: QMessageBox.warning(win, APP_NAME, f"The points video could not be made "
+                                                                             f"again: {msg}"))
+
+
+# ---------------------------------------------------------------- Settings
+class SettingsPage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        app = win.app
+        outer = QVBoxLayout(self)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        outer.addWidget(area)
+        w = QWidget()
+        area.setWidget(w)
+        lay = QVBoxLayout(w)
+        lay.addWidget(QLabel("<b style='font-size:14pt'>Settings</b>"))
+        s = app.load_settings()
+        g = QGroupBox("Default cut settings for new matches")
+        QVBoxLayout(g).addWidget(self._form(s))
+        lay.addWidget(g)
+        f = QGroupBox("Files")
+        fl = QVBoxLayout(f)
+        n = QLabel("Inbox folder (optional): drop raw footage here (GoPro chapters or any video). The Library lists "
+                   "new recordings to cut, and once a match is done, \"Clean up raw files\" sends its footage to the "
+                   "Recycle Bin.")
+        n.setWordWrap(True)
+        fl.addWidget(n)
+        r = QHBoxLayout()
+        self.inb = QLineEdit(s.get("inbox_dir") or "")
+        r.addWidget(self.inb, 1)
+        b = QPushButton("📁 Choose…")
+        b.clicked.connect(lambda: self._pick_to(self.inb, "Inbox folder"))
+        r.addWidget(b)
+        fl.addLayout(r)
+        n = QLabel("Export folder (optional): finished videos (points-only and scored) are also copied here, e.g. "
+                   "the folder you upload from. Each match's working files always stay in the app's own folder "
+                   "(output\\<id>), so the app stays self-contained.")
+        n.setWordWrap(True)
+        fl.addWidget(n)
+        r = QHBoxLayout()
+        self.exp = QLineEdit(s.get("export_dir") or "")
+        r.addWidget(self.exp, 1)
+        b = QPushButton("📁 Choose…")
+        b.clicked.connect(self.pick)
+        r.addWidget(b)
+        b = QPushButton("Open")
+        b.clicked.connect(lambda: self.exp.text().strip() and open_path(self.exp.text().strip()))
+        r.addWidget(b)
+        fl.addLayout(r)
+        r = QHBoxLayout()
+        b = QPushButton("Open the matches folder (output)")
+        b.clicked.connect(lambda: open_path(app.OUT))
+        r.addWidget(b)
+        r.addStretch(1)
+        fl.addLayout(r)
+        lay.addWidget(f)
+        tg = QGroupBox("Training tools")
+        tl = QVBoxLayout(tg)
+        self.train = QCheckBox("Show training tools")
+        self.train.setChecked(bool(s.get("show_training", True)))
+        tl.addWidget(self.train)
+        n = QLabel("Adds \"Deep analysis (for training)\" to each match card: slow extra tracking whose results are "
+                   "only used to train and test the app. Turn off if you never train it.")
+        n.setWordWrap(True)
+        n.setStyleSheet(th("color:#5a6578; margin-left:22px"))
+        tl.addWidget(n)
+        lay.addWidget(tg)
+        a = QGroupBox("About")
+        al = QVBoxLayout(a)
+        from PySide6 import __version__ as pyside_v
+        info = QLabel(th(f"{APP_NAME} desktop app{' version ' + esc(app.SHARED['version']) if app.SHARED.get('version') else ''} · "
+                      f"{'portable build' if PORTABLE else 'development copy'} at {esc(ROOT)}<br>"
+                      f"Python {sys.version.split()[0]} · Qt for Python (PySide6) {pyside_v}, LGPL-3.0 · "
+                      f"licences: docs\\third_party.md"))
+        info.setWordWrap(True)
+
+        def _hw_line():
+            try:
+                import gpu
+                return gpu.describe()
+            except Exception as ex:  # noqa: BLE001
+                return f"graphics: unknown ({ex})"
+        run_bg(_hw_line, done=lambda t: info.setText(th(info.text() + "<br>" + esc(t))))
+        info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        al.addWidget(info)
+        sp = QPushButton("Graphics-card speed-up…")
+        sp.setToolTip("Download (or switch off) the graphics-card version of the AI models for this PC")
+        sp.clicked.connect(lambda: self.win.speed_check(force=True))
+        spr = QHBoxLayout()
+        spr.addWidget(sp)
+        spr.addStretch(1)
+        al.addLayout(spr)
+        lay.addWidget(a)
+        r = QHBoxLayout()
+        b = QPushButton("Save settings")
+        b.setDefault(True)
+        b.clicked.connect(self.save)
+        r.addWidget(b)
+        r.addWidget(QLabel(th(f"<span style='color:#5a6578'>Saved in {esc(app.SETTINGS_F)}</span>")))
+        r.addStretch(1)
+        lay.addLayout(r)
+        lay.addStretch(1)
+
+    def _form(self, s):
+        self.form = CutForm(s)
+        return self.form
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        s = self.win.app.load_settings()
+        self.form.set(s)
+        self.exp.setText(s.get("export_dir") or "")
+        self.inb.setText(s.get("inbox_dir") or "")
+        self.train.setChecked(bool(s.get("show_training", True)))
+
+    def _pick_to(self, edit, title):
+        d = QFileDialog.getExistingDirectory(self, title, edit.text() or str(Path.home()))
+        if d:
+            edit.setText(th(str(Path(d))))
+
+    def pick(self):
+        d = QFileDialog.getExistingDirectory(self, "Export folder", self.exp.text() or str(Path.home()))
+        if d:
+            self.exp.setText(th(str(Path(d))))
+
+    def save(self):
+        o = self.form.get()
+        o["export_dir"] = self.exp.text().strip()
+        o["inbox_dir"] = self.inb.text().strip()
+        o["show_training"] = self.train.isChecked()
+        if o["inbox_dir"] and self.win.app._protected(o["inbox_dir"]):
+            QMessageBox.warning(self, APP_NAME, "That folder holds the project's training footage, which must never be "
+                                "cleaned up. Pick another folder for the inbox.")
+            return
+        self.win.app.save_settings(o)
+        self.win.lib.sig = None
+        self.win.lib.refresh()
+        self.win.status_msg("Settings saved")
+
+
+# ---------------------------------------------------------------- main window
+class TaskbarProgress:
+    """The green fill on the app's taskbar button while a job runs (Windows ITaskbarList3 through plain ctypes COM).
+    Does nothing anywhere it isn't available."""
+    NOPROGRESS, NORMAL, ERROR = 0, 2, 4
+
+    def __init__(self, hwnd):
+        self.hwnd, self.obj, self.last = int(hwnd), None, None
+        try:
+            import ctypes
+            from ctypes import wintypes
+            ole = ctypes.OleDLL("ole32")
+            ole.CoInitialize(None)
+
+            def guid(t):
+                b = (ctypes.c_byte * 16)()
+                ole.CLSIDFromString(ctypes.c_wchar_p(t), b)
+                return b
+            obj = ctypes.c_void_p()
+            ole.CoCreateInstance(guid("{56FDF344-FD6D-11d0-958A-006097C9A090}"), None, 1,      # CLSID_TaskbarList
+                                 guid("{EA1AFB91-9E28-4B86-90E9-9E9F8A5EEFAF}"), ctypes.byref(obj))  # ITaskbarList3
+            vt = ctypes.cast(ctypes.cast(obj, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+            F = ctypes.WINFUNCTYPE
+            self._init = F(ctypes.HRESULT, ctypes.c_void_p)(vt[3])
+            self._value = F(ctypes.HRESULT, ctypes.c_void_p, wintypes.HWND, ctypes.c_ulonglong, ctypes.c_ulonglong)(vt[9])
+            self._state = F(ctypes.HRESULT, ctypes.c_void_p, wintypes.HWND, ctypes.c_int)(vt[10])
+            self._init(obj)
+            self.obj = obj
+        except Exception:
+            self.obj = None
+
+    def show(self, frac=None, error=False):
+        """frac 0..1 = fill; None = no fill."""
+        key = (None if frac is None else round(frac, 3), error)
+        if self.obj is None or key == self.last:
+            return
+        self.last = key
+        try:
+            if frac is None:
+                self._state(self.obj, self.hwnd, self.NOPROGRESS)
+            else:
+                self._state(self.obj, self.hwnd, self.ERROR if error else self.NORMAL)
+                self._value(self.obj, self.hwnd, int(frac * 1000), 1000)
+        except Exception:
+            self.obj = None
+
+
+class MainWindow(QMainWindow):
+    THEMES = ("system", "light", "dark")
+    THEME_TXT = {"system": ("◐", "Colours: follow Windows"), "light": ("☀", "Colours: light"),
+                 "dark": ("☾", "Colours: dark")}
+
+    def _theme(self):
+        t = self.app.load_settings().get("theme", "system")
+        return t if t in self.THEMES else "system"
+
+    def _show_theme(self):
+        t = self._theme()
+        icon, txt = self.THEME_TXT[t]
+        nxt = self.THEMES[(self.THEMES.index(t) + 1) % 3]
+        self.themebtn.setText(icon)
+        self.themebtn.setToolTip(f"{txt}. Click for: {self.THEME_TXT[nxt][1].split(': ')[1]}.")
+
+    def _next_theme(self):
+        t = self.THEMES[(self.THEMES.index(self._theme()) + 1) % 3]
+        self.app.save_settings({"theme": t})
+        self._restyle(t)
+
+    def _system_theme_changed(self):
+        if self._theme() == "system" and (QApplication.instance().styleHints().colorScheme() == Qt.ColorScheme.Dark)                 != _THEME["dark"]:
+            self._restyle("system")
+
+    def _restyle(self, t):
+        apply_theme(t)
+        self._show_theme()
+        self.lib.refresh()
+        self.jobsp.refresh()
+        for rw in list(self.reviews.values()):           # open review windows: their lists and score box redraw
+            try:
+                rw._box_key = None
+                rw.draw()
+            except Exception:
+                pass
+        self.status_msg("Colours changed. A window that was already open may need reopening to change fully.")
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.reviews = {}
+        self.starts = {}
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(tennis_icon())
+        self.resize(1400, 900)
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.tabCloseRequested.connect(self._close_tab)
+        self.lib = LibraryPage(self)
+        self.jobsp = JobsPage(self)
+        self.setp = SettingsPage(self)
+        for w, t in ((self.lib, "Library"), (self.jobsp, "Jobs"), (self.setp, "Settings")):
+            self.tabs.addTab(w, t)
+        for i in range(3):
+            self.tabs.tabBar().setTabButton(i, self.tabs.tabBar().ButtonPosition.RightSide, None)
+        self.tabs.currentChanged.connect(lambda _: self._tab_shown())
+        self.setCentralWidget(self.tabs)
+        self.themebtn = QToolButton()
+        self.themebtn.setAutoRaise(True)
+        self.themebtn.setStyleSheet("QToolButton{font-size:13pt; padding:0 8px}")
+        self.themebtn.clicked.connect(self._next_theme)
+        self.feedbtn = QPushButton("\U0001F3BE Feed the Bweh a match")     # 2026-12-12: the share window, easy to find
+        self.feedbtn.setToolTip("Share a match you checked (no video, no names) so Bweh learns your courts. "
+                                "Free, always.")
+        self.feedbtn.setCursor(Qt.PointingHandCursor)
+        self.feedbtn.setStyleSheet("QPushButton{background:#d4e94a; color:#1f2a10; border:1px solid #9fb52a;"
+                                   " border-radius:11px; padding:3px 12px; font-weight:600}"
+                                   "QPushButton:hover{background:#e2f26a}")
+        self.feedbtn.clicked.connect(lambda: self.problem_report(share=True))
+        corner = QWidget()
+        cl = QHBoxLayout(corner)
+        cl.setContentsMargins(0, 2, 4, 2)
+        cl.setSpacing(6)
+        cl.addWidget(self.feedbtn)
+        cl.addWidget(self.themebtn)
+        self.tabs.setCornerWidget(corner, Qt.TopRightCorner)
+        self._show_theme()
+        QApplication.instance().styleHints().colorSchemeChanged.connect(lambda _: self._system_theme_changed())
+        self.jobl = QLabel()
+        self.statusBar().addPermanentWidget(self.jobl, 1)
+        m = self.menuBar().addMenu("&File")
+        a = QAction("Open the matches folder", self)
+        a.triggered.connect(lambda: open_path(app.OUT))
+        m.addAction(a)
+        if not app.SHARED:                        # not in a friend's copy: it would copy their own setup
+            a = QAction("Make a &copy to share…", self)
+            a.triggered.connect(self.share_copy)
+            m.addAction(a)
+            a = QAction("Check &shared matches (Feed the Bweh)…", self)
+            a.triggered.connect(self.shared_in)
+            m.addAction(a)
+        a = QAction("E&xit", self)
+        a.triggered.connect(self.close)
+        m.addAction(a)
+        m = self.menuBar().addMenu("&Help")
+        a = QAction("&Quick start (keys, teams, scoring)", self)
+        a.setShortcut(QKeySequence("F1"))
+        a.triggered.connect(lambda: show_quick_start(self))
+        m.addAction(a)
+        a = QAction("Licences (docs\\third_party.md)", self)
+        a.triggered.connect(lambda: open_path(ROOT / "docs" / "third_party.md"))
+        m.addAction(a)
+        a = QAction("Send a &problem report…", self)
+        a.triggered.connect(lambda: self.problem_report())
+        m.addAction(a)
+        a = QAction("&Share a match to help Bweh learn…", self)
+        a.triggered.connect(lambda: self.problem_report(share=True))
+        m.addAction(a)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(2000)
+        self._n = 0
+        self.lib.refresh()
+        self._tick()
+
+    def cleanup_inbox(self, mid, files):
+        gb = sum(Path(f).stat().st_size for f in files if Path(f).exists()) / 1e9
+        names = "\n".join("• " + Path(f).name for f in files[:12]) + ("\n…" if len(files) > 12 else "")
+        if QMessageBox.question(self, APP_NAME, f"Send the raw footage of match {mid} to the Recycle Bin?\n\n{names}\n\n"
+                                f"{len(files)} file(s), {gb:.1f} GB. The cut videos in the match folder stay. "
+                                f"You can restore the files from the Recycle Bin until it's emptied.") \
+                != QMessageBox.Yes:
+            return
+        try:
+            n = self.app.recycle(files)
+            self.status_msg(f"{n} file(s) moved to the Recycle Bin")
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def status_msg(self, t):
+        self.statusBar().showMessage(t, 6000)
+
+    def _tab_shown(self):
+        w = self.tabs.currentWidget()
+        if w is self.lib:
+            self.lib.refresh()
+        elif w is self.jobsp:
+            self.jobsp.refresh()
+
+    def _tick(self):
+        self._n += 1
+        jobs = self.app.JOBS.snapshot()
+        run = next((j for j in jobs if j["status"] == "running"), None)
+        q = sum(j["status"] == "queued" for j in jobs)
+        ns = sum(j["status"] == "needs_start" for j in jobs)
+        if run:
+            jv = job_view(self.app, run) if "players" in (run.get("step") or "") else run
+            who = run.get("mid") or {"share": "copy to share", "speedpack": "speed-up"}.get(run.get("task"), "new match")
+            pg = self.app.job_progress(jv, jobs)
+            t = (f"⏳ <b>{esc(who)}</b>: " + (f"{esc(pg['text'])} · " if pg else "") + f"{esc(run.get('step'))}"
+                 + (f" · {esc(jv.get('detail'))}" if jv.get("detail") else "") + (f" · {q} queued" if q else ""))
+            self.jobl.setToolTip(th(self.app.progress_tip(pg)))
+        else:
+            t = f"{q} job(s) queued" if q else f"<b>{ns} match(es) waiting for you to pick the start</b>" if ns else ""
+            pg = None
+        self.jobl.setText(th(t))
+        self._taskbar(run, pg)
+        self._notify_finished(jobs)
+        if self._n % 20 == 0:
+            run_bg(self.app.inbox_scan, done=self._auto_inbox, fail=lambda m: None)
+        w = self.tabs.currentWidget()
+        if w is self.jobsp:
+            self.jobsp.refresh()
+        elif w is self.lib and (self._n % 3 == 0) and (run or q):
+            self.lib.refresh()
+        if self._n % 15 == 0 and w is self.lib:
+            self.lib.refresh()
+
+    def _taskbar(self, run, pg):
+        """Fill the taskbar button with the running job's progress (the user 2026-12-02)."""
+        if not hasattr(self, "_tb"):
+            self._tb = TaskbarProgress(self.winId()) if sys.platform == "win32" else None
+        if self._tb:
+            self._tb.show((pg or {}).get("frac", 0.0) if run else None)
+
+    def _notify_finished(self, jobs):
+        """A Windows notification when a match's jobs are finished, fail, or need the start picked, so you can walk
+        away while it cuts (the user 2026-12-02). Not for the first look at the list (jobs that ended before)."""
+        now = {j["id"]: j["status"] for j in jobs}
+        was = getattr(self, "_job_status", None)
+        self._job_status = now
+        if was is None:
+            return
+        for j in jobs:
+            if was.get(j["id"]) not in ("running", "queued") or j["status"] in ("running", "queued"):
+                continue
+            mid = j.get("mid") or ""
+            if j["status"] == "done" and any(o.get("mid") == mid and o["status"] in ("running", "queued")
+                                             for o in jobs if o["id"] != j["id"]):
+                continue                       # the next part of the same match carries on
+            name = f"Match {mid}" if mid else "Job"
+            msg = {"needs_start": "Pick where the match starts.", "failed": f"Failed: {j.get('error') or j.get('step')}",
+                   "cancelled": "Cancelled."}.get(j["status"], (j.get("step") or "Done") +
+                                                  (" · ready to score" if j.get("task") is None and mid else ""))
+            self.notify(name, msg, j["status"] == "failed")
+            if j["status"] == "failed" and self.app.SHARED:      # a friend's copy: offer to send a report back
+                QTimer.singleShot(300, lambda j=dict(j): self._offer_report(j))
+
+    AUTO_STABLE_S = 90.0
+
+    def _auto_inbox(self, items):
+        """New footage in the inbox starts cutting by itself once the copy has finished: its size has not changed for
+        AUTO_STABLE_S seconds (the user 2026-12-02: start while I'm still putting the camera away). Settings can turn
+        it off; the Library's Cut it button stays."""
+        if not self.app.load_settings().get("auto_cut_inbox", True):
+            return
+        seen = getattr(self, "_inbox_seen", {})
+        now = time.time()
+        for it in items or []:
+            if it.get("state") != "new":
+                seen.pop(it["mid"], None)
+                continue
+            try:
+                size = sum(Path(f).stat().st_size for f in it["files"])
+            except OSError:
+                continue
+            old = seen.get(it["mid"])
+            if old is None or old[0] != size:
+                seen[it["mid"]] = (size, now)
+            elif now - old[1] >= self.AUTO_STABLE_S:
+                seen.pop(it["mid"], None)
+                try:
+                    self.app.inbox_add(it)
+                except Exception as ex:  # noqa: BLE001
+                    self.status_msg(f"Could not start {it['mid']}: {ex}")
+                    continue
+                log_event(f"auto-cut inbox {it['mid']}")
+                self.notify(f"Match {it['mid']}", f"New footage ({it['gb']} GB) finished copying: cutting started.")
+                self.status_msg(f"{it['mid']}: new footage in the inbox, cutting started.")
+                self.lib.refresh()
+        self._inbox_seen = seen
+
+    def notify(self, title, text, error=False):
+        if not hasattr(self, "_tray"):
+            self._tray = QSystemTrayIcon(self.windowIcon(), self)
+            self._tray.setToolTip(APP_NAME)
+            self._tray.messageClicked.connect(self._bring_up)
+            self._tray.activated.connect(lambda *_: self._bring_up())
+        if not QSystemTrayIcon.supportsMessages():
+            return
+        self._tray.show()
+        self._tray.showMessage(title, text, QSystemTrayIcon.Warning if error else QSystemTrayIcon.Information, 15000)
+
+    def _bring_up(self):
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        self.tabs.setCurrentWidget(self.lib)
+
+    def _close_tab(self, i):
+        w = self.tabs.widget(i)
+        if isinstance(w, StartPage):
+            w.close_page()
+            self.starts.pop(w.mid, None)
+            self.tabs.removeTab(i)
+            w.deleteLater()
+
+    def open_start(self, mid):
+        if mid in self.starts:
+            self.tabs.setCurrentWidget(self.starts[mid])
+            return
+        try:
+            p = StartPage(self, mid)
+        except Exception as ex:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, f"Cannot open the match-start check for {mid}:\n{ex}")
+            return
+        self.starts[mid] = p
+        self.tabs.addTab(p, f"Match start: {mid}")
+        self.tabs.setCurrentWidget(p)
+
+    def archive_match(self, mid, on=True):
+        self.app.set_archived(mid, on)
+        self.status_msg("Archived: it's in the Library's Archived view" if on else "Moved back to the Library")
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def _match_busy(self, mid):
+        if mid in self.reviews and self.reviews[mid].isVisible():
+            QMessageBox.information(self, APP_NAME, "Close this match's review window first.")
+            return True
+        return False
+
+    def free_match_space(self, mid):
+        if self._match_busy(mid):
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sp = self.app.match_space(mid)
+        finally:
+            QApplication.restoreOverrideCursor()
+        gb = sp["full"] / 1e9
+        if gb < 0.05:
+            QMessageBox.information(self, APP_NAME, "This match has no full recording left to remove.")
+            return
+        train = ("\n\nThis PC keeps matches for training the cutter: the full recording is part of that."
+                 if self.app.load_settings().get("show_training", True) else "")
+        if QMessageBox.question(self, APP_NAME, f"Free up {gb:.1f} GB by removing this match's full recording?\n\n"
+                                "The finished videos, your marks and fixes, and everything the app worked out stay: you "
+                                "can still watch, review and upload it. Cutting it again or making the scored video "
+                                "again won't be possible.\n\nIt goes to the Recycle Bin (Windows asks first if it's too "
+                                f"big for it). Your own footage folders are not touched.{train}") != QMessageBox.Yes:
+            return
+        try:
+            n = self.app.free_space(mid)
+            self.status_msg(f"Freed {n / 1e9:.1f} GB")
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def delete_match(self, mid, title):
+        if self._match_busy(mid):
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sp = self.app.match_space(mid)
+        finally:
+            QApplication.restoreOverrideCursor()
+        marks = ("\n\nYou have marked or fixed points in this match: that work goes too"
+                 + (", and the cutter can't learn from it any more." if self.app.load_settings().get("show_training", True)
+                    else ".")) if sp["marks"] else ""
+        if QMessageBox.warning(self, APP_NAME, f"Delete “{title}” and everything the app keeps for it "
+                               f"({sp['total'] / 1e9:.1f} GB): the videos, the full recording, your marks and the app's "
+                               f"work on it?{marks}\n\nIt goes to the Recycle Bin (Windows asks first if it's too big "
+                               "for it). Your own footage folders (the inbox, the original files) are not touched.",
+                               QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return
+        try:
+            n = self.app.delete_match(mid)
+            self.reviews.pop(mid, None)
+            self.status_msg(f"Deleted, {n / 1e9:.1f} GB freed")
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def rename_match(self, mid, cur):
+        """✎ rename on a match card."""
+        t, ok = QInputDialog.getText(self, "Rename the match", "Match name (it also names the scored video):",
+                                     QLineEdit.Normal, cur)
+        t = (t or "").strip()
+        if not ok or not t or t == cur:
+            return
+        rw = self.reviews.get(mid)
+        if rw is not None and hasattr(rw, "titleed"):          # open in Review: Match setup saves it
+            rw.titleed.setText(t)
+            rw._title_auto = False
+            rw._save_title()
+        self.app.set_title(mid, t)
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def open_review(self, mid, players=False):
+        rw = self.reviews.get(mid)
+        if rw:
+            rw.showNormal()
+            rw.raise_()
+            rw.activateWindow()
+            if players:
+                rw.open_players()
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            m = self.app.get_match(mid)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if m is None:
+            if QMessageBox.question(self, APP_NAME, f"Match {mid} has no points video yet, so there is nothing to "
+                                    "review. Open the match-start check to pick the start and render it?") == QMessageBox.Yes:
+                self.open_start(mid)
+            return
+        rw = ReviewWindow(self, m, players=players)
+        self.reviews[mid] = rw
+        if not rw.restore_layout():
+            rw.show()
+
+    def _offer_report(self, j):
+        what = j.get("title") or (f"Match {j['mid']}" if j.get("mid") else "A job")
+        if QMessageBox.question(self, APP_NAME, f"{what} stopped with a problem:\n\n{(j.get('error') or j.get('step') or '')[:400]}"
+                                "\n\nSend a problem report so it can be fixed? (You'll see what's in it first.)",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+            self.problem_report(j)
+
+    def shared_in(self):
+        """File > Check shared matches (the development copy only): unpack the matches testers fed in from the report
+        folder and show what each can teach (shared_in.py). Trains nothing."""
+        import shared_in
+
+        def show(r):
+            text, _, new = r
+            d = QDialog(self)
+            d.setWindowTitle("Shared matches")
+            lay = QVBoxLayout(d)
+            tb = QPlainTextEdit(text)
+            tb.setReadOnly(True)
+            tb.setFont(QFont("Consolas", 10))
+            lay.addWidget(tb)
+            br = QHBoxLayout()
+            br.addStretch(1)
+            b = QPushButton("Open the folder")
+            b.clicked.connect(lambda: open_path(shared_in.SHARED))
+            br.addWidget(b)
+            c = QPushButton("Close")
+            c.clicked.connect(d.accept)
+            br.addWidget(c)
+            lay.addLayout(br)
+            d.resize(760, 460)
+            d.exec()
+        self.status_msg("Checking the report folder for shared matches…")
+        run_bg(shared_in.run, done=show, fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Couldn't check: {m}"))
+
+    def problem_report(self, job=None, share=False):
+        """Help > Send a report or share a match: one window, two parts (report.py). "Something went wrong" = a small
+        zip of logs + this PC's setup; "Share a match" = one match's measurements + the user's own marks and cut edits,
+        names taken out, so the cutter and who-won models can learn from it. Then the upload page (a Dropbox file
+        request link carried in the shared copy) and the zip shown in Explorer to drag in."""
+        import report
+        d = QDialog(self)
+        d.setWindowTitle("Send a report or share a match")
+        lay = QVBoxLayout(d)
+        intro = QLabel("This makes one zip file for whoever shared Bweh with you. Tick what to put in it.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        bug = QCheckBox("Something went wrong: send a problem report")
+        bug.setChecked(not share)
+        f = bug.font()
+        f.setBold(True)
+        bug.setFont(f)
+        lay.addWidget(bug)
+        bt = QLabel("\n".join("  •  " + x for x in report.contents()) +
+                    "\n  Logs can show folder names on this PC (for example where your videos are).")
+        bt.setWordWrap(True)
+        bt.setContentsMargins(22, 0, 0, 6)
+        lay.addWidget(bt)
+
+        sh = QCheckBox("Share a match to help Bweh learn")
+        sh.setChecked(share)
+        sh.setFont(f)
+        lay.addWidget(sh)
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(22, 0, 0, 6)
+        why = QLabel("Bweh learns where points start and end, and who won them, from matches someone has checked. "
+                     "Your won-by marks and the cuts you fixed teach it most, so pick a match you went through.")
+        why.setWordWrap(True)
+        bl.addWidget(why)
+        pick = QComboBox()
+        rows = report.shareable()
+        for mid, lab in rows:
+            pick.addItem(lab, mid)
+        if not rows:
+            pick.addItem("(no match with your won-by marks or cut edits yet)", None)
+        bl.addWidget(pick)
+        pic = QCheckBox("Also send one still picture of the court (helps it find court lines; people may be in it)")
+        bl.addWidget(pic)
+        st = QLabel()
+        st.setMinimumHeight(st.fontMetrics().lineSpacing() * 7)
+        bl.addWidget(st)
+        lay.addWidget(box)
+
+        lay.addWidget(QLabel("A note (optional, but it helps)"))
+        note = QPlainTextEdit()
+        note.setPlaceholderText("e.g. I clicked Download it, it ran for a while, then said the check failed"
+                                "  /  e.g. windy day, I fixed all the cuts")
+        note.setFixedHeight(90)
+        lay.addWidget(note)
+        u = report.url()
+        br = QHBoxLayout()
+        br.addStretch(1)
+        ok = QPushButton()
+        no = QPushButton("Cancel")
+        ok.setDefault(True)
+        ok.clicked.connect(d.accept)
+        no.clicked.connect(d.reject)
+        br.addWidget(ok)
+        br.addWidget(no)
+        lay.addLayout(br)
+
+        def upd(*_):
+            m = pick.currentData()
+            box.setEnabled(sh.isChecked())
+            bt.setEnabled(bug.isChecked())
+            if m:
+                mb = report.match_size(m, pic.isChecked()) / 1e6
+                st.setText("It holds:\n" + "\n".join("  •  " + x for x in report.share_contents(pic.isChecked()) +
+                                                       [f"about {max(1, round(mb * 0.6))} MB to upload"]))
+            else:
+                st.setText("")
+            ok.setEnabled(bug.isChecked() or (sh.isChecked() and m is not None))
+            ok.setText(("Make the zip and open the upload page" if u else "Make the zip"))
+        for w in (bug, sh, pic):
+            w.toggled.connect(upd)
+        pick.currentIndexChanged.connect(upd)
+        upd()
+        d.resize(680, 10)
+        if d.exec() != QDialog.Accepted:
+            return
+        text = note.toPlainText().strip()
+        logs, mid, picture = bug.isChecked(), (pick.currentData() if sh.isChecked() else None), pic.isChecked()
+
+        def made(z):
+            try:
+                subprocess.Popen(["explorer", "/select,", str(z)])
+            except OSError:
+                open_path(Path(z).parent)
+            if u:
+                QDesktopServices.openUrl(QUrl(u))
+                QMessageBox.information(self, APP_NAME,
+                                        f"The zip is ready: {Path(z).name}\n\nAn upload page has opened in your "
+                                        "browser and the zip's folder in Explorer. Drag the file onto the upload page, "
+                                        "type your name so it's clear who sent it, and click Upload. No account needed.")
+            else:
+                QMessageBox.information(self, APP_NAME, f"The zip is ready: {z}\n\nThe folder is open in Explorer: "
+                                        "send the file to whoever shared Bweh with you.")
+        self.status_msg("Making the zip…")
+        run_bg(report.make_share, text, job, logs, mid, picture, done=made,
+               fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Couldn't make the zip: {m}"))
+
+    def speed_check(self, force=False):
+        """At start (and Settings > Graphics-card speed-up): find the graphics card and offer the matching speed-up
+        download (speed_pack.py) when the AI models would otherwise run on the processor."""
+        def look():
+            import speed_pack
+            import gpu
+            speed_pack.ensure_hook()
+            d = speed_pack.detect()
+            d["using"] = gpu.torch_gpu() or gpu.dml()
+            d["card_now"] = gpu.card_name() or (d.get("card") if gpu.dml() else "")
+            return d
+        run_bg(look, done=lambda d: self._speed_offer(d, force), fail=lambda m: force and QMessageBox.warning(
+            self, APP_NAME, f"Couldn't check the graphics card: {m}"))
+
+    def _speed_offer(self, d, force):
+        import speed_pack
+        s = self.app.load_settings()
+        kind, card = d.get("suggest"), d.get("card") or "graphics card"
+        slow = "a 2-hour recording takes roughly 10-14 hours to cut on the processor alone"
+        if d.get("active") and force:                   # a speed-up is on: offer to switch it off
+            b = QMessageBox.question(self, APP_NAME,
+                                     f"The speed-up for your {d.get('card_now') or card} is switched on.\n\n"
+                                     "Switch it off and use the processor instead (slower; the download stays on the "
+                                     "disk, so you can switch it back on here)?", QMessageBox.Yes | QMessageBox.No,
+                                     QMessageBox.No)
+            if b == QMessageBox.Yes:
+                speed_pack.off()
+                QMessageBox.information(self, APP_NAME, "Switched off. Restart Bweh to use the processor.")
+            return
+        if d.get("using"):
+            if force:
+                QMessageBox.information(self, APP_NAME, f"The AI models already run on your {d.get('card_now') or card}. "
+                                        "Nothing to download.")
+            return
+        if not kind:
+            if force or not s.get("speed_note_seen"):
+                QMessageBox.information(self, APP_NAME, (d.get("note") or "") + f"\n\nIt still works, only slower: {slow}.")
+                self.app.save_settings({"speed_note_seen": True})
+            return
+        if kind in d.get("installed", []):              # downloaded before, switched off: switch it back on
+            if force and QMessageBox.question(self, APP_NAME, f"Switch the speed-up for your {card} back on?",
+                                              QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
+                speed_pack.ACTIVE.write_text(kind, encoding="utf-8")
+                QMessageBox.information(self, APP_NAME, "Switched on. Restart Bweh to use it.")
+            return
+        if s.get("speed_pack_skip") == kind and not force:
+            return
+        m = QMessageBox(self)
+        m.setWindowTitle("Speed up Bweh")
+        m.setIcon(QMessageBox.Question)
+        m.setText(f"Bweh found your <b>{esc(card)}</b>.")
+        m.setInformativeText(
+            f"Right now the AI models run on the processor: {slow}. With the speed-up for your card, "
+            f"{speed_pack.PACK[kind].get('promise', 'a match takes about as long to cut as it took to play')}."
+            f"\n\nWhat gets downloaded: the graphics-card version of the AI "
+            f"engine Bweh uses ({speed_pack.PACK[kind]['maker']}), about {d.get('gb', 0):.1f} GB from {d.get('host')}, "
+            f"once. It runs as a job (Jobs tab); then a quick check makes sure your card gives the same answers as the "
+            f"processor before Bweh uses it.\n\nBefore you download: {speed_pack.PACK[kind]['help'][0].lower() + speed_pack.PACK[kind]['help'][1:]}")
+        dl = m.addButton("Download it", QMessageBox.AcceptRole)
+        m.addButton("Not now", QMessageBox.RejectRole)
+        never = m.addButton("Don't ask again", QMessageBox.DestructiveRole)
+        m.setDefaultButton(dl)
+        m.exec()
+        if m.clickedButton() is never:
+            self.app.save_settings({"speed_pack_skip": kind})
+            self.status_msg("You can download the speed-up later in Settings > About > Graphics-card speed-up")
+            return
+        if m.clickedButton() is not dl:
+            return
+        try:
+            j = self.app.speedpack_job(kind)
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        self.status_msg("Downloading the speed-up: progress on the Jobs tab")
+        self.tabs.setCurrentWidget(self.jobsp)
+        self.jobsp.select(j["id"])
+
+    def share_copy(self):
+        """File > Make a copy to share: pick a folder, then a job copies the app there as Bweh\\ (+ Bweh-<version>.zip)."""
+        d = QDialog(self)
+        d.setWindowTitle("Make a copy to share")
+        lay = QVBoxLayout(d)
+        t = QLabel("Makes the version of Bweh you give to a friend: the app and everything it needs, but none of your "
+                   "matches, videos, settings or personal details. It comes with the processor version of the AI "
+                   "models; on the friend's PC it offers the download for their graphics card (NVIDIA, or AMD's newest "
+                   "cards).\n\nHow it works:\n"
+                   "  1.  Bweh builds the copy in a work folder on this PC (about 3.6 GB). Keep it: the next copy only "
+                   "updates what changed, so it's quicker.\n"
+                   "  2.  It packs that folder into one file, Bweh-<version>.zip (about 1.6 GB): the file your friend "
+                   "downloads, unzips and starts with Bweh.exe.\n"
+                   "  3.  It can copy that zip into the folder you share by link.\n\n"
+                   "A newer zip can be unzipped over an older one: the friend's matches and settings stay.")
+        t.setWordWrap(True)
+        t.setMinimumWidth(640)
+        t.setMinimumHeight(t.heightForWidth(640) + 8)       # all of the text, not cut off by the dialog's first size
+        lay.addWidget(t)
+        lay.addWidget(QLabel("Work folder for the build (not a Dropbox / OneDrive folder: it would sync 3.6 GB):"))
+        row = QHBoxLayout()
+        ed = QLineEdit(str(Path.home() / "Desktop" / "Bweh to share"))
+        b = QPushButton("Choose…")
+        b.clicked.connect(lambda: (lambda f: f and ed.setText(th(f)))(
+            QFileDialog.getExistingDirectory(d, "Work folder for the build", ed.text())))
+        row.addWidget(ed, 1)
+        row.addWidget(b)
+        lay.addLayout(row)
+        cz = QCheckBox("Make the zip (the one file you send; needs about 1.6 GB more space)")
+        cz.setChecked(True)
+        lay.addWidget(cz)
+        import share_build
+        rf = share_build.release_folder()
+        cr = QCheckBox(f"Put a copy of the zip in the folder you share by link: {rf}")
+        cr.setChecked(bool(rf))
+        cr.setVisible(bool(rf))
+        cz.toggled.connect(cr.setEnabled)
+        lay.addWidget(cr)
+        zname = f"Bweh-{share_build.version()}.zip"
+        where = QLabel()
+        where.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(where)
+
+        def show_where(*_):                       # the exact places, updated as the folder is typed or the boxes change
+            f = Path(ed.text().strip() or ".")
+            lines = [f"The copy:  {f / 'Bweh'}"]
+            if cz.isChecked():
+                lines.append(f"The zip:  {f / zname}")
+                if rf and cr.isChecked():
+                    lines.append(f"And:  {Path(rf) / zname}")
+            where.setText(th("<span style='color:#5a6578'>" + "<br>".join(esc(x) for x in lines) + "</span>"))
+        ed.textChanged.connect(show_where)
+        cz.toggled.connect(show_where)
+        cr.toggled.connect(show_where)
+        show_where()
+        br = QHBoxLayout()
+        br.addStretch(1)
+        ok, no = QPushButton("Make the copy"), QPushButton("Cancel")
+        ok.setDefault(True)
+        ok.clicked.connect(d.accept)
+        no.clicked.connect(d.reject)
+        br.addWidget(ok)
+        br.addWidget(no)
+        lay.addLayout(br)
+        d.resize(620, 10)
+        if d.exec() != QDialog.Accepted or not ed.text().strip():
+            return
+        if re.search(r"dropbox|onedrive|google ?drive", ed.text(), re.I) and QMessageBox.question(
+                self, APP_NAME, "That work folder looks like a synced cloud folder: it would upload about 3.6 GB of "
+                "small files. Use it anyway? (Usually: No, pick a folder on this PC; the zip still goes to your shared "
+                "folder with the second tick box.)", QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            j = self.app.share_job(ed.text().strip(), cz.isChecked(), cz.isChecked() and cr.isChecked() and bool(rf))
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        self.status_msg("Making the copy to share: progress on the Jobs tab (it waits for a running job first)")
+        self.tabs.setCurrentWidget(self.jobsp)
+        self.jobsp.select(j["id"])
+
+    def deep_analysis(self, mid):
+        try:
+            self.app.deep_job(mid)
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        self.status_msg(f"{mid}: deep analysis queued (training only; progress shows on the match's card)")
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def rerender(self, mid):
+        pc = self.app.OUT / mid / "points.csv"
+        if pc.exists() and ",added" in pc.read_text():
+            # points added by hand (F / A in the review): re-detecting would drop them, so render the list as it is
+            self.status_msg(f"{mid}: making the points video again from the current point list…")
+            run_bg(self.app.render_points, mid,
+                   done=lambda _: (self.status_msg(f"{mid}: points video updated."), self.lib.refresh()),
+                   fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Could not make the video again: {m}"))
+            return
+        aj = self.app.read_json(self.app.OUT / mid / "app_job.json", {}) or {}
+        try:
+            j = self.app.confirm_start(mid, aj.get("start"), render=True)
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        self.status_msg("Queued: the points video is being made again")
+        self.tabs.setCurrentWidget(self.jobsp)
+        self.jobsp.select(j["id"])
+
+    def closeEvent(self, e):
+        jobs = self.app.JOBS.snapshot()
+        run = [j for j in jobs if j["status"] == "running"]
+        rend = [m for m, rw in self.reviews.items() if rw.m.render_status.startswith("rendering")]
+        if run or rend:
+            what = []
+            if run:
+                what.append(f"a job is running ({run[0].get('mid') or 'new match'}: {run[0].get('step')}); it stops "
+                            "and can be resumed on the Jobs tab next time")
+            if rend:
+                what.append(f"a scored video is rendering (match {', '.join(rend)}); it stops")
+            if QMessageBox.question(self, APP_NAME, "Close Bweh?\n\n" + "\n".join("• " + w for w in what)) \
+                    != QMessageBox.Yes:
+                e.ignore()
+                return
+            p = self.app.JOBS.proc
+            if p and p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+        for rw in list(self.reviews.values()):
+            rw.timer.stop()
+            rw.vp.stop()
+            rw.close()
+        for p in self.starts.values():
+            p.close_page()
+        e.accept()
+
+
+def web_app_running(port):
+    try:
+        r = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=0.6).read()
+        return json.loads(r).get("app") == "tennis-editor"
+    except Exception:
+        return False
+
+
+def main():
+    setup_env()
+    import app as backend
+    qa = QApplication(sys.argv)
+    qa.setApplicationName(APP_NAME)
+    apply_theme(backend.load_settings().get("theme", "system"))
+    qa.setWindowIcon(tennis_icon())
+    backend.APPDIR.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(backend.APPDIR / "desktop_app.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        QMessageBox.information(None, APP_NAME, "Bweh is already open (look for its window on the "
+                                "taskbar).")
+        return 0
+    port = int(backend.load_settings().get("port") or 8765)
+    if web_app_running(port):
+        if QMessageBox.question(None, APP_NAME, "The browser version of Bweh is running (its PowerShell "
+                                "window). Both would run the same job list, so close that window first.\n\n"
+                                "Open the desktop app anyway?", QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
+            return 0
+
+    class GuiJobs(backend.Jobs):
+        def _cmd(self, j):
+            c = super()._cmd(j)
+            c[0] = console_python()               # never pythonw: autocut's children must have a console stdout
+            return c
+
+    # Python's cycle collector may run in whatever thread happens to allocate (e.g. the Library refresh worker) and
+    # then destroys dead Qt objects (old match cards...) off the GUI thread: heap corruption, 0xc0000374 crash
+    # (2026-11-14). Collect only here, on the GUI thread.
+    # Even on the GUI thread, a collection still crashed (access violation while reviewing, 2026-11-14): some Qt
+    # object owned by C++ was also in a Python cycle. So the cycle collector stays OFF for the whole session; plain
+    # reference counting still frees almost everything, and the few leaked cycles are tiny next to the video.
+    import gc
+    gc.disable()
+    gc.freeze()
+    backend.JOBS = GuiJobs()
+    threading.Thread(target=backend.JOBS.run_forever, daemon=True).start()
+    w = MainWindow(backend)
+    w.show()
+    QTimer.singleShot(2500, w.speed_check)          # graphics card: offer the matching speed-up download once
+    # command-line shortcuts (e.g. tennis.ps1 could call: gui.py --review 3268)
+    if "--review" in sys.argv:
+        i = sys.argv.index("--review")
+        if i + 1 < len(sys.argv):
+            QTimer.singleShot(200, lambda: w.open_review(sys.argv[i + 1]))
+    rc = qa.exec()
+    lock.unlock()
+    return rc
+
+
+def run():
+    """Entry point. Under pythonw.exe there is no console: stdout/stderr go to output/_app/gui.log and a crash is shown
+    in a message box (and written there), instead of the program silently not opening."""
+    logf = ROOT / "output" / "_app" / "gui.log"
+    if sys.stdout is None or sys.stderr is None:
+        try:
+            logf.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(logf, "a", encoding="utf-8", buffering=1)
+            fh.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} start ({sys.executable})\n")
+            fh.flush()
+            # C-level output too (Qt / FFmpeg warnings, a fatal error message just before an abort): point the
+            # process's own stdout/stderr handles at the log, and dump the Python stack on a hard crash.
+            try:
+                os.dup2(fh.fileno(), 1)
+                os.dup2(fh.fileno(), 2)
+            except OSError:
+                pass
+            sys.stdout = sys.stdout or fh
+            sys.stderr = sys.stderr or fh
+            import faulthandler
+            faulthandler.enable(file=fh, all_threads=True)
+        except OSError:
+            pass
+    try:
+        from PySide6.QtCore import qInstallMessageHandler
+
+        def _qt_msg(mode, ctx, msg):
+            try:
+                print(f"[qt {str(mode).rsplit('.', 1)[-1]}] {msg}", file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        qInstallMessageHandler(_qt_msg)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return main()
+    except Exception:  # noqa: BLE001
+        import traceback
+        tb = traceback.format_exc()
+        try:
+            print(tb, file=sys.stderr)
+        except Exception:  # noqa: BLE001
+            pass
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(None, f"Bweh stopped with an error:\n\n{tb[-1500:]}\n\n"
+                                         f"(also written to {logf})", APP_NAME, 0x10)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(run())
