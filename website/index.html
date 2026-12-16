@@ -28,11 +28,19 @@
 
 <section class="hero">
   <div class="wrap">
+    <svg class="hero-logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><rect width="256" height="256" rx="56" fill="#121417"/>
+<g transform="translate(-103.3 53.6) scale(0.930)"><defs><linearGradient id="fi" gradientUnits="userSpaceOnUse" x1="140" y1="0" x2="310" y2="0">
+<stop offset="0" stop-color="#fff" stop-opacity="0.3"/><stop offset="0.55" stop-color="#fff" stop-opacity="0.55"/>
+<stop offset="1" stop-color="#fff" stop-opacity="1"/></linearGradient></defs>
+<path class="wave" pathLength="1" d="M140 100 H150 C157 100 159 86 166 86 C173 86 175 100 182 100 H192 L201 114 L217 22 L235 138 L245 100 H258 C268 100 272 74 285 74 C298 74 302 100 312 100 H310" fill="none" stroke="url(#fi)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+<circle class="ball" cx="340" cy="100" r="30" fill="#d4e157"/>
+<path d="M318.4 78.4 C334.6 89.5 334.6 110.5 318.4 121.6 M361.6 78.4 C345.4 89.5 345.4 110.5 361.6 121.6" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="butt"/></g></svg>
     <h1>Your whole tennis match, cut down to just the points.</h1>
     <p class="lead">Bweh is a free Windows app. Give it the recording from one camera behind the court and it finds every point,
       helps you score them, and makes a video with a scoreboard, ready for YouTube.</p>
     <a class="button" href="#download">Download Bweh</a>
     <p class="small">Free and open source · Windows 10 and 11</p>
+    <p class="phone-note">On your phone? Bweh runs on a Windows PC, so come back from your computer to download it.</p>
   </div>
 </section>
 
@@ -42,6 +50,7 @@
          <iframe src="https://www.youtube-nocookie.com/embed/VIDEO_ID" title="Bweh in 90 seconds" allowfullscreen></iframe>
          and add class="live" to this div. -->
     <div class="video live"><iframe src="https://www.youtube-nocookie.com/embed/WdB3SYBbwlI" title="Bweh. Just the Points. Free." allowfullscreen></iframe></div>
+    <p class="example"><a href="https://youtu.be/glTZ8cMpjTE">Watch a whole match made with Bweh →</a></p>
   </div>
 </section>
 
@@ -67,7 +76,7 @@
       <div class="step">
         <a class="shot" href="img/step-share.jpg"><img src="img/step-share.jpg" alt="A finished video with the scoreboard" loading="lazy"></a>
         <h3>Share</h3>
-        <p>Bweh makes the finished video with a live scoreboard and opens YouTube with the title and description ready.</p>
+        <p>Bweh makes the finished video with a live scoreboard, so it looks like you meant it, and opens YouTube with the title and description ready.</p>
       </div>
     </div>
     <h3 class="gallery-title">More screenshots</h3>
@@ -87,7 +96,7 @@
     <div>
       <h2>What you need</h2>
       <ul class="plain">
-        <li>A Windows 10 or 11 PC.</li>
+        <li>A Windows 10 or 11 PC. A working backhand is optional.</li>
         <li>A camera on a tripod or fence hook behind one baseline that films the whole court. An action camera works well.</li>
         <li>A graphics card is optional but makes a big difference. NVIDIA cards and AMD's newest cards get a one-time speed-up download.</li>
         <li>Plenty of disk space: a full match recording is several gigabytes.</li>
@@ -108,7 +117,7 @@
 
 <section id="limits">
   <div class="wrap">
-    <h2>Honest limits</h2>
+    <h2>Honest limits <span class="aside">(the fine print, in normal-sized print)</span></h2>
     <ul class="plain">
       <li><strong>It takes a while.</strong> A two-hour recording takes about two hours to cut with a graphics card, and 10 to 14 hours on the processor alone. You can leave it running and come back.</li>
       <li><strong>Perfectionists welcome, not required.</strong> Bweh's score guesses are right about 8 times in 10, and the odd clip starts a moment late or ends a moment early. Want it exact? Check the points it flags; each fix is a key press. Don't care? Skip to the finished video.</li>
@@ -127,6 +136,7 @@
            without it, the links still go to the latest release page. -->
       <p><span id="rel-info">The latest version, one zip</span> · <a id="rel-notes" href="https://github.com/gregbishopmav/bweh-public/releases/latest">what's new</a></p>
       <a class="button" id="rel-zip" href="download/">Download the zip</a>
+      <p class="phone-note">On your phone? Bweh runs on a Windows PC, so come back from your computer to download it.</p>
       <ol>
         <li>Unzip it anywhere, for example your Documents folder. There's no installer.</li>
         <li>Double-click <strong>Bweh.exe</strong>.</li>
