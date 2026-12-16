@@ -117,7 +117,7 @@
       <!-- Version, size and the zip's direct link are read from GitHub's latest release by the script below;
            without it, the links still go to the latest release page. -->
       <p><span id="rel-info">The latest version, one zip</span> · <a id="rel-notes" href="https://github.com/gregbishopmav/bweh-public/releases/latest">what's new</a></p>
-      <a class="button" id="rel-zip" href="https://github.com/gregbishopmav/bweh-public/releases/latest">Download the zip</a>
+      <a class="button" id="rel-zip" href="download/">Download the zip</a>
       <ol>
         <li>Unzip it anywhere, for example your Documents folder. There's no installer.</li>
         <li>Double-click <strong>Bweh.exe</strong>.</li>
@@ -150,7 +150,6 @@ fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
     const gb = zip.size / 1e9;
     document.getElementById('rel-info').textContent =
       `${rel.name || rel.tag_name} · one zip, about ${gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(zip.size / 1e6) + ' MB'}`;
-    document.getElementById('rel-zip').href = zip.browser_download_url;
     document.getElementById('rel-notes').href = rel.html_url;
   })
   .catch(() => {});

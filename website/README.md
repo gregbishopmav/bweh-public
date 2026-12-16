@@ -26,6 +26,6 @@ python -m http.server 8765 --directory .
 - [x] Footer links: source code, changelog.
 - [x] The walkthrough video embed (see the comment in `index.html`).
 - [ ] Real screenshots for the four steps (no players' faces or names you haven't cleared).
-- [ ] Domain: buy it (domain only, no GoDaddy hosting), add a `CNAME` file here, point DNS at GitHub Pages, turn
-      on HTTPS.
+- [x] Domain: bwehtennis.com (GoDaddy, domain only). DNS: 4 GitHub Pages A records + www CNAME. The domain is set in the
+      public repo's Pages settings (not a CNAME file: the site deploys with Actions); HTTPS enforced.
 - [ ] Look and feel pass: fonts, colours, a logo.

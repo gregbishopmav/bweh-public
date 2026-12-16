@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Downloading Bweh…</title>
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="icon" href="../favicon.ico" sizes="any">
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<main class="help">
+  <div class="wrap">
+    <h1>Your download is starting…</h1>
+    <p id="msg">If it doesn't start in a few seconds, <a id="fallback" href="https://github.com/gregbishopmav/bweh-public/releases/latest">download it here</a>.</p>
+    <ol>
+      <li>Unzip it anywhere, for example your Documents folder. There's no installer.</li>
+      <li>Double-click <strong>Bweh.exe</strong>.</li>
+      <li>If Windows says "Windows protected your PC", click <strong>More info</strong>, then <strong>Run anyway</strong>.</li>
+    </ol>
+    <p><a href="../">Back to Bweh</a> · <a href="../help.html">Help</a></p>
+  </div>
+</main>
+<script>
+// bwehtennis.com/download: a short link that always starts the latest release's zip (GitHub hosts the file
+// and counts the download).
+fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
+  .then(r => r.ok ? r.json() : Promise.reject(r.status))
+  .then(rel => {
+    const zip = (rel.assets || []).find(a => a.name.toLowerCase().endsWith('.zip'));
+    if (!zip) return;
+    document.getElementById('fallback').href = zip.browser_download_url;
+    window.location.href = zip.browser_download_url;
+  })
+  .catch(() => {});
+</script>
+</body>
+</html>
