@@ -134,7 +134,7 @@
       <h2>Download</h2>
       <!-- Version, size and the zip's direct link are read from GitHub's latest release by the script below;
            without it, the links still go to the latest release page. -->
-      <p><span id="rel-info">The latest version, one zip</span> · <a id="rel-notes" href="https://github.com/gregbishopmav/bweh-public/releases/latest">what's new</a></p>
+      <p><span id="rel-info">The latest version, one zip</span> · <a id="rel-notes" href="changelog.html">what's new</a></p>
       <a class="button" id="rel-zip" href="download/">Download the zip</a>
       <p class="phone-note">On your phone? Bweh only runs on a Windows PC, so please download it from your computer if you're interested.</p>
       <ol>
@@ -161,8 +161,8 @@
   <div class="wrap">
     Bweh is free and open source under the <a href="https://www.gnu.org/licenses/agpl-3.0.html">AGPL-3.0</a> licence.
     · <a href="help.html">Help</a>
-    · <a href="https://github.com/gregbishopmav/bweh-public">Source code</a>
-    · <a href="https://github.com/gregbishopmav/bweh-public/blob/main/CHANGELOG.md">Changelog</a>
+    · <a href="source/">Source code</a>
+    · <a href="changelog.html">Changelog</a>
   </div>
 </footer>
 
@@ -176,7 +176,6 @@ fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
     const gb = zip.size / 1e9;
     document.getElementById('rel-info').textContent =
       `${rel.name || rel.tag_name} · one zip, about ${gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(zip.size / 1e6) + ' MB'}`;
-    document.getElementById('rel-notes').href = rel.html_url;
   })
   .catch(() => {});
 </script>

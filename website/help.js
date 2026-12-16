@@ -1,5 +1,5 @@
-// Shows the app's own F1 guide (QUICK_START.txt) as a web page, so the site never drifts from the app.
-// The release step copies QUICK_START.txt next to this file as quick_start.txt.
+// Shows a text file from the release as a web page: the F1 guide (quick_start.txt, copied in by the release step)
+// or the change log (changelog.md, copied in by the Pages workflow). <div id="guide" data-src=...> picks it.
 (function () {
   const out = document.getElementById('guide');
 
@@ -29,6 +29,7 @@
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (/^\s*$/.test(line)) { flushPara(); closeLists(0); continue; }
+      if (/^---+\s*$/.test(line)) { flushPara(); closeLists(0); html.push('<hr>'); continue; }
 
       let m;
       if ((m = line.match(/^(#{1,3}) (.*)$/))) {
@@ -76,10 +77,10 @@
     return html.join('\n');
   }
 
-  fetch('quick_start.txt')
+  fetch(out.dataset.src || 'quick_start.txt')
     .then(r => { if (!r.ok) throw new Error(r.status); return r.text(); })
     .then(t => { out.innerHTML = render(t); })
     .catch(() => {
-      out.innerHTML = '<p>The guide could not be loaded. It also comes with the app: press F1 in any window.</p>';
+      out.innerHTML = '<p>This page could not be loaded right now. The same text comes with the app (F1 for help).</p>';
     });
 })();
