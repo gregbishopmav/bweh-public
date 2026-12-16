@@ -50,25 +50,34 @@
     <h2>How it works</h2>
     <div class="steps">
       <div class="step">
-        <div class="shot">Screenshot: camera behind the court</div>
+        <a class="shot" href="img/step-record.jpg"><img src="img/step-record.jpg" alt="The view from a camera behind the baseline" loading="lazy"></a>
         <h3>Record</h3>
-        <p>Put one camera on a tripod behind the baseline and record the whole match. Bweh takes a GoPro folder, a video file or a YouTube link.</p>
+        <p>Put one camera on a tripod or fence hook behind the baseline and record the whole match. Bweh takes a GoPro folder, a video file or a YouTube link.</p>
       </div>
       <div class="step">
-        <div class="shot">Screenshot: the Library while cutting</div>
+        <a class="shot" href="img/step-cut.jpg"><img src="img/step-cut.jpg" alt="The Library: one card per match, showing its step" loading="lazy"></a>
         <h3>Cut</h3>
         <p>Bweh finds where the match starts after the warm-up, then finds every point and drops the time in between.</p>
       </div>
       <div class="step">
-        <div class="shot">Screenshot: the review window</div>
+        <a class="shot" href="img/step-score.jpg"><img src="img/step-score.jpg" alt="The review window: video, timeline and the list of points" loading="lazy"></a>
         <h3>Score</h3>
         <p>Bweh guesses who won each point. You check the ones it isn't sure about, one key press per point.</p>
       </div>
       <div class="step">
-        <div class="shot">Screenshot: finished video with scoreboard</div>
+        <a class="shot" href="img/step-share.jpg"><img src="img/step-share.jpg" alt="A finished video with the scoreboard" loading="lazy"></a>
         <h3>Share</h3>
         <p>Bweh makes the finished video with a live scoreboard and opens YouTube with the title and description ready.</p>
       </div>
+    </div>
+    <h3 class="gallery-title">More screenshots</h3>
+    <div class="gallery">
+      <a href="img/g-review.jpg"><img src="img/g-review.jpg" alt="Scoring a match: who won each point, with the score as it's called on court" loading="lazy"></a>
+      <a href="img/g-players.jpg"><img src="img/g-players.jpg" alt="Players: name everyone on the first serve" loading="lazy"></a>
+      <a href="img/g-preview-cuts.jpg"><img src="img/g-preview-cuts.jpg" alt="Preview cuts: the clips exactly as the video will have them" loading="lazy"></a>
+      <a href="img/g-setup.jpg"><img src="img/g-setup.jpg" alt="Match setup: sets, tiebreaks and the scoreboard style" loading="lazy"></a>
+      <a href="img/g-library.jpg"><img src="img/g-library.jpg" alt="The Library" loading="lazy"></a>
+      <a href="img/g-game-chips.jpg"><img style="object-fit: contain; object-position: center" src="img/g-game-chips.jpg" alt="Game chips: every game at a glance, breaks of serve in bold" loading="lazy"></a>
     </div>
   </div>
 </section>
@@ -155,5 +164,18 @@ fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
   .catch(() => {});
 </script>
 
+<div id="lightbox" hidden><img alt=""><p></p></div>
+<script>
+// Click a screenshot to see it full size; click again or press Esc to close.
+const lb = document.getElementById('lightbox');
+document.querySelectorAll('a.shot, .gallery a').forEach(a => a.addEventListener('click', e => {
+  e.preventDefault();
+  lb.querySelector('img').src = a.href;
+  lb.querySelector('p').textContent = a.querySelector('img').alt;
+  lb.hidden = false;
+}));
+lb.addEventListener('click', () => { lb.hidden = true; });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') lb.hidden = true; });
+</script>
 </body>
 </html>
