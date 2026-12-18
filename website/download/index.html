@@ -27,7 +27,7 @@
 fetch('https://api.github.com/repos/gregbishopmav/bweh-public/releases/latest')
   .then(r => r.ok ? r.json() : Promise.reject(r.status))
   .then(rel => {
-    const zip = (rel.assets || []).find(a => a.name.toLowerCase().endsWith('.zip'));
+    const zip = (rel.assets || []).find(a => /^Bweh-[\d.]+\.zip$/i.test(a.name));   // the full zip, not the update parts
     if (!zip) return;
     document.getElementById('fallback').href = zip.browser_download_url;
     window.location.href = zip.browser_download_url;
