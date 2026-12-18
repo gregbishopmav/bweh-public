@@ -4,6 +4,19 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.18.1 — Fixes from the first outside problem reports
+
+- **Fixed: cutting a match again could fail four times in a row.** With *Delete the downloaded video after cutting* on, a second cut of the same video stopped with "no stitched video". Bweh now makes its copy of the video again from your original. If the original has moved, it says so once instead of retrying.
+- **The inbox stops re-queuing the same clip.** A recording whose cut was cancelled or failed is no longer started again by itself every few minutes. **Cut it** still starts it.
+- **Short clips in the inbox aren't cut by themselves.** Videos under 20 minutes (phone clips, highlights) wait for **Cut it** instead of starting automatically. The Library's inbox bar says how many and why.
+- **A warning when a long video gives almost no points.** If a cut finds under about one point every three minutes, the Jobs tab says the app probably couldn't see the court or the players, instead of quietly making a 30-second video.
+- **Problem reports include the match's own cut log**, which says how the points were found.
+- **Fixed: the Bweh mark on videos.** The picture it uses was missing from shared copies.
+
+---
+
+---
+
 ## 2026.12.18 — Update from inside the app
 
 - **Update without downloading the whole app again.** Bweh checks for a newer version when it starts (Help → Check for updates… any time). Update downloads only what changed, usually a few MB; when Python or an AI model changes it says how big the download is first. Then Bweh closes, swaps in the new files and opens again by itself. Your matches, settings and graphics-card speed-up stay. *Skip this version* stops it asking about that one. Copies from before 2026.12.18 need this one last full download.

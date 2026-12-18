@@ -46,7 +46,7 @@ ROOTS = ["gui", "app", "review"]
 DEV_ONLY = {"ab_cut", "score_labels", "yt_points", "shadow", "court_rallyclip"}   # court_rallyclip: unlicensed model   # shadow: Deep analysis skips it when absent
 RESEARCH = re.compile(r"^(sv_|ab_|cam2_decode|winner_exp|rr_(sim|build|eval|events)|diag|exp_|holdout|sweep|"
                       r"compare_|whowon|yt_|catalog_|extract_|annotate_|mm_test|ocr_test)|_eval$")
-SRC_EXTRA = ["fonts", "app.html", "review.html", "yolov8m.pt"]     # read by shipped code (font, browser pages, YOLO)
+SRC_EXTRA = ["fonts", "brand", "app.html", "review.html", "yolov8m.pt"]     # read by shipped code (font, browser pages, YOLO)
 DOCS = ["README.md", "QUICK_START.txt", "CHANGELOG.md", "docs/third_party.md"]     # user docs only, no developer notes
 APP_FILES = ["Bweh.exe", "tennis.ico"]
 # PyTorch for the processor, same version as the main PC's CUDA build (speed_pack.PACK["nvidia"]), shipped in its place
@@ -243,7 +243,7 @@ def _public_changelog(lines):
     then the first public release's own entry."""
     secs, cur = [], None
     for ln in lines:
-        m = re.match(r"^## (\d{4}\.\d{2}\.\d{2})", ln)
+        m = re.match(r"^## (\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)", ln)
         if m:
             cur = [m.group(1), [ln]]
             secs.append(cur)
@@ -277,7 +277,7 @@ def public_doc(name):
 def version():
     """The app's version: the newest date heading in CHANGELOG.md (## 2026.12.09 ...)."""
     try:
-        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2})", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
         return m.group(1) if m else "dev"
     except OSError:
         return "dev"

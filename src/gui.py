@@ -67,7 +67,7 @@ def app_version():
     except Exception:  # noqa: BLE001
         pass
     try:
-        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2})", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
         return (m.group(1) + " (development)") if m else "development"
     except OSError:
         return "development"
@@ -2909,7 +2909,7 @@ class LibraryPage(QWidget):
 
     def _show_inbox(self, inbox):
         d = self.win.app.load_settings().get("inbox_dir") or ""
-        self.new_items = [it for it in inbox if it["state"] == "new"]
+        self.new_items = [it for it in inbox if it["state"] in ("new", "stopped")]
         self.inbox.show()
         if not d:
             self.inbox_l.setText("<b>Inbox:</b> not set up yet. Pick a folder to drop new footage into; new "
@@ -2919,8 +2919,18 @@ class LibraryPage(QWidget):
             return
         if self.new_items:
             names = ", ".join(f"{it['mid']} ({it['gb']} GB)" for it in self.new_items[:4])
+            auto = self.win.app.load_settings().get("auto_cut_inbox", True)
+            short = sum(1 for it in self.new_items if it.get("short"))
+            stopped = sum(1 for it in self.new_items if it["state"] == "stopped" and not it.get("short"))
+            why = []
+            if auto and short:
+                why.append(f"{short} under {self.win.app.INBOX_MIN_MINUTES} min (clips, not matches)")
+            if auto and stopped:
+                why.append(f"{stopped} stopped or failed before")
             self.inbox_l.setText(th(f"<b>Inbox:</b> {len(self.new_items)} new recording"
-                                 f"{'s' if len(self.new_items) != 1 else ''}: {esc(names)}"))
+                                 f"{'s' if len(self.new_items) != 1 else ''}: {esc(names)}"
+                                 + (f"<br><span style='color:#5a6578'>Not cut by themselves: {esc('; '.join(why))}. "
+                                    f"Cut it starts them.</span>" if why else "")))
             self.inbox_b.setText(th(f"Cut {'them' if len(self.new_items) > 1 else 'it'}"))
             self.inbox_b.show()
         else:
@@ -3423,7 +3433,10 @@ class JobsPage(QWidget):
             if r.get("exported"):
                 res += f" (copied to {r['exported']})"
         self.d_res.setText(th(esc(res)))
-        self.d_err.setText(th("⚠ " + j["error"] if j.get("error") else ""))
+        few = (f"Only {r.get('points')} points found in {r['few']} min of video: the app probably couldn't see the "
+               f"court or the players (camera angle, light, or not a tennis match). Check that the camera shows the "
+               f"whole court, or send a problem report (Help menu)." if r.get("few") else "")
+        self.d_err.setText(th("⚠ " + j["error"] if j.get("error") else ("⚠ " + few if few else "")))
         self.d_set.setText(th(" · ".join(x for x in ["faults " + ("shown" if s.get("show_faults") else "cut"),
                                                    "new-game start " + str(s.get("start_new_game")),
                                                    "other starts " + str(s.get("start_other")),
@@ -8462,7 +8475,7 @@ class MainWindow(QMainWindow):
         seen = getattr(self, "_inbox_seen", {})
         now = time.time()
         for it in items or []:
-            if it.get("state") != "new":
+            if it.get("state") != "new" or it.get("short"):     # stopped before / a short clip: Cut it only
                 seen.pop(it["mid"], None)
                 continue
             try:

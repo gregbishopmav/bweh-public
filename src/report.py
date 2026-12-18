@@ -76,6 +76,21 @@ def make(note="", job=None):
     if job and job.get("log") and Path(job["log"]).exists():
         pick.append(Path(job["log"]))
     pick += [p for p in logs[:3] if p not in pick]
+    # the match's own cut log and its first job's log (2026-12-18: the first cut of a friend's tiny-output match, the
+    # one that said why, was older than the newest three job logs)
+    try:
+        jobs = json.loads((APPDIR / "jobs.json").read_text(encoding="utf-8")) or []
+    except (OSError, ValueError):
+        jobs = []
+    mids = [job["mid"]] if job and job.get("mid") else []
+    mids += [j["mid"] for j in sorted(jobs, key=lambda j: j.get("created") or 0, reverse=True) if j.get("mid")]
+    mids = list(dict.fromkeys(mids))[:2]
+    for mid in mids:
+        first = next((Path(j["log"]) for j in sorted(jobs, key=lambda j: j.get("created") or 0)
+                      if j.get("mid") == mid and j.get("log") and Path(j["log"]).exists()), None)
+        if first and first not in pick:
+            pick.append(first)
+    match_logs = [(m, ROOT / "output" / m / "autocut.log") for m in mids]
     with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("note.txt", note or "(no note)")
         zf.writestr("system.json", json.dumps(_system(), indent=1, default=str))
@@ -83,6 +98,9 @@ def make(note="", job=None):
             zf.writestr("failed_job.json", json.dumps(job, indent=1, default=str))
         for p in pick:
             zf.writestr(f"logs/{p.name}", _tail(p))
+        for m, p in match_logs:
+            if p.exists():
+                zf.writestr(f"match_logs/{m}_autocut.log", _tail(p))
         zf.writestr("gui.log", _tail(APPDIR / "gui.log"))
         for n in ("jobs.json", "settings.json"):
             if (APPDIR / n).exists():
@@ -92,7 +110,8 @@ def make(note="", job=None):
 
 def contents():
     """Plain-words list of what a report holds (shown before it's made)."""
-    return ["what you type below", "the log of the job that went wrong (and the newest other job logs)",
+    return ["what you type below", "the log of the job that went wrong (and the newest other job logs, plus the cut "
+            "log of that match)",
             "the end of the app's own log", "the job list and your settings",
             "this PC's graphics card, Windows and Bweh version, and the speed-up state",
             "no videos and no match files"]
@@ -294,7 +313,7 @@ def app_version():
         pass
     try:
         import re
-        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2})", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2}(?:\.\d+)?)", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
         return m.group(1) if m else "?"
     except OSError:
         return "?"

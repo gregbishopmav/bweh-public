@@ -510,11 +510,25 @@ def inbox_scan():
                 items.append({"mid": info["mid"], "input": str(q), "files": [str(q)]})
     for rid, fs in gopro.items():
         items.append({"mid": rid, "input": str(fs[0]), "files": [str(f) for f in fs]})
+    tried = {j.get("mid") for j in jobs if j["status"] in ("cancelled", "failed", "done", "needs_start")}
     for it in items:
-        it["gb"] = round(sum(Path(f).stat().st_size for f in it["files"]) / 1e9, 1)
+        sz = sum(Path(f).stat().st_size for f in it["files"])
+        it["gb"] = round(sz / 1e9, 1)
+        # "stopped": cut before but cancelled / failed / no points. Only the Cut it button starts it again: auto-cut
+        # queued the same clip again every scan (2026-12-18, a friend's inbox: one clip 4 times in 5 minutes).
         it["state"] = ("cutting" if it["mid"] in active else
-                       "cut" if (OUT / it["mid"] / "points.csv").exists() else "new")
+                       "cut" if (OUT / it["mid"] / "points.csv").exists() else
+                       "stopped" if it["mid"] in tried else "new")
+        key = (tuple(it["files"]), sz)
+        if key not in _INBOX_MIN:
+            _INBOX_MIN[key] = _media_minutes(it["files"])
+        it["min"] = _INBOX_MIN[key]
+        it["short"] = it["min"] is not None and it["min"] < INBOX_MIN_MINUTES
     return sorted(items, key=lambda x: x["mid"])
+
+
+INBOX_MIN_MINUTES = 20      # shorter inbox videos (phone clips, highlights) aren't cut by themselves; Cut it still works
+_INBOX_MIN = {}             # (files, total size) -> minutes (ffprobe once per file)
 
 
 def inbox_add(item):
@@ -1009,6 +1023,10 @@ class Jobs:
         if t.startswith("ERROR:"):
             self.update(j, error=t[6:].strip(), fatal=True)
             return
+        if t.startswith("no stitched video"):     # retrying can't bring the video back (2026-12-18: 4 identical crashes)
+            self.update(j, error="The app's copy of the video is missing. Cut it again from the original video.",
+                        fatal=True)
+            return
         if t.startswith("Traceback") or re.match(r"^\w+(Error|Exception)\b", t):
             st["tb"].append(t[:400])
         if t.startswith("[download]"):
@@ -1042,6 +1060,14 @@ class Jobs:
         if m:
             res = dict(j.get("result") or {}, points=int(m.group(1)), faults=int(m.group(2)), new_games=int(m.group(3)),
                        play_min=float(m.group(4)), guess=float(m.group(5)), used=float(m.group(6)))
+            try:          # far too few points for the footage: say so plainly (the cut itself is unchanged)
+                fm = _footage_min(j)
+                if fm and fm > 20 and res["points"] / fm < FEW_POINTS_PER_MIN:
+                    res["few"] = round(fm)
+                else:
+                    res.pop("few", None)
+            except Exception:  # noqa: BLE001
+                pass
             self.update(j, result=res, step="Points detected", detail=f"{m.group(1)} points, {m.group(4)} min of play")
             if int(m.group(6)) > 0 or not j["settings"].get("confirm_start", True):   # the final cut (not the start search)
                 self._start_helpers_early(j)
@@ -1305,6 +1331,9 @@ def _media_minutes(paths):
 
 
 _FOOTAGE = {}
+# A doubles match has about 1-1.5 points a minute; under 0.3 a minute over 20+ min means the court or the players
+# weren't seen (2026-12-18: a friend's 95-min match came out as 4 points).
+FEW_POINTS_PER_MIN = 0.3
 
 
 def _footage_min(j):

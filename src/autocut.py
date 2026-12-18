@@ -307,6 +307,8 @@ def main():
         if not (work / "bins.npz").exists():
             sh([sys.executable, "-c", "import detect; detect.bin_features()"], env, log)
     print(f"features ready ({time.time() - t0:.0f}s)", flush=True)
+    if not a.legacy_cut and not a.no_pose and not a.keep_faults:      # pose + court read the full-size video
+        ensure_stitched(a, src, env, work / f"match_{mid}.mp4", work)
     # camera bumped / knocked over: find the moves before pose and ball tracking need the court (cached)
     if not (work / "camera_moves.json").exists() and (work / "raw_proxy.mp4").exists():
         try:
@@ -606,12 +608,7 @@ def main():
           f"-> {pfile}, start_check.jpg", flush=True)
     stitched = work / f"match_{mid}.mp4"
     if not a.no_render:
-        if not stitched.exists():   # removed earlier by --delete-source: get it back
-            if src["kind"] == "folder":
-                sys.exit(f"{stitched} is missing; delete {work / 'raw_proxy.mp4'} to re-stitch, or restore it")
-            if src["kind"] == "url" and not Path(src["file"]).exists():
-                src["file"] = Path(fetch(src["url"], a.allow_playlist, a.max_height)["file"])
-            sh([sys.executable, "prepare.py"], env)
+        ensure_stitched(a, src, env, stitched, work)
         out = a.out or outdir / f"{mid}_points{'' if a.start is None else f'_from{a.start:.0f}s'}.mp4"
         if a.tag and not a.out:     # not *points*.mp4: the review window must keep using the cut its score belongs to
             out = outdir / f"{mid}_cut_{a.tag}.mp4"
@@ -619,6 +616,24 @@ def main():
         print(f"rendered {out} ({time.time() - t0:.0f}s total)", flush=True)
     if a.delete_source:
         delete_source(src, stitched)
+
+
+def ensure_stitched(a, src, env, stitched, work):
+    """The app's own full-size copy of the video (match_<id>.mp4), made again when "Delete the downloaded video after
+    cutting" removed it: re-cutting needs it before cutting (serve pose, court), rendering after (2026-12-18: a friend's
+    re-cut crashed 4 times on "no stitched video")."""
+    if stitched.exists():
+        return
+    if src["kind"] == "folder":
+        sys.exit(f"{stitched} is missing; delete {work / 'raw_proxy.mp4'} to re-stitch, or restore it")
+    if src["kind"] == "url" and not Path(src["file"]).exists():
+        src["file"] = Path(fetch(src["url"], a.allow_playlist, a.max_height)["file"])
+        env["SOURCE_FILE"] = str(src["file"])
+    if src.get("file") and not Path(src["file"]).exists():
+        sys.exit(f"ERROR: The original video {src['file']} isn't there any more, and the app's own copy was deleted after "
+                 f"the last cut. Put the video back (same name and folder) and cut again.")
+    print("the app's copy of the video was deleted after the last cut: making it again", flush=True)
+    sh([sys.executable, "prepare.py"], env)
 
 
 def vision_cut(a, mid, src, env, work, outdir, t0):
@@ -657,12 +672,7 @@ def vision_cut(a, mid, src, env, work, outdir, t0):
           flush=True)
     stitched = work / f"match_{mid}.mp4"
     if not a.no_render:
-        if not stitched.exists():
-            if src["kind"] == "folder":
-                sys.exit(f"{stitched} is missing; delete {work / 'raw_proxy.mp4'} to re-stitch, or restore it")
-            if src["kind"] == "url" and not Path(src["file"]).exists():
-                src["file"] = Path(fetch(src["url"], a.allow_playlist, a.max_height)["file"])
-            sh([sys.executable, "prepare.py"], env)
+        ensure_stitched(a, src, env, stitched, work)
         out = a.out or outdir / f"{mid}_points{'' if a.start is None else f'_from{a.start:.0f}s'}.mp4"
         if a.tag and not a.out:
             out = outdir / f"{mid}_cut_{a.tag}.mp4"
