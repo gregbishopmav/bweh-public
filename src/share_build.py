@@ -399,6 +399,9 @@ def _py_text_only(src):
 THIRD_PARTY = ("work/models/", "work/ball/thirdparty/")
 
 
+PUBLIC_ADDR = re.compile(r"(?:github\.com|api\.github\.com/repos)/[\w.-]+/bweh-public\b")
+
+
 def scan(app_dir, terms=None):
     """Personal-info hits in a copy: ["file:line: term (label)"]. runtime\\ and ffmpeg\\ are third-party and skipped."""
     terms = terms if terms is not None else private_terms()
@@ -427,6 +430,7 @@ def scan(app_dir, terms=None):
                 lines = txt.splitlines()
                 textonly = _py_text_only(txt) if p.suffix.lower() == ".py" else lines
                 for i, line in enumerate(lines, 1):
+                    line = PUBLIC_ADDR.sub("", line)     # the public repo's own address is public (release links)
                     for lab, k, t, r in text_res:
                         if third and k != "path":
                             continue
@@ -461,6 +465,65 @@ def make_zip(app_dir, zpath):
                 say("PROGRESS", f"{done / 2**30:.1f}/{total / 2**30:.1f} GB zipped")
     tmp.replace(zpath)
     return zpath.stat().st_size
+
+
+# ---------------------------------------------------------------- update parts (updater.py)
+RELEASES_DIR = ROOT / "work" / "releases"        # this PC: the parts.json of every release built, to reuse old zips
+
+
+def _public_web():
+    u = str((_local().get("public_repo") or {}).get("url") or "https://github.com/gregbishopmav/bweh-public")
+    u = re.sub(r"^https://[^@/]+@", "https://", u)
+    return re.sub(r"\.git$", "", u)
+
+
+def make_parts(app_dir, items, ver, dest):
+    """Write app_dir\\parts.json and, in dest, Bweh-<ver>-parts.json + one Bweh-<ver>-<part>.zip per part that
+    changed since the newest release built before (a part that didn't change keeps pointing at that release's zip).
+    Prints the files to attach to the GitHub release."""
+    import updater
+    rels = sorted({r.as_posix() for _, r in items} | {"shared_copy.json"})
+    files = {p: {} for p in updater.PARTS}
+    for i, rel in enumerate(rels):
+        f = app_dir / rel
+        files[updater.part_of(rel)][rel] = [f.stat().st_size, updater.sha256(f)]
+        if i % 500 == 0:
+            say("PROGRESS", f"{i}/{len(rels)} files hashed")
+    prev = {}
+    olds = sorted(RELEASES_DIR.glob("parts-*.json")) if RELEASES_DIR.is_dir() else []
+    olds = [o for o in olds if updater.newer(ver, o.stem[6:])]
+    if olds:
+        prev = json.loads(olds[-1].read_text(encoding="utf-8")).get("parts", {})
+        print(f"update parts: compared with {olds[-1].name}", flush=True)
+    web = _public_web()
+    man = {"version": ver, "parts": {}}
+    attach = []
+    for name in updater.PARTS:
+        fl = files[name]
+        dg = updater.digest(fl)
+        if prev.get(name, {}).get("digest") == dg:
+            man["parts"][name] = dict(prev[name], files=fl)
+            print(f"  {name}: unchanged, reuses {prev[name]['url']}", flush=True)
+            continue
+        zname = f"Bweh-{ver}-{name}.zip"
+        zp = dest / zname
+        stored = {".pt", ".pth", ".zip", ".gz", ".png", ".jpg", ".whl", ".npz", ".dll", ".pyd", ".exe"}
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, allowZip64=True, compresslevel=6) as z:
+            for rel in sorted(fl):
+                z.write(app_dir / rel, rel, compress_type=zipfile.ZIP_STORED
+                        if Path(rel).suffix.lower() in stored and name != "app" else zipfile.ZIP_DEFLATED)
+        man["parts"][name] = {"digest": dg, "url": f"{web}/releases/download/v{ver}/{zname}",
+                              "size": zp.stat().st_size, "sha256": updater.sha256(zp), "files": fl}
+        attach.append(zp)
+        print(f"  {name}: changed, {zname} {zp.stat().st_size / 1e6:.1f} MB", flush=True)
+    txt = json.dumps(man, indent=0)
+    (app_dir / updater.MANIFEST).write_text(txt, encoding="utf-8")
+    mp = dest / f"Bweh-{ver}-parts.json"
+    mp.write_text(txt, encoding="utf-8")
+    RELEASES_DIR.mkdir(parents=True, exist_ok=True)
+    (RELEASES_DIR / f"parts-{ver}.json").write_text(txt, encoding="utf-8")
+    print("release assets: " + " | ".join(str(x) for x in [mp] + attach), flush=True)
+    return man
 
 
 # ---------------------------------------------------------------- build
@@ -521,6 +584,8 @@ def build(dest, make_zip_file=False, release=False):
     print("personal-info check: clean", flush=True)
     zp = dest / f"Bweh-{ver}.zip"
     if make_zip_file:
+        say("STEP", "Making the update parts")
+        make_parts(app_dir, items, ver, dest)
         say("STEP", f"Making {zp.name}")
         t1 = time.time()
         zs = make_zip(app_dir, zp)

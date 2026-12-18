@@ -54,6 +54,23 @@ from PySide6.QtWidgets import (QMenu, QCompleter, QSystemTrayIcon, QToolButton, 
 PORTABLE = (ROOT / "runtime" / "python.exe").exists()
 LOW_CONF = 0.65          # suggested winners below this confidence are highlighted for checking
 APP_NAME = "Bweh"
+RELEASES = "https://github.com/gregbishopmav/bweh-public/releases/latest"
+
+
+def app_version():
+    """"2026.12.17" in a copy (shared_copy.json), else the newest CHANGELOG heading + " (development)": the owner's
+    build is always current, but should still show which public release it matches (the user 2026-12-17)."""
+    try:
+        import app
+        if app.SHARED.get("version"):
+            return str(app.SHARED["version"])
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        m = re.search(r"^## (\d{4}\.\d{2}\.\d{2})", (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+        return (m.group(1) + " (development)") if m else "development"
+    except OSError:
+        return "development"
 
 
 def log_event(msg):
@@ -8110,7 +8127,7 @@ class SettingsPage(QWidget):
         a = QGroupBox("About")
         al = QVBoxLayout(a)
         from PySide6 import __version__ as pyside_v
-        info = QLabel(th(f"{APP_NAME} desktop app{' version ' + esc(app.SHARED['version']) if app.SHARED.get('version') else ''} · "
+        info = QLabel(th(f"{APP_NAME} desktop app version {esc(app_version())} · "
                       f"{'portable build' if PORTABLE else 'development copy'} at {esc(ROOT)}<br>"
                       f"Python {sys.version.split()[0]} · Qt for Python (PySide6) {pyside_v}, LGPL-3.0 · "
                       f"licences: docs\\third_party.md"))
@@ -8270,7 +8287,7 @@ class MainWindow(QMainWindow):
         self.app = app
         self.reviews = {}
         self.starts = {}
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {app_version()}")
         self.setWindowIcon(tennis_icon())
         self.resize(1400, 900)
         self.tabs = QTabWidget()
@@ -8326,6 +8343,12 @@ class MainWindow(QMainWindow):
         a = QAction("&Quick start (keys, teams, scoring)", self)
         a.setShortcut(QKeySequence("F1"))
         a.triggered.connect(lambda: show_quick_start(self))
+        m.addAction(a)
+        a = QAction("Check for &updates…", self)
+        a.triggered.connect(lambda: self.update_check(force=True))
+        m.addAction(a)
+        a = QAction(f"&About {APP_NAME}", self)
+        a.triggered.connect(self.about)
         m.addAction(a)
         a = QAction("Licences (docs\\third_party.md)", self)
         a.triggered.connect(lambda: open_path(ROOT / "docs" / "third_party.md"))
@@ -8641,6 +8664,125 @@ class MainWindow(QMainWindow):
             d.exec()
         self.status_msg("Checking the report folder for shared matches…")
         run_bg(shared_in.run, done=show, fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Couldn't check: {m}"))
+
+    def about(self):
+        """Help > About: the version, and where to see the newest one."""
+        box = QMessageBox(self)
+        box.setWindowTitle(f"About {APP_NAME}")
+        box.setTextFormat(Qt.RichText)
+        box.setText(th(f"<b>{APP_NAME} {esc(app_version())}</b><br><br>Cuts a recorded tennis match down to the points, "
+                       f"helps you score it and adds a scoreboard.<br><br>"
+                       f"The newest version is always at<br><a href='{RELEASES}'>{RELEASES}</a><br>"
+                       f"(its name is the date it came out: compare it with the one above)."))
+        box.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        box.exec()
+
+    # ------------------------------------------------------------ updates (updater.py)
+    def update_check(self, force=False):
+        """At start in a friend's copy (quiet: no message unless there's a newer version), and Help > Check for
+        updates. The owner's development copy is updated with git, never by this."""
+        import updater
+        note = updater.failed_note()
+        if note:
+            QMessageBox.warning(self, APP_NAME, f"The last update didn't finish: {note}\n\nDownload the full zip from "
+                                f"{RELEASES} and unzip it over this folder (your matches and settings are kept).")
+        if not self.app.SHARED:
+            if force:
+                QMessageBox.information(self, APP_NAME, "This is the development copy: it's updated with git, not "
+                                        "here. Friends' copies get the Update button.")
+            return
+        cur = app_version()
+
+        def got(rel):
+            if not rel:
+                if force:
+                    QMessageBox.information(self, APP_NAME, f"{APP_NAME} {cur} is the newest version.")
+                return
+            if not force and self.app.load_settings().get("update_skip") == rel["version"]:
+                return
+            self._update_offer(rel, cur)
+        run_bg(updater.check, cur, done=got, fail=lambda m: force and QMessageBox.warning(
+            self, APP_NAME, f"Couldn't check for updates (no internet?): {m}"))
+
+    def _update_offer(self, rel, cur):
+        import updater
+        p = rel.get("plan")
+        notes = (rel.get("notes") or "").strip()
+        box = QMessageBox(self)
+        box.setWindowTitle(f"{APP_NAME} update")
+        if p is None:
+            box.setText(f"{APP_NAME} {rel['version']} is out (you have {cur}).\n\nThis one can't update in place: "
+                        f"download the full zip and unzip it over this folder (matches and settings are kept).")
+            go = box.addButton("Open the download page", QMessageBox.AcceptRole)
+        else:
+            big = any(x != "app" for x in p["parts"])
+            what = ("the app" if not big else
+                    "the app plus " + ", ".join({"models": "the AI models", "runtime": "Python and its packages",
+                                                 "ffmpeg": "the video tools"}[x] for x in p["parts"] if x != "app"))
+            box.setText(f"{APP_NAME} {rel['version']} is out (you have {cur}).\n\nUpdate downloads "
+                        f"{updater.nice_size(p['bytes'])} ({what}), then {APP_NAME} closes and opens again by "
+                        f"itself. Your matches and settings are kept.")
+            go = box.addButton("Update now", QMessageBox.AcceptRole)
+        if notes:
+            box.setDetailedText(notes)
+        later = box.addButton("Later", QMessageBox.RejectRole)
+        skip = box.addButton("Skip this version", QMessageBox.DestructiveRole)
+        box.setDefaultButton(go)
+        box.exec()
+        c = box.clickedButton()
+        if c is skip:
+            self.app.save_settings({"update_skip": rel["version"]})
+            return
+        if c is not go:
+            return
+        if p is None:
+            QDesktopServices.openUrl(QUrl(rel.get("html_url") or RELEASES))
+            return
+        jobs = [j for j in self.app.JOBS.snapshot() if j["status"] == "running"]
+        if jobs:
+            QMessageBox.information(self, APP_NAME, "A cut is running. Update when it has finished (or cancel it "
+                                    "on the Jobs tab): the update has to close the app.")
+            return
+        self._update_run(rel)
+
+    def _update_run(self, rel):
+        import updater
+        from PySide6.QtWidgets import QProgressDialog
+        st = {"done": 0, "total": max(rel["plan"]["bytes"], 1), "text": "Downloading", "cancel": False}
+        dlg = QProgressDialog("Downloading the update…", "Cancel", 0, 1000, self)
+        dlg.setWindowTitle(f"{APP_NAME} update")
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.canceled.connect(lambda: st.update(cancel=True))
+        t = QTimer(dlg)
+
+        def show():
+            dlg.setValue(int(1000 * st["done"] / st["total"]))
+            dlg.setLabelText(f"{st['text']}: {updater.nice_size(st['done'])} of {updater.nice_size(st['total'])}")
+        t.timeout.connect(show)
+        t.start(250)
+        dlg.show()
+
+        def prog(d, tot, text):
+            st.update(done=d, total=max(tot, 1), text=text)
+
+        def ok(script):
+            t.stop()
+            dlg.close()
+            QMessageBox.information(self, APP_NAME, f"The update is ready. {APP_NAME} closes now and opens again "
+                                    f"in a few seconds.")
+            updater.launch_swap(script)
+            self.close()
+            QApplication.instance().quit()
+
+        def bad(m):
+            t.stop()
+            dlg.close()
+            if "cancelled" not in m:
+                QMessageBox.warning(self, APP_NAME, f"The update didn't work: {m}\n\nNothing was changed. You can "
+                                    f"also download the full zip from {RELEASES}.")
+        run_bg(updater.prepare, rel, prog, lambda: st["cancel"], done=ok, fail=bad)
 
     def problem_report(self, job=None, share=False):
         """Help > Send a report or share a match: one window, two parts (report.py). "Something went wrong" = a small
@@ -9015,6 +9157,8 @@ def main():
     w = MainWindow(backend)
     w.show()
     QTimer.singleShot(2500, w.speed_check)          # graphics card: offer the matching speed-up download once
+    if backend.SHARED:                              # a friend's copy: quietly look for a newer release (updater.py)
+        QTimer.singleShot(6000, w.update_check)
     # command-line shortcuts (e.g. tennis.ps1 could call: gui.py --review 3268)
     if "--review" in sys.argv:
         i = sys.argv.index("--review")

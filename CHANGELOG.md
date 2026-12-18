@@ -4,6 +4,15 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.18 — Update from inside the app
+
+- **Update without downloading the whole app again.** Bweh checks for a newer version when it starts (Help → Check for updates… any time). Update downloads only what changed, usually a few MB; when Python or an AI model changes it says how big the download is first. Then Bweh closes, swaps in the new files and opens again by itself. Your matches, settings and graphics-card speed-up stay. *Skip this version* stops it asking about that one. Copies from before 2026.12.18 need this one last full download.
+- **The version is easy to find.** It's in the window title, and Help → About Bweh links to the newest release so you can compare.
+
+---
+
+---
+
 ## 2026.12.17 — Fast4, a camera that follows one player, who-won guesses fixed
 
 - **Fixed: no who-won guesses on new matches.** Since 2026.12.15 the guessing step stopped at its very end, so newly cut matches had no suggested winners (the cut itself was fine). Guess winners again (Match setup → Guesses) fills them in for a match cut in the meantime.

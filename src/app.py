@@ -72,6 +72,7 @@ DEFAULTS = {
     "export_dir": "",              # finished videos are also copied here (empty = only output/<id>/)
     "inbox_dir": "",               # folder where raw footage is dropped; the Library offers new recordings in it
     "show_howto": True,            # Library: the "How it works" steps panel is open
+    "update_skip": "",             # "Skip this version" in the update offer (updater.py): that version isn't offered again
     "port": 8765,
     "open_browser": True,
 }
