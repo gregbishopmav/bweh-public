@@ -8464,11 +8464,14 @@ class MainWindow(QMainWindow):
         a = QAction("Licences (docs\\third_party.md)", self)
         a.triggered.connect(lambda: open_path(ROOT / "docs" / "third_party.md"))
         m.addAction(a)
-        a = QAction("Send a &problem report…", self)
+        a = QAction("Report a &problem…", self)
         a.triggered.connect(lambda: self.problem_report())
         m.addAction(a)
         a = QAction("&Share a match to help Bweh learn…", self)
         a.triggered.connect(lambda: self.problem_report(share=True))
+        m.addAction(a)
+        a = QAction("Suggest a &feature…", self)
+        a.triggered.connect(lambda: self.problem_report(tab="idea"))
         m.addAction(a)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -8895,62 +8898,92 @@ class MainWindow(QMainWindow):
                                     f"also download the full zip from {RELEASES}.")
         run_bg(updater.prepare, rel, prog, lambda: st["cancel"], done=ok, fail=bad)
 
-    def problem_report(self, job=None, share=False):
-        """Help > Send a report or share a match: one window, two parts (report.py). "Something went wrong" = a small
-        zip of logs + this PC's setup; "Share a match" = one match's measurements + the user's own marks and cut edits,
-        names taken out, so the cutter and who-won models can learn from it. Then the upload page (a Dropbox file
-        request link carried in the shared copy) and the zip shown in Explorer to drag in."""
+    def problem_report(self, job=None, share=False, tab=None):
+        """Help > Report a problem / Share a match / Suggest a feature: one window, three tabs (report.py; 2026-12-18
+        a friend's idea: a place to ask for features). tab = "report", "share" or "idea" (share=True = "share").
+        Report = a small zip of logs + this PC's setup + what went wrong; Share = one match's measurements + the user's
+        own marks and cut edits, names taken out, so the cutter and who-won models can learn from it; Idea = a short
+        text file. Then the upload page (a Dropbox file request link carried in the shared copy) and the file shown in
+        Explorer to drag in. The person's name (shared_copy.json "report_name") says who it reaches."""
         import report
+        tab = tab or ("share" if share else "report")
+        who = report.name()
         d = QDialog(self)
-        d.setWindowTitle("Send a report or share a match")
+        d.setWindowTitle(f"Send to {who}" if who else "Send a report, a match or an idea")
         lay = QVBoxLayout(d)
-        intro = QLabel("This makes one zip file for whoever shared Bweh with you. Tick what to put in it.")
-        intro.setWordWrap(True)
-        lay.addWidget(intro)
+        head = QLabel(f"Everything you send here reaches {who} directly." if who else
+                      "Everything you send here goes to whoever shared Bweh with you.")
+        head.setWordWrap(True)
+        lay.addWidget(head)
+        tabs = QTabWidget()
+        lay.addWidget(tabs)
 
-        bug = QCheckBox("Something went wrong: send a problem report")
-        bug.setChecked(not share)
-        f = bug.font()
-        f.setBold(True)
-        bug.setFont(f)
-        lay.addWidget(bug)
+        def bold(w):
+            f = w.font()
+            f.setBold(True)
+            w.setFont(f)
+            return w
+
+        def note_box(lay_, label, ph, h):
+            lay_.addWidget(bold(QLabel(label)))
+            t = QPlainTextEdit()
+            t.setPlaceholderText(ph)
+            t.setFixedHeight(h)
+            lay_.addWidget(t)
+            return t
+
+        # 1. Report a problem
+        p = QWidget()
+        pl = QVBoxLayout(p)
+        bug_note = note_box(pl, "What went wrong?", "e.g. I added three videos, it ran for an hour, and the points "
+                            "video was only 30 seconds long", 110)
+        pl.addWidget(QLabel("Bweh adds these so it can be tracked down:"))
         bt = QLabel("\n".join("  •  " + x for x in report.contents()) +
                     "\n  Logs can show folder names on this PC (for example where your videos are).")
         bt.setWordWrap(True)
-        bt.setContentsMargins(22, 0, 0, 6)
-        lay.addWidget(bt)
+        pl.addWidget(bt)
+        pl.addStretch(1)
+        tabs.addTab(p, "Report a problem")
 
-        sh = QCheckBox("Share a match to help Bweh learn")
-        sh.setChecked(share)
-        sh.setFont(f)
-        lay.addWidget(sh)
-        box = QWidget()
-        bl = QVBoxLayout(box)
-        bl.setContentsMargins(22, 0, 0, 6)
+        # 2. Share a match
+        s = QWidget()
+        sl = QVBoxLayout(s)
         why = QLabel("Bweh learns where points start and end, and who won them, from matches someone has checked. "
                      "Your won-by marks and the cuts you fixed teach it most, so pick a match you went through.")
         why.setWordWrap(True)
-        bl.addWidget(why)
+        sl.addWidget(why)
         pick = QComboBox()
         rows = report.shareable()
         for mid, lab in rows:
             pick.addItem(lab, mid)
         if not rows:
             pick.addItem("(no match with your won-by marks or cut edits yet)", None)
-        bl.addWidget(pick)
+        sl.addWidget(pick)
         pic = QCheckBox("Also send one still picture of the court (helps it find court lines; people may be in it)")
-        bl.addWidget(pic)
+        sl.addWidget(pic)
         st = QLabel()
-        st.setMinimumHeight(st.fontMetrics().lineSpacing() * 7)
-        bl.addWidget(st)
-        lay.addWidget(box)
+        st.setMinimumHeight(st.fontMetrics().lineSpacing() * 6)
+        sl.addWidget(st)
+        share_note = note_box(sl, "A note (optional)", "e.g. windy day, I fixed all the cuts", 70)
+        sl.addStretch(1)
+        tabs.addTab(s, "Share a match")
 
-        lay.addWidget(QLabel("A note (optional, but it helps)"))
-        note = QPlainTextEdit()
-        note.setPlaceholderText("e.g. I clicked Download it, it ran for a while, then said the check failed"
-                                "  /  e.g. windy day, I fixed all the cuts")
-        note.setFixedHeight(90)
-        lay.addWidget(note)
+        # 3. Suggest a feature
+        f = QWidget()
+        fl = QVBoxLayout(f)
+        idea = note_box(fl, "What would make Bweh better for you?",
+                        "Tell me what you'd like and how you'd use it. A real example from your matches helps a lot."
+                        "\n\ne.g. Most nights I record two matches back to back. It would be great if Bweh could "
+                        "split them into two matches by itself, so I don't have to trim the video first.", 170)
+        tip = QLabel((f"Your request reaches {who} directly." if who else
+                      "Your request goes to whoever shared Bweh with you.") + " Popular ones get built first.")
+        tip.setWordWrap(True)
+        tip.setEnabled(False)                       # the theme's grey, readable in light and dark
+        fl.addWidget(tip)
+        fl.addStretch(1)
+        tabs.addTab(f, "Suggest a feature")
+        tabs.setCurrentIndex({"report": 0, "share": 1, "idea": 2}.get(tab, 0))
+
         u = report.url()
         br = QHBoxLayout()
         br.addStretch(1)
@@ -8964,28 +8997,32 @@ class MainWindow(QMainWindow):
         lay.addLayout(br)
 
         def upd(*_):
+            i = tabs.currentIndex()
             m = pick.currentData()
-            box.setEnabled(sh.isChecked())
-            bt.setEnabled(bug.isChecked())
             if m:
                 mb = report.match_size(m, pic.isChecked()) / 1e6
                 st.setText("It holds:\n" + "\n".join("  •  " + x for x in report.share_contents(pic.isChecked()) +
                                                        [f"about {max(1, round(mb * 0.6))} MB to upload"]))
             else:
                 st.setText("")
-            ok.setEnabled(bug.isChecked() or (sh.isChecked() and m is not None))
-            ok.setText(("Make the zip and open the upload page" if u else "Make the zip"))
-        for w in (bug, sh, pic):
-            w.toggled.connect(upd)
+            if i == 2:
+                ok.setText("Send the idea")
+                ok.setEnabled(bool(idea.toPlainText().strip()))
+            else:
+                ok.setText("Make the zip and open the upload page" if u else "Make the zip")
+                ok.setEnabled(i == 0 or m is not None)
+        tabs.currentChanged.connect(upd)
+        pic.toggled.connect(upd)
         pick.currentIndexChanged.connect(upd)
+        idea.textChanged.connect(upd)
         upd()
-        d.resize(680, 10)
+        d.resize(680, 520)
         if d.exec() != QDialog.Accepted:
             return
-        text = note.toPlainText().strip()
-        logs, mid, picture = bug.isChecked(), (pick.currentData() if sh.isChecked() else None), pic.isChecked()
+        i = tabs.currentIndex()
 
         def made(z):
+            what = "file" if i == 2 else "zip"
             try:
                 subprocess.Popen(["explorer", "/select,", str(z)])
             except OSError:
@@ -8993,14 +9030,25 @@ class MainWindow(QMainWindow):
             if u:
                 QDesktopServices.openUrl(QUrl(u))
                 QMessageBox.information(self, APP_NAME,
-                                        f"The zip is ready: {Path(z).name}\n\nAn upload page has opened in your "
-                                        "browser and the zip's folder in Explorer. Drag the file onto the upload page, "
-                                        "type your name so it's clear who sent it, and click Upload. No account needed.")
+                                        f"The {what} is ready: {Path(z).name}\n\nAn upload page has opened in your "
+                                        f"browser and the {what}'s folder in Explorer. Drag the file onto the upload "
+                                        "page, type your name so it's clear who sent it, and click Upload. No account "
+                                        "needed.")
             else:
-                QMessageBox.information(self, APP_NAME, f"The zip is ready: {z}\n\nThe folder is open in Explorer: "
-                                        "send the file to whoever shared Bweh with you.")
+                QMessageBox.information(self, APP_NAME, f"The {what} is ready: {z}\n\nThe folder is open in "
+                                        "Explorer: send the file to whoever shared Bweh with you.")
+        if i == 2:
+            try:
+                made(report.make_idea(idea.toPlainText().strip()))
+            except OSError as e:
+                QMessageBox.warning(self, APP_NAME, f"Couldn't save the idea: {e}")
+            return
         self.status_msg("Making the zip…")
-        run_bg(report.make_share, text, job, logs, mid, picture, done=made,
+        if i == 0:
+            args = (bug_note.toPlainText().strip(), job, True, None, False)
+        else:
+            args = (share_note.toPlainText().strip(), job, False, pick.currentData(), pic.isChecked())
+        run_bg(report.make_share, *args, done=made,
                fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Couldn't make the zip: {m}"))
 
     def speed_check(self, force=False):

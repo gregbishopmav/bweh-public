@@ -4,6 +4,17 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.18.3 — Suggest a feature
+
+- **Help → Suggest a feature…** asks for ideas: one box, *What would make Bweh better for you?* It saves a small text file and opens the same upload page as a problem report.
+- **One window, three tabs.** Report a problem, Share a match and Suggest a feature now sit in one window. Each Help menu entry, the **🎾 Feed the Bweh a match** button and the offer after a failed job open it on the right tab.
+- **Problem reports start with "What went wrong?"** so the report says what happened, not only the logs.
+- The window says who your reports reach, when the copy you were given names them.
+
+---
+
+---
+
 ## 2026.12.18.2 — Several files, several matches, several jobs at once
 
 - **Pick several video files for a new match.** New match → **Choose video file(s)…**, then Ctrl+click or Shift+click to pick more than one. Choose **One match** to join them in name order (parts of one recording, no folder needed), or **A separate match for each file**, all with the same settings.

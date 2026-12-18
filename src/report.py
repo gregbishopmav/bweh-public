@@ -34,6 +34,27 @@ def url():
     return ""
 
 
+def name():
+    """Who the reports reach, for "Everything you send here reaches <name> directly": shared_copy.json
+    "report_name" (put in by share_build from local.json), else "" (the window then says "whoever shared Bweh")."""
+    for f in (ROOT / "shared_copy.json", ROOT / "local.json"):
+        try:
+            n = str(json.loads(f.read_text(encoding="utf-8")).get("report_name") or "").strip()
+            if n:
+                return n[:40]
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
+def make_idea(text):
+    """Help > Suggest a feature: a small text file (the idea + the Bweh version) to drag onto the upload page."""
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    p = REPORTS / f"Bweh-idea-{time.strftime('%Y-%m-%d-%H%M%S')}.txt"
+    p.write_text(f"{text}\n\n-- Bweh {app_version()}, {time.strftime('%Y-%m-%d %H:%M')}\n", encoding="utf-8")
+    return p
+
+
 def _tail(p, n=TAIL):
     try:
         with open(p, "rb") as f:
@@ -110,7 +131,7 @@ def make(note="", job=None):
 
 def contents():
     """Plain-words list of what a report holds (shown before it's made)."""
-    return ["what you type below", "the log of the job that went wrong (and the newest other job logs, plus the cut "
+    return ["what you type above", "the log of the job that went wrong (and the newest other job logs, plus the cut "
             "log of that match)",
             "the end of the app's own log", "the job list and your settings",
             "this PC's graphics card, Windows and Bweh version, and the speed-up state",

@@ -582,6 +582,10 @@ def build(dest, make_zip_file=False, release=False):
                          "Fix these lines and make the copy again:\n" + "\n".join(hits[:40])
                          + ("\n..." if len(hits) > 40 else ""))
     print("personal-info check: clean", flush=True)
+    rn = str(loc.get("report_name") or "").strip()     # who reports reach ("reaches <name> directly"): added after
+    if rn:                                              # the check on purpose: the owner's own chosen display name
+        sc["report_name"] = rn[:40]
+        (app_dir / "shared_copy.json").write_text(json.dumps(sc, indent=1), encoding="utf-8")
     zp = dest / f"Bweh-{ver}.zip"
     if make_zip_file:
         say("STEP", "Making the update parts")
