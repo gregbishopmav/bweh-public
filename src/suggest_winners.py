@@ -43,6 +43,14 @@ def train(force=False):
     return m
 
 
+def model_label(m, reader):
+    """The "suggested_by" line. Reads only what every model file has (the 12-14 rebuild had no "videos": the line
+    raised after all the work and no guesses were saved; the safety net calls this with the shipped model)."""
+    return (f"suggest_winners.py (model on {m.get('n', '?')} points"
+            f"{' / %d videos' % len(m['videos']) if m.get('videos') else ''}"
+            f"{' + rally reader' if reader else ''} + hindsight decode)")
+
+
 def main():
     mid = sys.argv[1]
     m = train("--retrain" in sys.argv)
@@ -104,8 +112,7 @@ def main():
         sugg[str(i)] = {"w": int(w), "p": round(max(0.5, pw), 3), "p_near_model": round(pn, 3),
                         "score_before": st.label().split("] ", 1)[-1].rsplit(" srv", 1)[0]}
     res = {"suggested": sugg, "first_server": int(states[0].server) if states else 0,
-           "suggested_by": f"suggest_winners.py (model on {m['n']} points / {len(m['videos'])} videos"
-                           f"{' + rally reader' if pR is not None else ''} + hindsight decode)",
+           "suggested_by": model_label(m, pR is not None),
            "n_points": len(pts), "n_with_ball": n_ball, "n_with_server_end": sum("server_end" in o for o in obs)}
     (out / "suggested_winners.json").write_text(json.dumps(res, indent=1))
     agree = np.mean([(p_near[i] > 0.5) == (int(v["w"]) == states[i].near) for i, v in enumerate(sugg.values())])

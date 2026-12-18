@@ -1912,6 +1912,26 @@ class SetsEditor(QWidget):
         note.setWordWrap(True)
         note.setStyleSheet(th("color:#5a6578"))
         lay.addWidget(note)
+        h2 = QHBoxLayout()
+        h2.addWidget(QLabel("Sets to"))
+        self.games = QComboBox()
+        self.games.addItem("6 games", 6)
+        self.games.addItem("4 games (Fast4: tiebreak at 3-3)", 4)
+        self.games.setToolTip("Fast4: a set is first to 4 games, with a 7-point tiebreak at 3-3")
+        self.games.currentIndexChanged.connect(lambda _: self._changed())
+        h2.addWidget(self.games)
+        h2.addSpacing(16)
+        self.follow = QCheckBox("Camera stays behind one player")
+        self.follow.setToolTip("Tick when the camera was carried round at each change of ends, so the same "
+                               "player (or team) is always nearest the camera")
+        self.follow.toggled.connect(lambda _: self._changed())
+        h2.addWidget(self.follow)
+        h2.addStretch(1)
+        lay.addLayout(h2)
+
+    def extra(self):
+        """{"games": 6 or 4, "camera_follows": bool} as stored in score.json."""
+        return {"games": int(self.games.currentData() or 6), "camera_follows": self.follow.isChecked()}
 
     @staticmethod
     def default(match_tb=True):
@@ -1924,6 +1944,13 @@ class SetsEditor(QWidget):
                          for r in plan]
         else:
             self.rows = self.default(data.get("match_tb", True) is not False)
+        if hasattr(self, "games"):
+            for w in (self.games, self.follow):
+                w.blockSignals(True)
+            self.games.setCurrentIndex(1 if data.get("games") == 4 else 0)
+            self.follow.setChecked(bool(data.get("camera_follows")))
+            for w in (self.games, self.follow):
+                w.blockSignals(False)
         self._build()
 
     def _build(self):
@@ -2005,7 +2032,8 @@ class SetsEditor(QWidget):
 
     def _changed(self):
         self.resetbtn.setVisible(self.plan() is not None)
-        self.on_change(self.plan(), self.match_tb())
+        if hasattr(self, "games"):
+            self.on_change(self.plan(), self.match_tb(), self.extra())
 
 
 # ---------------------------------------------------------------- Upload (step 7)
@@ -3070,7 +3098,7 @@ class NewMatchDialog(QDialog):
         sb = QGroupBox("What was played (normally leave it: best of 3)")
         self.sb = sb
         sbl = QVBoxLayout(sb)
-        self.sets = SetsEditor(lambda plan, tb: None)
+        self.sets = SetsEditor(lambda *a: None)
         self.sets.set_from({})
         sbl.addWidget(self.sets)
         lay.addWidget(sb)
@@ -3182,7 +3210,7 @@ class NewMatchDialog(QDialog):
         self.go.setEnabled(False)
         body = {"input": self.inp.text().strip(), "mid": self.mid, "settings": {},
                 "title": self.title.text().strip(), "kind": self.kind.currentText().strip(),
-                "sets_plan": self.sets.plan(), "match_tb": self.sets.match_tb(),
+                "sets_plan": self.sets.plan(), "match_tb": self.sets.match_tb(), **self.sets.extra(),
                 "roster": self.lineups.names(), "lineups": self.lineups.get(),
                 "title_fixed": not self._auto_title}
 
@@ -7432,9 +7460,15 @@ class ReviewWindow(QMainWindow):
             t += " If you type what you remember, a difference points at the games where the score went wrong."
         self.memnote.setText(th(t + "</span>"))
 
-    def _save_sets(self, plan, match_tb):
+    def _save_sets(self, plan, match_tb, extra=None):
         """Match setup's What was played changed: one undo step."""
+        was = bool(self.m.data.get("camera_follows"))
         with self.m.undo_group("what was played"):
+            for k, v in (extra or {}).items():               # games per set (Fast4), camera stays behind one player
+                if v in (6, False):
+                    self.m.data.pop(k, None)
+                else:
+                    self.m.data[k] = v
             self.mtb.blockSignals(True)
             self.mtb.setChecked(match_tb)
             self.mtb.blockSignals(False)
@@ -7443,6 +7477,9 @@ class ReviewWindow(QMainWindow):
             else:
                 self.m.data.pop("sets_plan", None)
             self.setup()
+        if extra is not None and bool(extra.get("camera_follows")) != was and getattr(self.m, "points", None):
+            self.m.save()
+            self._refind_players()                         # who is near changes on the video too: find the ends again
 
     # ---- undo / redo (review.Match keeps the history on disk: it survives closing the window)
     def _refresh_undo(self):

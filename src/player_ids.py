@@ -490,6 +490,20 @@ def norm_name(x):
     return " ".join(str(x).lower().split())
 
 
+def camera_follows(mid):
+    """Match setup's "Camera stays behind one player" (moved at each change of ends, so the same side is always
+    near): score.json, else the New match window's job. Then the teams never swap ends on the video."""
+    for f in ("score.json", "app_job.json"):
+        try:
+            d = json.loads((ROOT / "output" / str(mid) / f).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        v = d.get("camera_follows", (d.get("opts") or {}).get("camera_follows"))
+        if v is not None:
+            return bool(v)
+    return False
+
+
 def told_lineups(mid):
     """The line-ups the user typed (Match setup / New match "Who played": score.json, else app_job.json "lineups"):
     [{"teams": [[name, name], [name, name]], "sets": [[a, b], ...]}], or []."""
@@ -808,6 +822,10 @@ def run(mid, n=None, sheet=True):
             n = 4
     c = gather(mid, pp, P.find_video(mid), pts)
     D = Data(pp, c, pts, mid)
+    if camera_follows(mid):                     # the camera moves with one player: never a swap of ends on the video
+        D.flip[:] = 1e6
+        D.stay[:] = 0.0
+        print("  camera stays behind one player: no changes of ends", flush=True)
     print(f"{mid}: {len(D.X)} crops in {len(pts)} points ({D.npts} units), {n} players", flush=True)
     parts = find_lineups(D, n) if (LINEUPS and n == 4) else [(0, D.npts)]
     lineups, n_on = None, n

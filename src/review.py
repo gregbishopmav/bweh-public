@@ -1538,12 +1538,18 @@ class Match:
                 k = j
         return k, segs[k]
 
+    def _fmt_extra(self):
+        """Match setup's games per set (6, or 4 = Fast4: tiebreak at 3-3) and "camera stays behind one player"."""
+        g = 4 if self.data.get("games") == 4 else 6
+        return {"games": g, "tb_at": 3 if g == 4 else 0, "fixed_ends": bool(self.data.get("camera_follows"))}
+
     def _seg_fmt(self, seg, multi):
+        x = self._fmt_extra()
         if seg["kind"] in ("tb10", "tb7"):
-            return Fmt(sets_to_win=1, final_set_match_tb=False)
+            return Fmt(sets_to_win=1, final_set_match_tb=False, **x)
         if multi:                                     # partners change: sets go on until the next scoreboard
-            return Fmt(sets_to_win=99, final_set_match_tb=False)
-        return Fmt(final_set_match_tb=self.data.get("match_tb", True), plan=self._sets_plan())
+            return Fmt(sets_to_win=99, final_set_match_tb=False, **x)
+        return Fmt(final_set_match_tb=self.data.get("match_tb", True), plan=self._sets_plan(), **x)
 
     def _sets_plan(self):
         """data["sets_plan"] (Match setup's "What was played": [{kind, start: [a, b], if_needed}]) as Fmt.plan rows;

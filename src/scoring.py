@@ -32,6 +32,8 @@ class Fmt:
     final_set_match_tb: bool = True
     match_tb_to: int = 10
     sets_to_win: int = 2
+    tb_at: int = 0          # set tiebreak at tb_at-all (0 = at games-all: 6-6); Fast4 = games 4, tb_at 3
+    fixed_ends: bool = False  # the camera is moved at changeovers to stay behind one player: near never changes
     # What was played (the user's "What was played" list), or () = best of 3 as above. One row per set:
     # (kind "set" / "tb10" / "tb7", games at the start a, b, only_if_undecided). Rows are all played in order (extra
     # sets after the match is won included), except an only-if-undecided row once a team has won sets_to_win sets.
@@ -93,9 +95,10 @@ def step(st: State, winner: int, fmt=Fmt()):
             # end of a set tiebreak: the set has 13 games (odd) -> players change ends (USTA Coman procedure too)
             change = True
             nxt = State(sets=sets, games=(0, 0), points=(0, 0), tb=0, server=1 - st.tb_first,
-                        near=(1 - st.near) if change else st.near)
+                        near=(1 - st.near) if change and not fmt.fixed_ends else st.near)
             return _after_set(nxt, fmt), change
-        return replace(st, points=tuple(pts), server=server, near=(1 - st.near) if change else st.near), change
+        return replace(st, points=tuple(pts), server=server,
+                       near=(1 - st.near) if change and not fmt.fixed_ends else st.near), change
     # normal game
     a, b = pts[winner], pts[1 - winner]
     no_ad_end = (not fmt.ad) and a == 4
@@ -104,11 +107,12 @@ def step(st: State, winner: int, fmt=Fmt()):
         total = g[0] + g[1]
         set_over = g[winner] >= fmt.games and g[winner] - g[1 - winner] >= 2      # 6-x (x<=4) or 7-5
         change = total % 2 == 1
-        near = (1 - st.near) if change else st.near
+        near = (1 - st.near) if change and not fmt.fixed_ends else st.near
         if set_over:
             nxt = State(sets=st.sets + (tuple(g),), games=(0, 0), points=(0, 0), server=1 - st.server, near=near)
             return _after_set(nxt, fmt), change
-        if g[0] == fmt.games and g[1] == fmt.games:     # 6-6 -> tiebreak; next team in rotation serves first
+        at = fmt.tb_at or fmt.games
+        if g[0] == at and g[1] == at:                   # 6-6 (Fast4 3-3) -> tiebreak; next team in rotation serves first
             return State(sets=st.sets, games=tuple(g), points=(0, 0), tb=fmt.set_tb_to, tb_first=1 - st.server,
                          server=1 - st.server, near=near), change
         return State(sets=st.sets, games=tuple(g), points=(0, 0), server=1 - st.server, near=near), change

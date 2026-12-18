@@ -1161,7 +1161,7 @@ class Jobs:
             title = aj.get("title") if aj.get("title_fixed") and aj.get("title") else (j.get("title") or aj.get("title"))
             aj.update(input=j["input"], title=title, settings=j["settings"],
                       last_job=j["id"], needs_start=needs_start, updated=time.time())
-            for k in ("sets_plan", "match_tb", "roster", "lineups", "title_fixed"):   # from the New match window
+            for k in ("sets_plan", "match_tb", "games", "camera_follows", "roster", "lineups", "title_fixed"):   # from the New match window
                 if k in (j.get("opts") or {}):
                     aj[k] = j["opts"][k]
             if "guess" in res and j.get("start") in (None, 0, 0.0):
@@ -1485,7 +1485,7 @@ def new_match_job(body):
     # the user 2026-12-06: the players' names typed when adding the match (any names, per match: never remembered
     # across matches) -> the Players window offers them to pick from; a name typed by hand is not overwritten by
     # Match setup's automatic name
-    opts = {k: body[k] for k in ("sets_plan", "match_tb", "roster", "lineups", "title_fixed") if k in body}
+    opts = {k: body[k] for k in ("sets_plan", "match_tb", "games", "camera_follows", "roster", "lineups", "title_fixed") if k in body}
     return JOBS.add(inp, mid=mid, start=start, render=not confirm, settings=s, title=title, opts=opts)
 
 
