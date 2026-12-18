@@ -2947,10 +2947,22 @@ class LibraryPage(QWidget):
         # the user 2026-12-06: Cut it should be the same as New match, so who played (and the scores) can go in
         # before the cut; one New match window per new recording, filled in (Cancel skips that one)
         n = 0
-        for k, it in enumerate(list(self.new_items)):
-            dlg = NewMatchDialog(self.win, prefill=it, step=(k + 1, len(self.new_items)))
+        items = list(self.new_items)
+        for k, it in enumerate(items):
+            dlg = NewMatchDialog(self.win, prefill=it, step=(k + 1, len(items)))
             if dlg.exec() == QDialog.Accepted:
                 n += 1
+                if dlg.same is not None and dlg.same.isChecked():     # the rest with the same settings, no more windows
+                    rest = [{"input": x["input"], "mid": x["mid"]} for x in items[k + 1:]]
+
+                    def queued(r, n=n):
+                        self.win.status_msg(f"{n + r['queued']} recording(s) added to Jobs")
+                        self.refresh()
+                        if r["errors"]:
+                            QMessageBox.warning(self, APP_NAME, "Not started:\n" + "\n".join(r["errors"][:10]))
+                    self.win.status_msg(f"Adding {len(rest)} more recording(s) with the same settings…")
+                    run_bg(self.win.app.new_match_jobs_like, dlg.body, rest, done=queued)
+                    return
         if n:
             self.win.status_msg(f"{n} recording(s) added to Jobs")
             self.sig = None
@@ -3064,7 +3076,7 @@ class NewMatchDialog(QDialog):
                                            else " – from the inbox" if prefill else ""))
         self.resize(720, 260)
         lay = QVBoxLayout(self)
-        box = QGroupBox("YouTube link, GoPro chapter folder, or video file")
+        box = QGroupBox("YouTube link, GoPro chapter folder, or video file(s)")
         bl = QVBoxLayout(box)
         self.inp = QLineEdit()
         self.inp.setPlaceholderText("https://www.youtube.com/watch?v=…   or   a folder / video file on this PC")
@@ -3076,7 +3088,8 @@ class NewMatchDialog(QDialog):
         b = QPushButton("📁 Choose folder…")
         b.clicked.connect(self.pick_folder)
         row.addWidget(b)
-        b = QPushButton("🎞 Choose video file…")
+        b = QPushButton("🎞 Choose video file(s)…")
+        b.setToolTip("Ctrl+click or Shift+click in the file window to pick several")
         b.clicked.connect(self.pick_file)
         row.addWidget(b)
         row.addStretch(1)
@@ -3089,6 +3102,21 @@ class NewMatchDialog(QDialog):
         self.recl.setContentsMargins(0, 0, 0, 0)
         self.recg = QButtonGroup(self)
         bl.addWidget(self.recbox)
+        # several files picked (Jon 2026-12-18): one match joined in name order, or one match each, same settings
+        self.files = []
+        self.multi = QWidget()
+        ml = QVBoxLayout(self.multi)
+        ml.setContentsMargins(0, 0, 0, 0)
+        self.m_join = QRadioButton("One match: they're parts of one recording, join them in this order")
+        self.m_each = QRadioButton("A separate match for each file, all with the settings below")
+        self.m_join.setChecked(True)
+        self.m_list = QLabel()
+        self.m_list.setWordWrap(True)
+        self.m_list.setStyleSheet(th("color:#5a6578"))
+        for w_ in (self.m_join, self.m_each, self.m_list):
+            ml.addWidget(w_)
+        self.multi.hide()
+        bl.addWidget(self.multi)
         lay.addWidget(box)
         # the match's name from the start (the user: "that's the match with me and J against S and J"); the teams are
         # added in Match setup once the players are named
@@ -3131,6 +3159,12 @@ class NewMatchDialog(QDialog):
         lay.addWidget(sb)
         lay.addWidget(QLabel(th("<span style='color:#5a6578'>Cut with your default settings (Settings tab). "
                              "Progress shows on the match's card in the Library.</span>")))
+        self.same = None                               # inbox, several new recordings: these settings for all
+        if step and step[1] > step[0]:
+            rest = step[1] - step[0]
+            self.same = QCheckBox(f"Use these settings for the other {rest} new recording{'s' if rest > 1 else ''} "
+                                  f"too (each its own match, named from its own date)")
+            lay.addWidget(self.same)
         self.mid = ""                                  # the picked recording when a folder holds several
         r3 = QHBoxLayout()
         self.go = QPushButton("Start cutting")
@@ -3180,10 +3214,22 @@ class NewMatchDialog(QDialog):
             self.inp.setText(th(str(Path(d))))
 
     def pick_file(self):
-        f, _ = QFileDialog.getOpenFileName(self, "Choose a match video", self._start_dir(),
-                                           "Videos (*.mp4 *.mov *.m4v *.mkv *.webm *.avi *.mts *.ts);;All files (*.*)")
-        if f:
-            self.inp.setText(th(str(Path(f))))
+        fs, _ = QFileDialog.getOpenFileNames(self, "Choose the match video (Ctrl+click: several)", self._start_dir(),
+                                             "Videos (*.mp4 *.mov *.m4v *.mkv *.webm *.avi *.mts *.ts);;All files (*.*)")
+        if len(fs) == 1:
+            self.inp.setText(th(str(Path(fs[0]))))
+        elif fs:
+            fs = sorted(fs, key=lambda f: Path(f).name.lower())
+            try:
+                lst = self.win.app.write_file_list(fs)
+            except OSError as ex:
+                QMessageBox.warning(self, APP_NAME, f"Couldn't note the picked files: {ex}")
+                return
+            self.files = fs
+            names = [Path(f).name for f in fs]
+            self.m_list.setText(th(esc(", ".join(names[:12]) + (f" … ({len(names)} files)" if len(names) > 12 else ""))))
+            self.multi.show()
+            self.inp.setText(th(lst))
 
     def _clear_recs(self):
         for b in self.recg.buttons():
@@ -3195,6 +3241,9 @@ class NewMatchDialog(QDialog):
 
     def inspect(self):
         v = self.inp.text().strip()
+        if not v.lower().endswith(".bwehfiles"):          # typed / picked something else: no longer several files
+            self.files = []
+            self.multi.hide()
         self._clear_recs()
         self.go.setEnabled(False)
         self.info = None
@@ -3241,6 +3290,8 @@ class NewMatchDialog(QDialog):
                 "roster": self.lineups.names(), "lineups": self.lineups.get(),
                 "title_fixed": not self._auto_title}
 
+        self.body = body
+
         def done(j):
             self.win.status_msg("Cutting started. Progress shows on the match's card (details: Jobs tab).")
             self.win.tabs.setCurrentWidget(self.win.lib)
@@ -3250,6 +3301,18 @@ class NewMatchDialog(QDialog):
         def fail(m):
             self.gomsg.setText(th(f"<span style='color:#c4314b'>⚠ {esc(m)}</span>"))
             self.go.setEnabled(True)
+        if len(self.files) > 1 and self.m_each.isChecked():     # one match per file, same settings
+            first = dict(body, input=self.files[0], mid="")
+            items = [{"input": f, "mid": ""} for f in self.files[1:]]
+
+            def each():
+                j = self.win.app.new_match_job(first)
+                r = self.win.app.new_match_jobs_like(first, items)
+                if r["errors"]:
+                    raise ValueError(f"{r['queued'] + 1} started; not started: " + "; ".join(r["errors"][:3]))
+                return j
+            run_bg(each, done=done, fail=fail)
+            return
         run_bg(self.win.app.new_match_job, body, done=done, fail=fail)
 
 
@@ -3286,7 +3349,8 @@ class JobsPage(QWidget):
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("<b style='font-size:14pt'>Jobs</b>"))
         n = QLabel("One heavy job runs at a time; the others wait. A crash (e.g. the graphics card busy) resumes by itself "
-                   "up to 4 times, keeping finished steps. Closing the app stops a running job; it can be resumed here.")
+                   "up to 4 times, keeping finished steps. Closing the app stops a running job; it can be resumed here. "
+                   "Ctrl+click or Shift+click picks several jobs to cancel or remove at once (Ctrl+A: all).")
         n.setWordWrap(True)
         n.setStyleSheet(th("color:#5a6578"))
         lay.addWidget(n)
@@ -3294,7 +3358,7 @@ class JobsPage(QWidget):
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["Status", "Match", "Title", "Step", "Time"])
         self.tree.setRootIsDecorated(False)
-        self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)   # Jon 2026-12-18: cancel / remove several
         self.tree.header().setSectionResizeMode(2, QHeaderView.Stretch)
         self.tree.setColumnWidth(0, 110)
         self.tree.setColumnWidth(1, 120)
@@ -3364,6 +3428,7 @@ class JobsPage(QWidget):
         jobs = app.JOBS.snapshot()[-60:][::-1]
         self.jobs = jobs
         want = getattr(self, "_want", None) or (self.cur or {}).get("id")
+        keep = set() if getattr(self, "_want", None) else {it.data(0, Qt.UserRole) for it in self.tree.selectedItems()}
         self._want = None
         self.tree.blockSignals(True)
         if self.tree.topLevelItemCount() != len(jobs) or any(
@@ -3389,14 +3454,23 @@ class JobsPage(QWidget):
             if j["id"] == want:
                 it.setSelected(True)
                 self.tree.setCurrentItem(it)
+            elif j["id"] in keep:
+                it.setSelected(True)
         if want is None and jobs and not self.tree.selectedItems():
             self.tree.topLevelItem(0).setSelected(True)
         self.tree.blockSignals(False)
         self._sel()
 
+    def _picked(self):
+        """The selected jobs (several with Ctrl / Shift + click)."""
+        ids = {it.data(0, Qt.UserRole) for it in self.tree.selectedItems()}
+        return [j for j in self.jobs if j["id"] in ids]
+
     def _sel(self):
         its = self.tree.selectedItems()
-        jid = its[0].data(0, Qt.UserRole) if its else None
+        cur = self.tree.currentItem()
+        it0 = cur if cur is not None and cur.isSelected() else (its[0] if its else None)
+        jid = it0.data(0, Qt.UserRole) if it0 else None
         j = next((x for x in self.jobs if x["id"] == jid), None)
         self._show_detail(job_view(self.win.app, j) if j else None)
 
@@ -3451,6 +3525,18 @@ class JobsPage(QWidget):
         self.b_review.setVisible(st == "done" and bool(j.get("mid")) and bool(j.get("render")))
         self.b_folder.setVisible((bool(j.get("mid")) or (share and st == "done")) and st != "queued")
         self.b_remove.setVisible(st != "running")
+        self.b_cancel.setText("Cancel")
+        self.b_remove.setText("Remove from list")
+        many = self._picked()
+        if len(many) > 1:                       # several picked: Cancel / Remove act on all that allow it
+            nc = sum(x["status"] in ("running", "queued") for x in many)
+            nr = sum(x["status"] != "running" for x in many)
+            for b in (self.b_retry, self.b_start, self.b_review, self.b_folder):
+                b.setVisible(False)
+            self.b_cancel.setVisible(nc > 0)
+            self.b_cancel.setText(th(f"Cancel {nc} job{'s' if nc != 1 else ''}"))
+            self.b_remove.setVisible(nr > 0)
+            self.b_remove.setText(th(f"Remove {nr} from list"))
         lines = list(j.get("log_tail") or [])
         if j.get("tool_tail"):
             lines += ["--- tool output ---"] + j["tool_tail"]
@@ -3466,14 +3552,26 @@ class JobsPage(QWidget):
         j = self.cur
         if not j:
             return
-        if op == "cancel" and QMessageBox.question(self, APP_NAME, "Cancel this job? Finished steps are kept.") \
-                != QMessageBox.Yes:
+        many = self._picked() if op in ("cancel", "remove") else []
+        if len(many) > 1:
+            ok = {"cancel": ("running", "queued")}.get(op)
+            sel = [x for x in many if (x["status"] in ok if ok else x["status"] != "running")]
+        else:
+            sel = [j]
+        if op == "cancel" and QMessageBox.question(
+                self, APP_NAME, ("Cancel this job?" if len(sel) == 1 else f"Cancel these {len(sel)} jobs?")
+                + " Finished steps are kept.") != QMessageBox.Yes:
             return
         jobs = self.win.app.JOBS
         if op == "cancel":
-            threading.Thread(target=jobs.cancel, args=(j["id"],), daemon=True).start()
+            # queued ones first: cancelling the running one first would let the next queued one start
+            def cancel_all(ids=[x["id"] for x in sorted(sel, key=lambda x: x["status"] == "running")]):
+                for i in ids:
+                    jobs.cancel(i)
+            threading.Thread(target=cancel_all, daemon=True).start()
         else:
-            {"retry": jobs.requeue, "remove": jobs.remove}[op](j["id"])
+            for x in sel:
+                {"retry": jobs.requeue, "remove": jobs.remove}[op](x["id"])
         QTimer.singleShot(300, self.refresh)
 
 

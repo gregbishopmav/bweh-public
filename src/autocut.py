@@ -286,6 +286,8 @@ def main():
     env = dict(os.environ, MATCH=mid, FOOTAGE_DIR=str(src["folder"]))
     if src["file"]:
         env.update(SOURCE_FILE=str(src["file"]), SOURCE_LINK="1" if src["kind"] == "url" else "0")
+    if src.get("list"):
+        env["SOURCE_LIST"] = str(src["list"])
     work, outdir = ROOT / "work" / mid, ROOT / "output" / mid
     if os.environ.get("AUTOCUT_OUT_ROOT"):     # A/B runs: write points_<tag>.csv / logs to a scratch folder, not output/<id>
         outdir = Path(os.environ["AUTOCUT_OUT_ROOT"]) / mid
@@ -629,6 +631,10 @@ def ensure_stitched(a, src, env, stitched, work):
     if src["kind"] == "url" and not Path(src["file"]).exists():
         src["file"] = Path(fetch(src["url"], a.allow_playlist, a.max_height)["file"])
         env["SOURCE_FILE"] = str(src["file"])
+    missing = [f for f in src.get("files") or [] if not Path(f).exists()]
+    if missing:
+        sys.exit(f"ERROR: {len(missing)} of this match's video files aren't there any more (e.g. {missing[0]}), and "
+                 f"the app's own joined copy was deleted after the last cut. Put them back and cut again.")
     if src.get("file") and not Path(src["file"]).exists():
         sys.exit(f"ERROR: The original video {src['file']} isn't there any more, and the app's own copy was deleted after "
                  f"the last cut. Put the video back (same name and folder) and cut again.")
@@ -699,6 +705,14 @@ def resolve_input(a):
         return {"kind": "url", "input": raw, "url": info.get("webpage_url") or raw, "mid": a.id or info["match_id"],
                 "folder": f.parent, "file": f, "title": info.get("title"), "info": info}
     p = Path(raw).resolve()   # subprocesses run in src/, so relative paths must not leak through
+    if p.is_file() and p.suffix.lower() == LIST_EXT:     # several video files joined into one match (in this order)
+        files = read_file_list(p)
+        if not files:
+            raise FetchError(f"{p.name}: none of the video files it lists are there any more")
+        mid = a.id or file_match_id(p)
+        return {"kind": "files", "input": raw, "mid": mid, "folder": files[0].parent, "file": None,
+                "files": [str(f) for f in files], "list": str(p),
+                "title": f"{len(files)} videos: {files[0].name} to {files[-1].name}"}
     if p.is_file():
         if p.suffix.lower() not in VIDEO_EXT:
             raise FetchError(f"{p} does not look like a video file ({', '.join(sorted(VIDEO_EXT))})")
@@ -723,6 +737,17 @@ def resolve_input(a):
 
 
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mts", ".ts"}
+LIST_EXT = ".bwehfiles"     # New match with several video files picked: one path per line, joined in that order
+
+
+def read_file_list(p):
+    """The video files a .bwehfiles list names (those that exist), in order."""
+    out = []
+    for ln in Path(p).read_text(encoding="utf-8").splitlines():
+        f = Path(ln.strip().strip('"'))
+        if ln.strip() and f.is_file():
+            out.append(f)
+    return out
 
 
 def file_match_id(p):

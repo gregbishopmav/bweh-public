@@ -4,6 +4,16 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.18.2 — Several files, several matches, several jobs at once
+
+- **Pick several video files for a new match.** New match → **Choose video file(s)…**, then Ctrl+click or Shift+click to pick more than one. Choose **One match** to join them in name order (parts of one recording, no folder needed), or **A separate match for each file**, all with the same settings.
+- **One setup for a pile of inbox recordings.** With several new recordings, **Cut them** asks once: tick **Use these settings for the other recordings too** and the rest start with the same settings, each its own match named from its own date.
+- **Cancel or remove several jobs at once.** On the Jobs tab, Ctrl+click or Shift+click (Ctrl+A: all), then **Cancel N jobs** or **Remove N from list**.
+
+---
+
+---
+
 ## 2026.12.18.1 — Fixes from the first outside problem reports
 
 - **Fixed: cutting a match again could fail four times in a row.** With *Delete the downloaded video after cutting* on, a second cut of the same video stopped with "no stitched video". Bweh now makes its copy of the video again from your original. If the original has moved, it says so once instead of retrying.

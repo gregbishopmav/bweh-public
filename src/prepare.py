@@ -64,8 +64,18 @@ def single_file(src, stitched, link):
 def main():
     stitched = WORK / f"match_{MATCH_ID}.mp4"
     source_file = os.environ.get("SOURCE_FILE")
+    source_list = os.environ.get("SOURCE_LIST")
     if stitched.exists():
         pass
+    elif source_list:                    # several video files picked in New match: joined in the listed order
+        from autocut import read_file_list
+        files = read_file_list(source_list)
+        assert files, f"no video files in {source_list}"
+        lst = WORK / f"concat_{MATCH_ID}.txt"
+        lst.write_text("".join(f"file '{p.as_posix()}'\n" for p in files), encoding="utf-8")
+        print(f"{len(files)} video files -> {stitched.name}", flush=True)
+        ff_to(stitched, "-f", "concat", "-safe", "0", "-i", lst, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+              "-movflags", "+faststart")
     elif source_file:
         single_file(source_file, stitched, os.environ.get("SOURCE_LINK") == "1")
     else:

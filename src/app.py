@@ -217,6 +217,12 @@ def recording_date(inp, mid=None):
         p = Path(str(inp or "").strip().strip('"'))
         if not str(inp or "").strip() or not p.exists():
             return ""
+        if p.suffix.lower() == ".bwehfiles":                  # several files joined: the first one's date
+            from autocut import read_file_list
+            fs = read_file_list(p)
+            if not fs:
+                return ""
+            p = fs[0]
         if p.is_dir():
             fs = sorted(p.glob(f"G[HXL]??{mid}.MP4" if mid else "G[HXL]????*.MP4")) or sorted(p.glob("*.MP4"))
             if not fs:
@@ -713,6 +719,14 @@ def inspect_input(raw):
     from autocut import FetchError, resolve_input, VIDEO_EXT
     from fetch_url import is_url
     res = {"ok": True, "input": raw}
+    if raw.lower().endswith(".bwehfiles") and Path(raw).is_file():
+        from autocut import read_file_list, file_match_id
+        fs = read_file_list(raw)
+        if not fs:
+            return {"ok": False, "message": "None of the picked video files are there any more."}
+        gb = sum(f.stat().st_size for f in fs) / 1e9
+        return dict(res, kind="files", mid=file_match_id(Path(raw)), files=[str(f) for f in fs],
+                    message=f"{len(fs)} video files, {gb:.1f} GB (never modified).")
     if is_url(raw):
         # a playlist link (no single video in it) can't be cut (the user 2026-12-04 pasted one: the job failed)
         if re.search(r"[?&]list=", raw) and not re.search(r"[?&]v=|youtu\.be/|/shorts/|/live/", raw):
@@ -1486,6 +1500,38 @@ def progress_tip(p):
 
 
 JOBS: Jobs = None
+
+
+LISTS = APPDIR / "file_lists"
+
+
+def write_file_list(files):
+    """Several video files picked in New match, to be joined into one match: a .bwehfiles list (autocut input).
+    Named after the first file, so the match id reads e.g. IMG_5392_and_3_more."""
+    from autocut import file_match_id
+    fs = [str(Path(f).resolve()) for f in files]
+    LISTS.mkdir(parents=True, exist_ok=True)
+    p = LISTS / f"{file_match_id(Path(fs[0]))}_and_{len(fs) - 1}_more.bwehfiles"
+    p.write_text("\n".join(fs) + "\n", encoding="utf-8")
+    return str(p)
+
+
+def new_match_jobs_like(body, items):
+    """The same New match settings for more recordings (Jon 2026-12-18: inbox clips, several files as separate
+    matches): each item {"input", "mid"} its own match, named from its own date unless the name was typed."""
+    from review import suggest_title
+    jobs, errs = [], []
+    for k, it in enumerate(items, 2):
+        b = dict(body, input=it["input"], mid=it.get("mid") or "")
+        if body.get("title_fixed") and body.get("title"):
+            b["title"] = f"{body['title']} ({k})"
+        else:
+            b["title"] = suggest_title(body.get("kind") or "", (), recording_date(it["input"], it.get("mid")))
+        try:
+            jobs.append(new_match_job(b))
+        except Exception as ex:  # noqa: BLE001
+            errs.append(f"{Path(str(it['input'])).name}: {ex}")
+    return {"queued": len(jobs), "errors": errs}
 
 
 def new_match_job(body):
