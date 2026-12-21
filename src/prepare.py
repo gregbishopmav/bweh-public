@@ -94,8 +94,20 @@ def main():
     if EDIT_FILE is not None and not EDIT_PROXY.exists():
         ff("-i", EDIT_FILE, "-map", "0:v:0", "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", 26, "-an", EDIT_PROXY)
     if not RAW_PROXY.exists():
-        ff_to(RAW_PROXY, *gpu.hw(), "-i", stitched, "-map", "0:v:0", "-vf", vf, "-c:v", "libx264",
-              "-preset", "veryfast", "-crf", 26, "-an")
+        enc = ["-map", "0:v:0", "-c:v", "libx264", "-preset", "veryfast", "-crf", 26, "-an"]
+        done = False
+        if gpu.hw() == ["-hwaccel", "cuda"] and os.environ.get("BWEH_PROXY_ONCARD") != "0":
+            # Drop 3 of every 4 frames while they are still on the NVIDIA card, then copy only the kept ones back
+            # (2026-12-19, 3272: byte-identical frames, 35% faster). A video the card can't decode makes this fail:
+            # then the usual way below.
+            try:
+                ff_to(RAW_PROXY, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", stitched,
+                      "-vf", f"fps={PROXY_FPS:g},hwdownload,format=nv12|p010le,scale=640:360", *enc)
+                done = True
+            except subprocess.CalledProcessError:
+                print("proxy: card-side frame dropping failed, using the usual way", flush=True)
+        if not done:
+            ff_to(RAW_PROXY, *gpu.hw(), "-i", stitched, "-vf", vf, *enc)
     print("prepared", flush=True)
 
 

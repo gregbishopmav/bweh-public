@@ -6,10 +6,10 @@ Two methods (default from env COURT_METHOD, else classic):
 - classic (ours, no third-party weights): court_classic.py. White-line mask from the median of N frames,
   Hough lines, a search over court-model assignments scored by line-pixel overlap, then a least-squares refinement
   that also fits one radial lens-distortion number k1 (needed for the 2019 fence GoPro). Finds singles sidelines.
-- rallyclip: RallyClip's court_lines.onnx. NO LICENCE: development scaffolding only, must not ship
+- rallyclip: RallyClip's court_lines.onnx. Main PC only, not shipped (AGPL-3.0 since 2026-11-15; classic is enough)
   (DESIGN.md, docs/licensing.md). Kept for comparison (court_eval.py).
 
-rallyclip details: the ONNX model (work/thirdparty/artifacts/rallyclip_v0.8.0/court_lines.onnx; no licence yet: private use only)
+rallyclip details: the ONNX model (work/thirdparty/artifacts/rallyclip_v0.8.0/court_lines.onnx; AGPL-3.0 since 2026-11-15; kept out of shared copies)
 predicts 5 line heat maps (near baseline, far baseline, left/right doubles sideline, net) at 128x72. We
 average the maps over N frames spread over the recording (players hide different bits in each), fit each
 line with RANSAC, intersect them into 6 points and fit a homography court metres -> image pixels.
@@ -66,7 +66,7 @@ METHOD = os.environ.get("COURT_METHOD", "classic")
 
 
 def detect(video, n=9, method=None):
-    """-> (court.json dict, last frame). method: classic (ours) | rallyclip (unlicensed scaffolding).
+    """-> (court.json dict, last frame). method: classic (ours) | rallyclip (main PC only).
     No method given and no COURT_METHOD env: the verified chooser (detect_verified), unless BWEH_COURT_CHOOSER=0."""
     if method is None and _use_chooser():
         return detect_verified(video, n)
@@ -423,7 +423,7 @@ def line_support(c, mask, tol=3.0):
 
 
 def detect_rallyclip(video, n=9):
-    from court_rallyclip import rallyclip_frames      # developer-only module (unlicensed model): never shipped
+    from court_rallyclip import rallyclip_frames      # developer-only module: not shipped
     return rallyclip_frames([img for _, img in _frames(video, n)])
 
 

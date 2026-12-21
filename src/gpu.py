@@ -14,9 +14,12 @@
                      PyTorch can't use the card itself. BWEH_DML=0 switches it off.
     gpu.yolo_model() the YOLO model to use: its DirectX copy (packs\\directx\\models\\<name>.onnx) with dml(), else the .pt.
     gpu.ort_session() an ONNX Runtime session on the card (DirectML first, the processor as a fallback).
+    gpu.boost_model() the YOLO model through the active speed boost (boosts.py: OpenVINO, ONNX Runtime, half-precision
+                     DirectX, TensorRT for RTX, Windows ML), guarded: any error = the standard model, boost off.
     gpu.describe()   one line for the log / Settings > About.
 """
 import os
+os.environ["YOLO_AUTOINSTALL"] = "false"     # never let ultralytics pip-install into the app (it tries for .onnx on CUDA)
 import shutil
 import subprocess
 
@@ -200,7 +203,8 @@ def _patch_ort():
     if _PATCHED:
         return
     import onnxruntime as ort
-    real = ort.InferenceSession
+    real = getattr(ort, "_bweh_real_session", ort.InferenceSession)
+    ort._bweh_real_session = real
 
     def session(path, sess_options=None, providers=None, **k):
         so = sess_options or ort.SessionOptions()
@@ -215,8 +219,130 @@ def yolo_model(path, task=None):
     """YOLO(path), or its DirectX copy with the DirectX pack on (same answers: within 0.3 px on 3272)."""
     from ultralytics import YOLO
     stem = os.path.splitext(os.path.basename(str(path)))[0]
+    import trt_yolo
+    try:
+        if trt_yolo.wants(stem):                 # TensorRT (BWEH_TRT=<engine folder>, or the "tensorrt" boost)
+            return trt_yolo.TrtYolo(path, stem)
+    except Exception as ex:  # noqa: BLE001       (an engine that won't load: the standard model)
+        if not os.environ.get("BWEH_TRT"):
+            import boosts
+            boosts.fail("tensorrt", ex)
+    b = boost_model(path, stem, task)
+    if b is not None:
+        return b
     o = onnx_of(stem)
     if o:
         _patch_ort()
         return YOLO(o, task=task or ("pose" if "pose" in stem else "detect"))
     return YOLO(str(path))
+
+
+# ---------------------------------------------------------------- speed boosts (boosts.py)
+class _Guarded:
+    """A boosted YOLO model: on any error the boost is switched off (boosts.fail) and this match carries on with the
+    standard model."""
+    def __init__(self, bid, model, path, task):
+        self.bid, self.m, self.path, self.task, self.std = bid, model, path, task, None
+
+    def predict(self, *a, **k):
+        if self.std is None:
+            try:
+                return self.m.predict(*a, **k)
+            except Exception as ex:  # noqa: BLE001
+                import boosts
+                boosts.fail(self.bid, ex)
+                self.std = yolo_model(self.path, self.task)
+        return self.std.predict(*a, **k)
+
+    def __getattr__(self, name):
+        return getattr(self.std or self.m, name)
+
+
+def _ep_options(so, bid, folder):
+    """ONNX Runtime plugin engines (TensorRT for RTX, Windows ML): register them and put the best device first."""
+    import glob
+    import onnxruntime as ort
+    if bid == "winml":                          # Windows ML: the card maker's engines Windows already fetched
+        try:                                    # (boosts.setup asked Windows for them; a cut never waits on one)
+            import windowsml
+            cat = windowsml.EpCatalog()
+            for ep in cat.find_all_providers():
+                try:
+                    if int(ep.ready_state) == int(windowsml.EpReadyState.Ready) and ep.library_path:
+                        ort.register_execution_provider_library(ep.name, ep.library_path)
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        for dll in glob.glob(os.path.join(folder, "**", "*nv_tensorrt_rtx*.dll"), recursive=True):
+            try:
+                ort.register_execution_provider_library("NvTensorRTRTXExecutionProvider", dll)
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    prefer = (["NvTensorRTRTXExecutionProvider"] if bid == "trt_rtx" else
+              ["MIGraphXExecutionProvider", "OpenVINOExecutionProvider", "VitisAIExecutionProvider",
+               "NvTensorRTRTXExecutionProvider", "QNNExecutionProvider"])
+    devs = [d for d in ort.get_ep_devices() if d.ep_name in prefer]
+    devs.sort(key=lambda d: prefer.index(d.ep_name))
+    if not devs:
+        raise RuntimeError("no " + ("TensorRT for RTX" if bid == "trt_rtx" else "card maker's") + " engine found")
+    opts = {}
+    if devs[0].ep_name == "NvTensorRTRTXExecutionProvider":     # size range for our variable-size images
+        opts = {"nv_profile_min_shapes": "images:1x3x320x320", "nv_profile_opt_shapes": "images:8x3x736x1280",
+                "nv_profile_max_shapes": "images:16x3x1088x2560"}
+    so.add_provider_for_devices([devs[0]], opts)
+    return devs[0].ep_name
+
+
+_EP_PATCHED = None
+
+
+def _patch_ort_boost(bid, folder):
+    global _EP_PATCHED
+    if _EP_PATCHED == bid:
+        return
+    import onnxruntime as ort
+    real = getattr(ort, "_bweh_real_session", ort.InferenceSession)
+    ort._bweh_real_session = real
+
+    def session(path, sess_options=None, providers=None, **k):
+        so = sess_options or ort.SessionOptions()
+        so.log_severity_level = 3
+        if bid == "ort_cpu":
+            return real(path, so, providers=["CPUExecutionProvider"], **k)
+        _ep_options(so, bid, folder)
+        return real(path, so, **k)
+    ort.InferenceSession = session
+    _EP_PATCHED = bid
+
+
+def boost_model(path, stem, task=None):
+    """The YOLO model through the active speed boost, or None (no boost on, or this model isn't converted)."""
+    try:
+        import boosts
+        bid = boosts.active()
+    except Exception:  # noqa: BLE001
+        return None
+    if bid not in ("openvino",) + tuple(getattr(boosts, "ONNX_BOOSTS", ())):
+        return None
+    from ultralytics import YOLO
+    d = boosts.folder(bid) / "models"
+    task = task or ("pose" if "pose" in stem else "detect")
+    try:
+        if bid == "openvino":
+            p = d / f"{stem}_openvino_model"
+            if not p.is_dir():
+                return None
+            m = YOLO(str(p), task=task)
+        else:
+            p = d / f"{stem}.onnx"
+            if not p.is_file():
+                return None
+            _patch_ort_boost(bid, str(boosts.folder(bid)))
+            m = YOLO(str(p), task=task)
+    except Exception as ex:  # noqa: BLE001
+        boosts.fail(bid, ex)
+        return None
+    return _Guarded(bid, m, path, task)

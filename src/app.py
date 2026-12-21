@@ -877,7 +877,8 @@ class Jobs:
         while True:
             nxt = None
             with self.lock:
-                nxt = next((j for j in self.jobs if j["status"] == "queued"), None)
+                q = [j for j in self.jobs if j["status"] == "queued"]   # speed-boost setups wait for other jobs
+                nxt = next((j for j in q if j.get("task") != "boost"), q[0] if q else None)
             if nxt is None:
                 if awake:
                     AWAKE.release()
@@ -900,6 +901,8 @@ class Jobs:
             return [sys.executable, "-u", "deep_analysis.py", j["mid"]]
         if j.get("task") == "speedpack":                  # graphics-card PyTorch for this PC (speed_pack.py)
             return [sys.executable, "-u", "speed_pack.py", "install", j["input"]]
+        if j.get("task") == "boost":                      # a speed boost: download, set up, self-test (boosts.py)
+            return [sys.executable, "-u", "boosts.py", "try", j["input"]]
         if j.get("task") == "share":                      # a copy of the app to give away (share_build.py)
             o = j.get("opts") or {}
             return ([sys.executable, "-u", "share_build.py", j["input"]] + (["--zip"] if o.get("zip") else [])
@@ -962,8 +965,9 @@ class Jobs:
                     self._parse(j, buf.decode("utf-8", "replace"), st)
                 rc = p.wait()
                 self.proc = None
-                if rc == 0 or j.get("cancel") or j.get("fatal") or j.get("task") in ("share", "speedpack"):
+                if rc == 0 or j.get("cancel") or j.get("fatal") or j.get("task") in ("share", "speedpack", "boost"):
                     break
+                env = _boost_fallback(j, env, attempt, rc, log)
                 if st["tb"]:
                     j["error"] = st["tb"][-1]
                 if attempt < MAX_TRIES:
@@ -1178,6 +1182,12 @@ class Jobs:
             self.update(j, status="done", step="Speed-up installed: restart Bweh to use it",
                         detail=r.get("check") or "", ended=time.time())
             return
+        if j.get("task") == "boost":
+            r = j.get("result") or {}
+            self.update(j, status="done", step="Speed boost works: used from the next cut on",
+                        detail=(f"checked on match {r.get('match')}, about {r.get('speed', 0):.1f}x on the AI models"
+                                if r.get("match") else ""), ended=time.time())
+            return
         if j.get("task") == "share":
             r = j.get("result") or {}
             self.update(j, status="done", step="Copy ready" + (" (folder + zip)" if r.get("zip") else ""),
@@ -1190,6 +1200,11 @@ class Jobs:
             return
         mid = j.get("mid")
         res = j.get("result") or {}
+        try:
+            import boosts
+            boosts.count_cut()                  # TensorRT's long setup is offered from the second cut on
+        except Exception:  # noqa: BLE001
+            pass
         d = OUT / mid if mid else None
         needs_start = not j["render"] and j["settings"].get("confirm_start", True)
         if d and d.exists():
@@ -1597,6 +1612,40 @@ def share_job(dest, make_zip=False, release=False):
             raise ValueError("A copy is already being made (see the Jobs tab).")
     return JOBS.add(dest, render=False, title=f"Copy to share → {Path(dest) / 'Bweh'}", task="share",
                     opts={"zip": bool(make_zip), "release": bool(release)})
+
+
+def _boost_fallback(j, env, attempt, rc, log):
+    """A cut crashed. With a speed boost on (boosts.py), it is switched off and the match resumes on the standard
+    backend. A speed pack (the card itself) gets a second chance (the DirectX pack crashed once on 2026-12-19 and the
+    re-run went through); after a second crash the rest of this match runs on the processor and the pack is off."""
+    if j.get("task"):
+        return env
+    try:
+        import boosts
+        import speed_pack
+        bid = boosts.active()
+        if bid and env.get("BWEH_BOOST") != "none":
+            boosts.fail(bid, f"the cut stopped (code {rc})")
+            log.write(f"speed boost {bid} switched off after the crash; resuming without it\n")
+            return dict(env, BWEH_BOOST="none", BWEH_TRT="none")
+        pk = speed_pack.active()
+        if pk and attempt >= 2 and env.get("BWEH_PACK") != "none":
+            speed_pack.off()
+            boosts.set_status(pk, status="off", note=f"switched off after two crashes during a cut (code {rc})")
+            log.write(f"speed pack {pk} switched off after two crashes; resuming on the processor\n")
+            return dict(env, BWEH_PACK="none", BWEH_BOOST="none", BWEH_TRT="none", BWEH_CUDA="0", BWEH_TGPU="0")
+    except Exception as ex:  # noqa: BLE001
+        log.write(f"(speed boost fallback: {ex!r})\n")
+    return env
+
+
+def boost_job(bid):
+    """Queue a speed boost's download + setup + self-test (boosts.py try ID). It waits for other jobs."""
+    for j in JOBS.snapshot():
+        if j.get("task") == "boost" and j["status"] in ("queued", "running"):
+            raise ValueError("A speed boost is already being set up (see the Jobs tab).")
+    import boosts
+    return JOBS.add(bid, render=False, title=f"Speed boost: {boosts.BY_ID[bid]['title']}", task="boost")
 
 
 def speedpack_job(kind):

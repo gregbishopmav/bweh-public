@@ -12,6 +12,7 @@ For camera B (--cam B) the clips of the main camera are mapped with cam2.to_b.
 """
 import argparse
 import csv
+import os
 import subprocess
 import sys
 import time
@@ -124,10 +125,37 @@ def blobs_of(hm, thr, sx, sy, k=K):
     return out
 
 
+def _peaks_np(hm, thr, sx, sy, k=K):
+    """peaks_of for a heat map on the processor (DirectX pack, processor only), with numpy + OpenCV: the same
+    answers as the torch version, ~20 ms a frame faster there (2026-12-19: torch's small ops on the processor cost
+    ~22 ms a frame, as much as 3x the DirectX ball model itself). hm: float32 numpy (H, W)."""
+    out = np.full((k, 4), np.nan)
+    mx = cv2.dilate(hm, np.ones((7, 7), np.uint8))      # = max_pool2d(7, 1, 3): the border counts as -inf in both
+    ys, xs = np.nonzero((hm == mx) & (hm > thr))
+    if not len(ys):
+        return out
+    v = hm[ys, xs]
+    o = np.argsort(-v, kind="stable")[:k]
+    ys, xs, v = ys[o], xs[o], v[o]
+    pad = np.pad(hm, 2)
+    oy, ox = np.meshgrid(np.arange(5), np.arange(5), indexing="ij")
+    P = pad[ys[:, None, None] + oy, xs[:, None, None] + ox]                     # (m, 5, 5)
+    w = P * (P > thr * 0.5)
+    ws = np.maximum(w.sum((1, 2)), 1e-6)
+    cx = xs + (w * (ox - 2)).sum((1, 2)) / ws
+    cy = ys + (w * (oy - 2)).sum((1, 2)) / ws
+    area = (P > thr).sum((1, 2))
+    out[: len(v)] = np.stack([(cx + 0.5) * sx - 0.5, (cy + 0.5) * sy - 0.5, area, v], 1)
+    return out
+
+
 def peaks_of(hm, thr, sx, sy, k=K):
     """GPU version: local maxima (7x7) above thr, top k by value; centre = heat-weighted mean of the 5x5 around the
-    peak; 'area' = number of pixels > thr in that 5x5 (a size hint). hm: torch (H, W) on the GPU."""
+    peak; 'area' = number of pixels > thr in that 5x5 (a size hint). hm: torch (H, W) on the GPU (on the processor
+    it hands over to _peaks_np, the same answers faster)."""
     import torch.nn.functional as Fn
+    if hm.device.type == "cpu" and os.environ.get("BWEH_PEAKS_TORCH") != "1":
+        return _peaks_np(hm.numpy(), thr, sx, sy, k)
     out = np.full((k, 4), np.nan)
     h = hm[None, None]
     mx = Fn.max_pool2d(h, 7, 1, 3)

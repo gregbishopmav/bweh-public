@@ -3340,6 +3340,148 @@ def job_view(app, j):
     return j
 
 
+def _mins(m):
+    m = int(round(m))
+    return f"{m} min" if m < 90 else f"{m / 60:.1f} h".replace(".0 h", " h")
+
+
+class BoostsDialog(QDialog):
+    """Explore speed boosts (boosts.py): only what fits this PC; estimated time for a 90-minute match now vs with the
+    boost (measured after a try), the one-time setup (long ones flagged), status, Tested by Bweh / Experimental."""
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Speed boosts")
+        self.resize(760, 640)
+        lay = QVBoxLayout(self)
+        self.head = QLabel("Looking at this PC…")
+        self.head.setWordWrap(True)
+        lay.addWidget(self.head)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.box = QWidget()
+        self.rows = QVBoxLayout(self.box)
+        self.rows.addStretch(1)
+        sc.setWidget(self.box)
+        lay.addWidget(sc, 1)
+        foot = QLabel(th("<span style='color:#5a6578'>Every boost is optional. Try it downloads it, sets it up and "
+                         "checks it on a short piece of one of your matches: it must find the same people as the "
+                         "standard way, or it stays off. If a boost ever fails during a cut, that match finishes "
+                         "without it and the boost switches itself off. <b>Tested by Bweh</b> = it passed a cutting "
+                         "test on real matches; <b>Experimental</b> = it passed only its own check.</span>"))
+        foot.setWordWrap(True)
+        lay.addWidget(foot)
+        r = QHBoxLayout()
+        r.addStretch(1)
+        b = QPushButton("Close")
+        b.clicked.connect(self.accept)
+        r.addWidget(b)
+        lay.addLayout(r)
+        self.refresh()
+
+    def refresh(self):
+        def look():
+            import boosts
+            return boosts.listing()
+        run_bg(look, done=self._show, fail=lambda m: self.head.setText(f"Couldn't look at this PC: {esc(m)}"))
+
+    def _show(self, d):
+        while self.rows.count() > 1:
+            w = self.rows.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+        p = d["pc"]
+        card = p.get("card") or "no graphics card Bweh can use"
+        self.head.setText(th(f"<b style='font-size:13pt'>Speed boosts for this PC</b><br>"
+                             f"<span style='color:#5a6578'>{esc(card)} · {esc(p.get('cpu') or 'processor')}. Right "
+                             f"now the AI models run on {esc(d['now_title'])}. Times are for cutting a 90-minute "
+                             f"match.</span>"))
+        if not d["boosts"]:
+            self.rows.insertWidget(0, QLabel("No speed boost fits this PC yet."))
+        for i, b in enumerate(d["boosts"]):
+            self.rows.insertWidget(i, self._card(b))
+
+    def _card(self, b):
+        f = QFrame()
+        f.setFrameShape(QFrame.StyledPanel)
+        f.setStyleSheet(th("QFrame{border:1px solid #dfe4ea;border-radius:6px;background:#fafbfc}"
+                           "QLabel{border:none;background:transparent}"))
+        g = QVBoxLayout(f)
+        badge = ("<span style='color:#1f8f5a'>✔ Tested by Bweh</span>" if b["tested"]
+                 else "<span style='color:#b36b00'>Experimental</span>")
+        st = {"working": ("#1f8f5a", "Working" + (" · results checked" if b.get("checked") or b["tested"] else "")),
+              "testing": ("#1f6fd1", "Testing…"), "installed": ("#1f6fd1", "Downloaded, not checked yet"),
+              "off": ("#c4314b", "Didn't work here (off)" if "switched off by you" not in b["note"] else "Off"),
+              }.get(b["status"], ("#5a6578", "Not installed"))
+        if b["status"] == "working" and not b["active"]:
+            st = ("#5a6578", "Works, switched off")
+        t = QLabel(th(f"<b style='font-size:11pt'>{esc(b['title'])}</b> &nbsp; {badge} &nbsp; "
+                      f"<span style='color:{st[0]}'>● {esc(st[1])}</span>"))
+        t.setWordWrap(True)
+        g.addWidget(t)
+        w = QLabel(th(f"<span style='color:#3c4656'>{esc(b['what'])}</span>"))
+        w.setWordWrap(True)
+        g.addWidget(w)
+        est = "measured on your PC" if b["measured"] else ("rough guess" if b["guess"] else "from Bweh's tests")
+        same = b["active"] and b.get("pack")
+        tm = (f"Now: <b>{_mins(b['now_min'])}</b>" if same else
+              f"Now: <b>{_mins(b['now_min'])}</b> &nbsp;→&nbsp; with it: <b>{_mins(b['with_min'])}</b>")
+        g.addWidget(QLabel(th(f"{tm} <span style='color:#5a6578'>({est})</span>")))
+        su = QLabel(th(f"One-time setup: {esc(b['setup'])}" + (
+            "<br><b style='color:#b36b00'>Long setup: runs in the background; Bweh works normally meanwhile "
+            "(cuts go first)</b>" if b["long"] else "")))
+        su.setWordWrap(True)
+        g.addWidget(su)
+        if b["note"]:
+            n = QLabel(th(f"<span style='color:#5a6578'>{esc(b['note'])}</span>"))
+            n.setWordWrap(True)
+            g.addWidget(n)
+        r = QHBoxLayout()
+        if b["why_not"]:
+            r.addWidget(QLabel(th(f"<span style='color:#8a6d00'>{esc(b['why_not'])}</span>")))
+        elif same:
+            pass
+        elif b["status"] == "working" and not b["active"]:
+            r.addWidget(self._btn("Switch on", lambda: self._do("on", b)))
+        elif b["status"] == "working":
+            if not b.get("pack"):
+                r.addWidget(self._btn("Switch off", lambda: self._do("off", b)))
+        elif b["status"] != "testing":
+            r.addWidget(self._btn("Try again" if b["status"] == "off" else "Try it", lambda: self._try(b)))
+        r.addStretch(1)
+        g.addLayout(r)
+        return f
+
+    def _btn(self, text, fn):
+        x = QPushButton(text)
+        x.clicked.connect(fn)
+        return x
+
+    def _do(self, what, b):
+        import boosts
+        try:
+            (boosts.on if what == "on" else boosts.off)(b["id"])
+        except Exception as ex:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, str(ex))
+        self.refresh()
+
+    def _try(self, b):
+        msg = (f"Try {b['title']}?\n\nBweh downloads it, sets it up ({b['setup']}) and checks it on a short piece "
+               "of one of your matches. It runs as a job on the Jobs tab" +
+               (" and waits for any cut, so Bweh works normally meanwhile" if b["long"] else "") + ".")
+        if QMessageBox.question(self, APP_NAME, msg, QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            j = self.win.app.boost_job(b["id"])
+        except ValueError as ex:
+            QMessageBox.warning(self, APP_NAME, str(ex))
+            return
+        self.win.status_msg("Setting up the speed boost: progress on the Jobs tab")
+        self.win.jobsp.select(j["id"])
+        self.refresh()
+
+
 class JobsPage(QWidget):
     def __init__(self, win):
         super().__init__()
@@ -3347,7 +3489,14 @@ class JobsPage(QWidget):
         self.cur = None
         self.jobs = []
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("<b style='font-size:14pt'>Jobs</b>"))
+        jh = QHBoxLayout()
+        jh.addWidget(QLabel("<b style='font-size:14pt'>Jobs</b>"))
+        jh.addStretch(1)
+        bb = QPushButton("Explore speed boosts…")
+        bb.setToolTip("Optional downloads that make cutting faster on this PC (each one checked by Bweh first)")
+        bb.clicked.connect(lambda: BoostsDialog(self.win).exec())
+        jh.addWidget(bb)
+        lay.addLayout(jh)
         n = QLabel("One heavy job runs at a time; the others wait. A crash (e.g. the graphics card busy) resumes by itself "
                    "up to 4 times, keeping finished steps. Closing the app stops a running job; it can be resumed here. "
                    "Ctrl+click or Shift+click picks several jobs to cancel or remove at once (Ctrl+A: all).")
@@ -3488,6 +3637,7 @@ class JobsPage(QWidget):
         what = f"from {hms(j['start'])}" if j.get("start") else "find points" if j.get("start") == 0 else ""
         share = j.get("task") == "share"
         kind = ("copy to share" if share else "graphics-card speed-up" if j.get("task") == "speedpack"
+                else "speed boost" if j.get("task") == "boost"
                 else "cut + render" if j.get("render") else "find points (no video yet)")
         el = dur((j.get("ended") or time.time()) - j["started"]) if j.get("started") else ""
         meta = " · ".join(x for x in [f"match {j['mid']}" if j.get("mid") else "", kind, what, el,
@@ -8258,6 +8408,10 @@ class SettingsPage(QWidget):
         sp.clicked.connect(lambda: self.win.speed_check(force=True))
         spr = QHBoxLayout()
         spr.addWidget(sp)
+        sb = QPushButton("Explore speed boosts…")
+        sb.setToolTip("Optional downloads that make cutting faster on this PC (each one checked by Bweh first)")
+        sb.clicked.connect(lambda: BoostsDialog(self.win).exec())
+        spr.addWidget(sb)
         spr.addStretch(1)
         al.addLayout(spr)
         lay.addWidget(a)
@@ -8514,7 +8668,7 @@ class MainWindow(QMainWindow):
         ns = sum(j["status"] == "needs_start" for j in jobs)
         if run:
             jv = job_view(self.app, run) if "players" in (run.get("step") or "") else run
-            who = run.get("mid") or {"share": "copy to share", "speedpack": "speed-up"}.get(run.get("task"), "new match")
+            who = run.get("mid") or {"share": "copy to share", "speedpack": "speed-up", "boost": "speed boost"}.get(run.get("task"), "new match")
             pg = self.app.job_progress(jv, jobs)
             t = (f"⏳ <b>{esc(who)}</b>: " + (f"{esc(pg['text'])} · " if pg else "") + f"{esc(run.get('step'))}"
                  + (f" · {esc(jv.get('detail'))}" if jv.get("detail") else "") + (f" · {q} queued" if q else ""))

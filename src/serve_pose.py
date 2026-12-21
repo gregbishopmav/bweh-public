@@ -32,8 +32,10 @@ import argparse
 import csv
 import json
 import math
+import queue
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -128,29 +130,79 @@ def _rows(res, k, pas, sx, ox, oy):
     return out
 
 
+_model2 = None
+
+
+def _workers():
+    """Model copies working at once. Two on a PyTorch graphics card: one prepares its images on the processor while
+    the other runs on the card (2026-12-19, 4060: 57 -> 48 ms a frame, the very same detections). One on DirectX
+    and the processor, where a second copy only competes. BWEH_POSE_THREADS overrides."""
+    v = os.environ.get("BWEH_POSE_THREADS")
+    if v and v.isdigit():
+        return max(1, min(2, int(v)))
+    import trt_yolo
+    if trt_yolo.folder():           # TensorRT engines: one copy (two loading at once broke its CUDA graph capture)
+        return 1
+    return 2 if gpu.torch_gpu() else 1
+
+
 def pose_frames(video, k0, n, crop, near=True, step=1):
-    """Run both passes (or only the far one) on frames k0, k0+step, ... (n frames). Returns (rows (N, 58), frames done)."""
-    m = get_model(); x0, y0, x1, y1 = crop; fsz = far_imgsz(crop)
-    rows, done, buf = [], [], []
+    """Run both passes (or only the far one) on frames k0, k0+step, ... (n frames). Returns (rows (N, 58), frames done).
+    A thread decodes and makes the far crops while the models run; batches come back in order, so the result is the
+    same as doing it one batch after another."""
+    global _model2
+    x0, y0, x1, y1 = crop; fsz = far_imgsz(crop)
+    models = [get_model()]
+    if _workers() > 1:
+        if _model2 is None:
+            _model2 = gpu.yolo_model(WEIGHTS)
+        models.append(_model2)
+    q = queue.Queue(maxsize=2 + len(models))
+    out, err = {}, []
 
-    def flush():
-        ks = [k for k, _ in buf]
-        r1 = (m.predict([f for _, f in buf], imgsz=1280, conf=0.25, verbose=False, **gpu.yolo())
-              if near else [None] * len(buf))
-        crops = [cv2.resize(f[y0:y1, x0:x1], None, fx=UPS, fy=UPS, interpolation=cv2.INTER_CUBIC) for _, f in buf]
-        r2 = m.predict(crops, imgsz=fsz, conf=0.2, verbose=False, **gpu.yolo())
-        for k, a, b in zip(ks, r1, r2):
-            if a is not None:
-                rows.extend(_rows(a, k, 0, 1.0, 0, 0))
-            rows.extend(_rows(b, k, 1, UPS, x0, y0)); done.append(k)
-        buf.clear()
+    def produce():
+        try:
+            buf, i = [], 0
+            for k, f in decode(video, k0, n, step):
+                buf.append((k, f, cv2.resize(f[y0:y1, x0:x1], None, fx=UPS, fy=UPS, interpolation=cv2.INTER_CUBIC)))
+                if len(buf) == BATCH:
+                    q.put((i, buf)); buf, i = [], i + 1
+            if buf:
+                q.put((i, buf))
+        except BaseException as e:      # noqa: BLE001  (handed to the caller below)
+            err.append(e)
+        finally:
+            for _ in models:
+                q.put(None)
 
-    for k, f in decode(video, k0, n, step):
-        buf.append((k, f))
-        if len(buf) == BATCH:
-            flush()
-    if buf:
-        flush()
+    def work(m):
+        try:
+            while (it := q.get()) is not None:
+                i, buf = it
+                r1 = (m.predict([f for _, f, _ in buf], imgsz=1280, conf=0.25, verbose=False, **gpu.yolo())
+                      if near else [None] * len(buf))
+                r2 = m.predict([c for _, _, c in buf], imgsz=fsz, conf=0.2, verbose=False, **gpu.yolo())
+                rows = []
+                for (k, _, _), a, b in zip(buf, r1, r2):
+                    if a is not None:
+                        rows.extend(_rows(a, k, 0, 1.0, 0, 0))
+                    rows.extend(_rows(b, k, 1, UPS, x0, y0))
+                out[i] = (rows, [k for k, _, _ in buf])
+        except BaseException as e:      # noqa: BLE001
+            err.append(e)
+            while q.get() is not None:  # keep draining so the decoder never blocks
+                pass
+
+    ts = [threading.Thread(target=produce, daemon=True)] + [threading.Thread(target=work, args=(m,), daemon=True)
+                                                             for m in models]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    if err:
+        raise err[0]
+    rows = [r for i in sorted(out) for r in out[i][0]]
+    done = [k for i in sorted(out) for k in out[i][1]]
     return (np.array(rows, np.float32).reshape(-1, NCOL), done)
 
 

@@ -4,6 +4,31 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.20 — Speed boosts
+
+- **Explore speed boosts…** (Jobs tab and Settings → About): optional downloads that make cutting faster on your PC, listed only when they fit it, with the time a 90-minute match takes now and with each one. **Try it** downloads it, sets it up and checks it on a short piece of one of your own matches; a boost that finds different people, or isn't faster, stays off. If a boost fails during a cut, the match finishes without it and the boost switches itself off.
+- **OpenVINO for PCs without a graphics card, Tested by Bweh:** the player and pose models about 1.4 times faster on the processor, with exactly the same detections over a 10-minute stretch of a real match, so the cuts are the same (a 90-minute match: about 6 hours instead of 8.5).
+- ONNX Runtime on the processor gave the same detections but was no faster on the test PC (tested, not kept as a default; it stays in the list for other processors, where Bweh's own check decides).
+- **TensorRT (NVIDIA), Tested by Bweh:** built on your PC in the background from your second cut on (about 25 minutes, once). On six real matches it cut the processing time by about a quarter (about 15 minutes a match) with the same cuts.
+- **TensorRT for RTX (NVIDIA RTX cards), Experimental:** sets up in under a minute instead of 25, gives the same detections, a smaller gain (the player and pose models about 1.25 times faster).
+- Half-precision DirectX models: no faster on the test card (tested, not kept).
+- Windows ML for AMD and Intel cards: Experimental, waiting for a PC to test it on. AMD's MIGraphX has no Windows version yet; Windows ML is the way AMD cards reach it.
+- A speed boost can no longer let the AI library install extra packages into Bweh on its own.
+
+---
+
+---
+
+## 2026.12.19 — Faster ball tracking without NVIDIA, faster serve finding and preparing
+
+- **Faster on PCs using the DirectX speed-up or the processor alone.** The step that picks the ball out of each frame was slower than the ball model itself there; it now gives the same answers about 4 times faster on DirectX.
+- **Finding serves is about 15% faster on NVIDIA and AMD graphics cards.** The video is now read while the card works, and two copies of the pose model take turns on the card. The serves found are exactly the same (checked frame by frame on 3272); it saves about 2 minutes on a long match.
+- **Preparing a match is about a third faster on NVIDIA cards.** The small working copy of the video keeps 1 frame in 4; the other 3 are now dropped on the card instead of being copied back first. The working copy is byte-for-byte the same; videos the card can't read fall back to the old way by themselves.
+
+---
+
+---
+
 ## 2026.12.18.3 — Suggest a feature
 
 - **Help → Suggest a feature…** asks for ideas: one box, *What would make Bweh better for you?* It saves a small text file and opens the same upload page as a problem report.

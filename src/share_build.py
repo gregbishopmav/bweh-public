@@ -43,7 +43,7 @@ ROOT = SRC.parent
 ROOTS = ["gui", "app", "review"]
 # Reached only through research / training code paths (A/B tables, scoreboard-upload labels):
 # never run by the app, so not shipped. The research patterns below are never shipped either.
-DEV_ONLY = {"ab_cut", "score_labels", "yt_points", "shadow", "court_rallyclip"}   # court_rallyclip: unlicensed model   # shadow: Deep analysis skips it when absent
+DEV_ONLY = {"ab_cut", "score_labels", "yt_points", "shadow", "court_rallyclip"}   # court_rallyclip: not shipped (classic is enough)   # shadow: Deep analysis skips it when absent
 RESEARCH = re.compile(r"^(sv_|ab_|cam2_decode|winner_exp|rr_(sim|build|eval|events)|diag|exp_|holdout|sweep|"
                       r"compare_|whowon|yt_|catalog_|extract_|annotate_|mm_test|ocr_test)|_eval$")
 SRC_EXTRA = ["fonts", "brand", "app.html", "review.html", "yolov8m.pt"]     # read by shipped code (font, browser pages, YOLO)
@@ -477,6 +477,14 @@ def _public_web():
     return re.sub(r"\.git$", "", u)
 
 
+def _self_managed(rel):
+    """Files a changed part can ignore: sitecustomize.py (speed_pack.ensure_hook rewrites it at every start) and
+    pip's bookkeeping in *.dist-info (RECORD, INSTALLER, REQUESTED: never read when the app runs)."""
+    r = rel.replace("\\", "/")
+    return r.endswith("site-packages/sitecustomize.py") or bool(
+        re.search(r"\.dist-info/(RECORD|INSTALLER|REQUESTED)$", r))
+
+
 def make_parts(app_dir, items, ver, dest):
     """Write app_dir\\parts.json and, in dest, Bweh-<ver>-parts.json + one Bweh-<ver>-<part>.zip per part that
     changed since the newest release built before (a part that didn't change keeps pointing at that release's zip).
@@ -490,8 +498,10 @@ def make_parts(app_dir, items, ver, dest):
         if i % 500 == 0:
             say("PROGRESS", f"{i}/{len(rels)} files hashed")
     prev = {}
-    olds = sorted(RELEASES_DIR.glob("parts-*.json")) if RELEASES_DIR.is_dir() else []
+    olds = list(RELEASES_DIR.glob("parts-*.json")) if RELEASES_DIR.is_dir() else []
     olds = [o for o in olds if updater.newer(ver, o.stem[6:])]
+    # by version, not by name: "parts-2026.12.18.json" sorts after "parts-2026.12.18.3.json" as text
+    olds.sort(key=lambda o: [int(x) if x.isdigit() else 0 for x in o.stem[6:].split(".")])
     if olds:
         prev = json.loads(olds[-1].read_text(encoding="utf-8")).get("parts", {})
         print(f"update parts: compared with {olds[-1].name}", flush=True)
@@ -504,6 +514,15 @@ def make_parts(app_dir, items, ver, dest):
         if prev.get(name, {}).get("digest") == dg:
             man["parts"][name] = dict(prev[name], files=fl)
             print(f"  {name}: unchanged, reuses {prev[name]['url']}", flush=True)
+            continue
+        pf = prev.get(name, {}).get("files", {})
+        diff = {k for k in set(fl) | set(pf) if fl.get(k) != pf.get(k)}
+        if pf and diff and all(_self_managed(k) for k in diff):
+            # only files the app rewrites itself (sitecustomize) or pip's install bookkeeping differ: a friend's
+            # copy doesn't need a 1.4 GB download for them
+            man["parts"][name] = dict(prev[name])
+            print(f"  {name}: unchanged apart from {len(diff)} self-managed file(s), reuses {prev[name]['url']}",
+                  flush=True)
             continue
         zname = f"Bweh-{ver}-{name}.zip"
         zp = dest / zname

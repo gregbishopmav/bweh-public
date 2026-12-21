@@ -83,7 +83,7 @@ DX_MODELS = [SRC / "yolov8m.pt", ROOT / "work" / "thirdparty" / "artifacts" / "p
 # AMD's list for PyTorch on Windows (ROCm 7.2.1): gfx1200/1201 (RX 9000) and gfx1100/1101 as named by AMD.
 AMD_OK = re.compile(r"RX\s*9060\s*XT|RX\s*9070|RX\s*7900\s*XTX|RX\s*7700(?!\s*XT)|AI\s*PRO\s*R9700|PRO\s*W7900", re.I)
 
-SITECUSTOMIZE = '''# Bweh: put the active speed pack (graphics-card PyTorch) first on the import path. Written by src/speed_pack.py.
+SITECUSTOMIZE = '''# Bweh: put the active speed pack (graphics-card PyTorch) and speed boost first on the import path. Written by src/speed_pack.py.
 import os, sys
 def _bweh_pack():
     base = os.path.join(sys.prefix, "packs")
@@ -99,7 +99,23 @@ def _bweh_pack():
     d = v if os.path.isabs(v) else os.path.join(base, v)
     if v and os.path.isdir(d) and d not in sys.path:
         sys.path.insert(0, d)
+def _bweh_boost():
+    # a speed boost (boosts.py) goes before the pack: boost.txt names it, BWEH_BOOST=none / <id> overrides
+    base = os.path.join(sys.prefix, "packs")
+    v = os.environ.get("BWEH_BOOST", "")
+    if v == "none":
+        return
+    if not v:
+        try:
+            with open(os.path.join(base, "boost.txt"), encoding="utf-8") as f:
+                v = f.read().strip()
+        except OSError:
+            return
+    d = os.path.join(base, v)
+    if v and v.isidentifier() and os.path.isdir(d) and d not in sys.path:
+        sys.path.insert(0, d)
 _bweh_pack()
+_bweh_boost()
 '''
 
 
