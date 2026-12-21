@@ -5426,7 +5426,18 @@ class ReviewWindow(QMainWindow):
         m = self.m
         d = self.setup_dlg = QDialog(self)
         d.setWindowTitle("Match setup")
-        form = QFormLayout(d)
+        # the user 2026-12-21: it grew taller than his screen and couldn't be made shorter. The form scrolls; Done
+        # stays at the bottom.
+        outer = QVBoxLayout(d)
+        outer.setContentsMargins(0, 0, 0, 8)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = self._setup_inner = QWidget()
+        form = QFormLayout(inner)
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, 1)
         try:
             import app as appmod
             kinds = appmod.past_kinds()
@@ -5507,21 +5518,21 @@ class ReviewWindow(QMainWindow):
         self._mem_note()
         form.addRow("Ending", self.endbox)
         # "Guess winners again" lives here (the user 2026-12-04: rarely needed, so out of the top bar, with the why)
-        gw = QVBoxLayout()
-        gwr = QHBoxLayout()
-        gwr.addWidget(self.sbtn)
-        gwr.addStretch(1)
-        gw.addLayout(gwr)
-        gwn = QLabel(th(
-            "<span style='color:#5a6578'>Rarely needed. The cut already guessed who won every point, and the guesses "
-            "follow your marks as you score. Run it again when what the guesses are built on has changed:"
-            "<br>&nbsp;• you named the players or fixed Team 1 / Team 2 or who serves,"
-            "<br>&nbsp;• you added, removed or re-marked points, or moved clip ends a lot,"
-            "<br>&nbsp;• the guesses look wrong in a whole stretch (e.g. the ends seem swapped)."
-            "<br>Takes about 5-10 seconds. Your own marks never change, but many guesses can (a third of them on one "
-            "match), so the points to check may change too.</span>"))
-        gwn.setWordWrap(True)
+        # the user 2026-12-21: the long why is a tooltip now, Match setup had grown taller than the screen
+        why = ("<p>Rarely needed. The cut already guessed who won every point, and the guesses follow your marks as "
+               "you score. Run it again when what the guesses are built on has changed:</p>"
+               "<p>• you named the players or fixed Team 1 / Team 2 or who serves,<br>"
+               "• you added, removed or re-marked points, or moved clip ends a lot,<br>"
+               "• the guesses look wrong in a whole stretch (e.g. the ends seem swapped).</p>"
+               "<p>Takes about 5-10 seconds. Your own marks never change, but many guesses can (a third of them on "
+               "one match), so the points to check may change too.</p>")
+        self.sbtn.setToolTip(why)
+        gw = QHBoxLayout()
+        gw.addWidget(self.sbtn)
+        gwn = QLabel(th("<span style='color:#5a6578'>Rarely needed (point at the button for when).</span>"))
+        gwn.setToolTip(why)
         gw.addWidget(gwn)
+        gw.addStretch(1)
         form.addRow("Guesses", gw)
         from scoreboard_overlay import STYLES, DEFAULT_STYLE
         self.stylebox = QComboBox()
@@ -5611,7 +5622,10 @@ class ReviewWindow(QMainWindow):
         form.addRow("Camera 2", self.cam2btn)
         bb = QPushButton("Done")
         bb.clicked.connect(d.close)
-        form.addRow("", bb)
+        bbr = QHBoxLayout()
+        bbr.setContentsMargins(12, 0, 12, 0)
+        bbr.addWidget(bb)
+        outer.addLayout(bbr)
         self._style_preview()
         self._show_title()
 
@@ -5633,10 +5647,10 @@ class ReviewWindow(QMainWindow):
         if not getattr(self, "_setup_sized", False):
             # the user 2026-12-06: a little shorter and wider at first (wider = the notes wrap onto fewer lines)
             self._setup_sized = True
-            hint = self.setup_dlg.sizeHint()
+            hint = self._setup_inner.sizeHint()
             scr = self.setup_dlg.screen().availableGeometry() if self.setup_dlg.screen() else None
-            w = max(hint.width(), 1300)
-            h = hint.height() - 60
+            w = max(hint.width() + 30, 1300)
+            h = hint.height() + 40
             try:                       # the user 2026-12-12: still too tall and skinny: his own size wins from now on
                 sw, sh = (int(x) for x in str(self.win.app.load_settings().get("setup_size") or "").split(","))
                 if sw >= 600 and sh >= 400:

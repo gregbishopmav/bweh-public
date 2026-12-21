@@ -7,6 +7,7 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 ## 2026.12.21 — Final video speed
 
 - **Final video speed: speed yourself up to professional level!** In Match setup, and one last time before rendering: *As it happened* (1×), *Nobody will notice* (1.05×), *Make us look faster than we are* (1.10×) or *How we remember it* (1.15×). The whole scored video plays a touch faster, with the sound at its normal pitch, and each choice shows how much shorter it makes your video (about 2½ minutes off a 20-minute video at 1.15×). New matches start with your last choice.
+- Match setup is shorter (the note under **Guess winners again** is now its tooltip) and scrolls when it is still taller than your screen, with **Done** always at the bottom.
 - Playback speed has a new 1.25× step (1×, 1.25×, 1.5×, 2×), for watching a little quicker without it looking rushed.
 
 ---
