@@ -178,6 +178,15 @@ def th(x):
     return x
 
 
+def _spd(v):
+    return "1×" if v == 1.0 else f"{v:.2f}×"
+
+
+def _mmss(sec):
+    sec = max(0, round(sec))
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
 def apply_theme(mode):
     """mode: "system" (follow Windows), "light" or "dark". Returns True when the dark theme is now on.
     Dark = Qt's Fusion style with a dark palette: the Windows 11 style drew ticked boxes and radio buttons empty on
@@ -695,8 +704,8 @@ class VideoPanel(QWidget):
         self.rate = 1.0
         self.ratebtn = QPushButton("1×")
         self.ratebtn.setFocusPolicy(Qt.NoFocus)
-        self.ratebtn.setFixedWidth(46)
-        self.ratebtn.setToolTip("Playback speed (click, or > faster / < slower): 1×, 1.5×, 2×. For long rallies where "
+        self.ratebtn.setFixedWidth(54)
+        self.ratebtn.setToolTip("Playback speed (click, or > faster / < slower): 1×, 1.25×, 1.5×, 2×. For long rallies where "
                                 "only the ending matters.")
         self.ratebtn.clicked.connect(lambda: self.step_rate(1, wrap=True))
         row.addWidget(self.ratebtn)
@@ -773,7 +782,7 @@ class VideoPanel(QWidget):
         self._ap_seek = time.time()
         self._ap.setPosition(ms)
 
-    RATES = (1.0, 1.5, 2.0)
+    RATES = (1.0, 1.25, 1.5, 2.0)
 
     def fast(self, on, rate=4.0):
         """Preview cuts' fast middle: play at `rate`, sound off; off -> back to the chosen speed and sound."""
@@ -4933,6 +4942,11 @@ class ReviewWindow(QMainWindow):
                 m.data["watermark"] = win.app.load_settings().get("watermark_default", "off")
             except Exception:  # noqa: BLE001
                 pass
+        if "video_speed" not in m.data:            # the same for Final video speed
+            try:
+                m.data["video_speed"] = float(win.app.load_settings().get("video_speed_default", 1.0) or 1.0)
+            except Exception:  # noqa: BLE001
+                pass
         self.cur = 0
         self.rp_start = None
         self.rp_k = None
@@ -5548,6 +5562,33 @@ class ReviewWindow(QMainWindow):
         wmr.addWidget(wmp)
         wmr.addStretch(1)
         form.addRow("Bweh mark", wmr)
+        # Final video speed (the user 2026-12-21): a small table, the funny name, the speed, and plain fact
+        spg = QGridLayout()
+        spg.setHorizontalSpacing(18)
+        spg.setVerticalSpacing(2)
+        for c, t in enumerate(("", "Speed", "Shortens video by")):
+            if t:
+                hl_ = QLabel(th(f"<span style='color:#5a6578'>{t}</span>"))
+                spg.addWidget(hl_, 0, c)
+        self.spgroup = QButtonGroup(self)
+        self.sprows = []
+        for r, (v, name) in enumerate(self.m.SPEEDS, start=1):
+            rb = QRadioButton(name)
+            rb.setFocusPolicy(Qt.ClickFocus)
+            self.spgroup.addButton(rb, r - 1)
+            cut = QLabel()
+            spg.addWidget(rb, r, 0)
+            spg.addWidget(QLabel(_spd(v)), r, 1)
+            spg.addWidget(cut, r, 2)
+            self.sprows.append((v, rb, cut))
+        spg.setColumnStretch(3, 1)
+        self.spgroup.idClicked.connect(lambda i: self._set_video_speed(self.m.SPEEDS[i][0]))
+        spw = QWidget()
+        spw.setLayout(spg)
+        spw.setToolTip("Plays the whole scored video a little faster, sound at its normal pitch. Listen to the "
+                       "result and pick what looks right to you.")
+        form.addRow("Final video speed", spw)
+        self._show_video_speed()
         # the user 2026-12-06: "what is Reset positions? I have no idea what that button is for"
         rpos = QPushButton("Move back to the usual places")
         rpos.setToolTip("Put the scoreboard and the Bweh mark back in their usual places (they can be dragged on the "
@@ -7669,6 +7710,33 @@ class ReviewWindow(QMainWindow):
                 self._style_preview()
         self.draw()
 
+    def _speed_cuts(self):
+        """{speed: "m:ss" shorter} for this match's scored video."""
+        L = self.m.scored_length()
+        return {v: ("—" if v == 1.0 else _mmss(L - L / v)) for v, _ in self.m.SPEEDS}
+
+    def _show_video_speed(self):
+        if not hasattr(self, "sprows"):
+            return
+        cur, cuts = self.m.video_speed(), self._speed_cuts()
+        for v, rb, cut in self.sprows:
+            rb.setChecked(v == cur)
+            cut.setText(cuts[v])
+
+    def _set_video_speed(self, v):
+        v = float(v)
+        if v != self.m.video_speed() or "video_speed" not in self.m.data:
+            with self.m.undo_group("final video speed"):
+                self.m.data["video_speed"] = v
+                self.m.save()
+        try:
+            self.win.app.save_settings({"video_speed_default": v})
+        except Exception:  # noqa: BLE001
+            pass
+        self._show_video_speed()
+        name = dict(self.m.SPEEDS)[self.m.video_speed()]
+        self.status.setText(th(f"Final video speed: {name} ({_spd(v)})."))
+
     def _set_watermark(self):
         v = self.wmbox.currentData()
         if v == self.m.data.get("watermark"):
@@ -7974,6 +8042,19 @@ class ReviewWindow(QMainWindow):
             lay.addWidget(ln)
         if not items:
             lay.addStretch(1)
+        # Final video speed, changeable right here (the user 2026-12-21: a dropdown, not a trip to Match setup)
+        sr_ = QHBoxLayout()
+        sr_.addWidget(QLabel("Final video speed"))
+        spbox = QComboBox()
+        cuts = self._speed_cuts()
+        for v, name in self.m.SPEEDS:
+            spbox.addItem(f"{name} ({_spd(v)})" + ("" if v == 1.0 else f" · {cuts[v]} shorter"), v)
+        spbox.setCurrentIndex(max(0, spbox.findData(self.m.video_speed())))
+        spbox.activated.connect(lambda _: self._set_video_speed(spbox.currentData()))
+        self._render_speed = spbox
+        sr_.addWidget(spbox)
+        sr_.addStretch(1)
+        lay.addLayout(sr_)
         bb = QHBoxLayout()
         bb.addStretch(1)
         fix = QPushButton("Go back")

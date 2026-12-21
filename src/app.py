@@ -44,6 +44,7 @@ import review                                           # noqa: E402  (review pa
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
 DEFAULTS = {
+    "video_speed_default": 1.0,   # Final video speed of scored videos (last Match setup / Before rendering choice)
     "watermark_default": "off",   # the Bweh mark on scored videos: off | top_right | bottom_right (last Match setup choice)
     "auto_cut_inbox": True,       # new footage in the inbox starts cutting by itself once the copy has finished
     "library_order": "",          # the Library's order once the user drags a card (match ids, comma-separated)

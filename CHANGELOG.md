@@ -4,6 +4,13 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.21
+
+- **Final video speed: speed yourself up to professional level!** In Match setup, and one last time before rendering: *As it happened* (1×), *Nobody will notice* (1.05×), *Make us look faster than we are* (1.10×) or *How we remember it* (1.15×). The whole scored video plays a touch faster, with the sound at its normal pitch, and each choice shows how much shorter it makes your video (about 2½ minutes off a 20-minute video at 1.15×). New matches start with your last choice.
+- Playback speed has a new 1.25× step (1×, 1.25×, 1.5×, 2×), for watching a little quicker without it looking rushed.
+
+---
+
 ## 2026.12.20 — Speed boosts
 
 - **Explore speed boosts…** (Jobs tab and Settings → About): optional downloads that make cutting faster on your PC, listed only when they fit it, with the time a 90-minute match takes now and with each one. **Try it** downloads it, sets it up and checks it on a short piece of one of your own matches; a boost that finds different people, or isn't faster, stays off. If a boost fails during a cut, the match finishes without it and the boost switches itself off.

@@ -255,7 +255,7 @@ class Match:
     # tool while the page is open) is kept on save and picked up again by reload_foreign()
     OWN = ("lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
            "first_servers",
-           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "cleared", "layout", "texts", "watched", "keep_clips")
+           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "cleared", "layout", "texts", "watched", "keep_clips")
 
     def save(self):
         disk = {}
@@ -283,7 +283,8 @@ class Match:
               ("game_starts", "new game marks"), ("segments", "scoreboards"), ("missing_winners", "a missing point"),
               ("replays", "slo-mo replays"), ("title", "match name"), ("kind", "match type"),
               ("board_style", "scoreboard style"), ("ending", "ending"), ("format", "format"),
-              ("remembered", "final score you remember"), ("watermark", "Bweh mark"))
+              ("remembered", "final score you remember"), ("watermark", "Bweh mark"),
+              ("video_speed", "final video speed"))
 
     def _sets_from_job(self):
         """What was played, given in the New match window (app_job.json), becomes the match's own setting once, before
@@ -2361,6 +2362,27 @@ class Match:
 
     WATERMARKS = {"off": "Off", "top_right": "Top right", "bottom_right": "Bottom right"}
 
+    # Final video speed (the user 2026-12-21): pro tour videos feel a touch sped up. The whole scored video plays
+    # faster, sound kept at its pitch; the labels carry the joke, "Shortens video by" is plain fact.
+    SPEEDS = ((1.0, "As it happened"), (1.05, "Nobody will notice"), (1.1, "Make us look faster than we are"),
+              (1.15, "How we remember it"))
+
+    def video_speed(self):
+        try:
+            v = float(self.data.get("video_speed") or 1.0)
+        except (TypeError, ValueError):
+            v = 1.0
+        return min(self.SPEEDS, key=lambda x: abs(x[0] - v))[0]
+
+    def scored_length(self):
+        """About how long the scored video runs at 1x, in seconds: the clips that are kept (replays and the ending
+        are left out, so the "Shortens video by" figure errs a little low, never high)."""
+        try:
+            states = self.state_list()
+        except Exception:  # noqa: BLE001
+            states = [None] * len(self.points)
+        return sum(max(0.0, e - s) for (s, e), st in zip(self.points, states) if st != "skip")
+
     # ---- what sits on the video: the scoreboard, the Bweh mark and text boxes (the user 2026-12-04: drag them where
     # you want them, resize by a corner; text boxes over a moment). Placement is kept as fractions of the frame, so
     # the review window and the render put them on the same pixels whatever the video size.
@@ -2631,13 +2653,31 @@ class Match:
             (tmp / "concat.txt").write_text("".join(lst))
             out = self.out / f"{self.mid}_scored.mp4"
             drop_named(out)
+            speed = self.video_speed()
+            joined = tmp / "joined.mp4" if speed != 1.0 else out
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
-                            str(tmp / "concat.txt"), "-c", "copy", "-movflags", "+faststart", str(out)], check=True,
+                            str(tmp / "concat.txt"), "-c", "copy", "-movflags", "+faststart", str(joined)], check=True,
                            stdin=subprocess.DEVNULL)
+            if speed != 1.0:
+                # one pass over the joined video: picture faster (same frame rate, frames dropped evenly), sound
+                # faster at the same pitch (atempo), encoded like the point segments
+                self.render_status = f"speeding up the video ({speed:g}x)"
+                speed_up(joined, out, speed)
+                joined.unlink(missing_ok=True)
             named = named_copy(out, self.data.get("title"))
             self.render_status = f"done: {named or out}"
         except Exception as ex:
             self.render_status = f"render failed: {ex!r}"
+
+
+def speed_up(src, out, speed):
+    """The whole video `speed` times faster (Final video speed): picture at the same frame rate (frames dropped
+    evenly), sound at the same pitch (atempo), encoded like the point segments."""
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
+                    "-vf", f"setpts=PTS/{speed:g},fps={_probe(src)}", "-af", f"atempo={speed:g}",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out)],
+                   check=True, stdin=subprocess.DEVNULL)
 
 
 def suggest_title(kind, names, date=""):

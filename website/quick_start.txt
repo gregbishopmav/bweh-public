@@ -41,7 +41,7 @@ If a job crashes, **Try again** picks up where it stopped. Windows tells you whe
   - **Who played** (optional): the teams' names, one row per line-up, and the scores you remember for each. Partners changed, or someone left and someone else came in? Click **+ Partners or players changed** and add a row per line-up in the order played (the team order inside a row doesn't matter). The app then finds where each line-up starts, works out who is who in each part, and starts a fresh scoreboard there. The scores you type steer the app's guesses for points you haven't marked, but never add points to make them fit: if your marks end somewhere else, the line-up's last point says so ("the score typed doesn't match the marks") and the marks win. Changing the rows after the cut finds the players again (a few minutes in the background), then the Players window opens. The same rows are in New match,
   - **Final score you remember** (optional; type it the way you'd say it: *6-4 6-2*, *7-6 (5) 3-6 1-0 (9)*, *7-6 (7-5) 3-6 11-9*; tiebreak points in brackets are skipped, and a match tiebreak can be *1-0* or its points): the scoreboard keeps to the scores you type (here or per line-up in Who played) unless your marks leave no other way, and any game that still doesn't fit is flagged (the Who played scores fill it in),
   - **Guesses → Guess winners again** (rarely needed): works out the app's guesses afresh, about 5-10 seconds. Use it after naming the players or fixing Team 1 / Team 2 or who serves, after adding, removing or re-marking points, or when the guesses look wrong in a whole stretch. Your marks never change, but many guesses can, so the points to check may change too.
-  - **Scoreboard**: its style, or *None* for a video without one; a small **BREAK POINT / SET POINT / MATCH POINT** tab under it on those points (tick box to turn it off); the Bweh mark; how the video ends; camera 2,
+  - **Scoreboard**: its style, or *None* for a video without one; a small **BREAK POINT / SET POINT / MATCH POINT** tab under it on those points (tick box to turn it off); the Bweh mark; **Final video speed** (1× to 1.15×, the whole video a touch faster with the sound at its normal pitch, and how much shorter each makes it); how the video ends; camera 2,
   - **Move back to the usual places** puts a dragged scoreboard / mark back.
 
 ## 3 · Scoring keys
@@ -76,7 +76,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 | **Space** | pause / play |
 | **R** | replay this point (**R R** = back to the previous point) |
 | **Ctrl+← / Ctrl+→** | jump back / ahead 5 seconds, playing on |
-| **Ctrl+↑ / Ctrl+↓** | faster / slower (1×, 1.5×, 2×; also the 1× button) |
+| **Ctrl+↑ / Ctrl+↓** | faster / slower (1×, 1.25×, 1.5×, 2×; also the 1× button) |
 | **V** | camera 2 window |
 
 **The timeline** under the video:
@@ -99,7 +99,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 - Hover over the **suggested** line under the video for **why** the app guessed that team.
 - **Game chips** (top right, a row per set): each game in the winner's colour; **bold** = a break of serve; **hollow** = something in it is worth a check. Click one to go there.
 - **Partner changes**: each new pairing (P) gets its own colours (blue / orange, green / purple, teal / magenta) and its own chip row.
-- Before rendering, **Render scored video** lists anything still shaky with the final score; click a line to go there.
+- Before rendering, **Render scored video** lists anything still shaky with the final score; click a line to go there, and lets you change the Final video speed one last time.
 - The app's guesses are right about 8 times in 10 per point; the score rules fix more. Every match you score helps.
 
 ## 6 · Fixing the cuts
