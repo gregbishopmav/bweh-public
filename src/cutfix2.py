@@ -31,6 +31,10 @@ RALLY_GAP = 3.0
 # hits aren't balls hit after the previous point). A/B before it becomes the default.
 RALLY_HITS = os.environ.get("CUTFIX2_RALLY", "0") == "1"
 RALLY_BACK, RALLY_N = 4.0, 3
+# 2026-12-21: every real point this rule dropped (TensorRT pose run, 3277) was a serve the YOLO pose missed. With
+# CUTFIX2_FB=<folder>, a clip about to be dropped gets a second look with RTMPose poses from <folder> (serve_pose's
+# BWEH_POSE_FALLBACK cache; pose_alt.py rtmpose fill <folder> <id> computes the windows logged in want.txt). Off by default.
+NS_FB = os.environ.get("CUTFIX2_FB", "")
 DEAD_LO, DEAD_GAP, MIN_RUN = 0.3, 1.6, 2.0
 TOSS = os.environ.get("CUTFIX2_TOSS", "1") == "1"
 TOSS_LEAD, TOSS_BACK = 1.4, 2.5       # autocut's LEAD_SERVE; how far before the clip start a strong serve may lie
@@ -73,6 +77,13 @@ def no_serve(P, done, s, e, p, groups, hits=None, prev_end=-1e9):
         return False
     if sp.serve_events(P, s - 1.0, min(e, s + 8.0)):
         return False
+    if NS_FB:   # second look with RTMPose (serve_pose fallback) only on a clip about to be dropped
+        old, sp.FALLBACK = sp.FALLBACK, NS_FB
+        try:
+            if sp.serve_events(P, s - 1.0, min(e, s + 8.0)):
+                return False
+        finally:
+            sp.FALLBACK = old
     if groups is not None and len(groups) and np.any((groups[:, 1] < s) & (groups[:, 1] >= s - RALLY_GAP)):
         return False
     return True

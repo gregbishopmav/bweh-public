@@ -2276,6 +2276,8 @@ class MatchCard(QFrame):
             chips.append(chip("Video out of date", "bad"))
         if r.get("court_warning"):
             chips.append(chip("Court lines not confirmed", "bad"))
+        if r.get("lens_warning"):
+            chips.append(chip("Hazy picture", "bad"))
         if r.get("archived"):
             chips.append(chip("Archived"))
         if r.get("recording_removed"):
@@ -2324,6 +2326,11 @@ class MatchCard(QFrame):
             cw.setStyleSheet(th("font-size:8.5pt"))
             cw.setToolTip("The court lines the app fitted are drawn on work/<match>/court.jpg.")
             lay.addWidget(cw)
+        if r.get("lens_warning"):
+            lw = QLabel(th(f"<span style='color:#b3261e'>⚠ {esc(r['lens_warning'])}</span>"))
+            lw.setWordWrap(True)
+            lw.setStyleSheet(th("font-size:8.5pt"))
+            lay.addWidget(lw)
         step, nxt = win.app.workflow_step(r)
         parts = []
         for k, name in enumerate(win.app.STEP_NAMES, 1):

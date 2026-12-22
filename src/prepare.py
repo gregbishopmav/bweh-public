@@ -108,6 +108,15 @@ def main():
                 print("proxy: card-side frame dropping failed, using the usual way", flush=True)
         if not done:
             ff_to(RAW_PROXY, *gpu.hw(), "-i", stitched, "-vf", vf, *enc)
+    if not (WORK / "sharpness.json").exists():
+        try:
+            import haze
+            haze.measure(MATCH_ID, RAW_PROXY)
+            w = haze.warning(MATCH_ID)
+            if w:
+                print("WARNING: " + w, flush=True)
+        except Exception as ex:  # noqa: BLE001  (a check only: never stops the cut)
+            print(f"sharpness check skipped: {ex!r}", flush=True)
     print("prepared", flush=True)
 
 

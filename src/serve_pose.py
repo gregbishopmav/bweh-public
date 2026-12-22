@@ -207,20 +207,20 @@ def pose_frames(video, k0, n, crop, near=True, step=1):
 
 
 # ---------------------------------------------------------------- cache
-def cache_dir(mid):
+def cache_dir(mid, root=None):
     # POSE_CACHE_DIR = another cache root (cold A/B 2026-11-28: work/pose_cold = only the pose a new-match run computes;
     # work/pose/<id> of the labelled matches also holds dense pose over the user's own clips from labelling runs)
-    root = os.environ.get("POSE_CACHE_DIR")
+    root = root or os.environ.get("POSE_CACHE_DIR")
     root = (Path(root) if Path(root).is_absolute() else ROOT / root) if root else ROOT / "work" / "pose"
     d = root / mid
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def cached(mid):
+def cached(mid, root=None):
     """(set of frame indices done, rows array)."""
     done, rows = set(), []
-    for p in sorted(cache_dir(mid).glob("seg_*.npz")):
+    for p in sorted(cache_dir(mid, root).glob("seg_*.npz")):
         z = np.load(p)
         done.update(z["done"].tolist()); rows.append(z["rows"])
     return done, (np.concatenate(rows) if rows else np.zeros((0, NCOL), np.float32))
@@ -322,8 +322,9 @@ def refar(mid, log=True):
 class Pose:
     """Per-detection features for one match."""
 
-    def __init__(self, mid):
-        _, R = cached(mid)
+    def __init__(self, mid, root=None):
+        self.mid, self.fallback = mid, root is not None
+        self.done, R = cached(mid, root)
         self.cz = courtmod.load(mid)
         hf = ROOT / "work" / mid / "hits.npy"
         self.hits = np.load(hf) if hf.exists() else None
@@ -401,9 +402,39 @@ class Pose:
 
 
 def serve_events(P, t0, t1, thr=THR, still=None):
-    still = STILL if still is None else still
     """Arm-up events at either baseline: (t, end, x_court, score, n_frames, moved_m_before).
-    still = max body heights the player may move in the 2 s before (default STILL; inf = no check)."""
+    still = max body heights the player may move in the 2 s before (default STILL; inf = no check).
+    BWEH_POSE_FALLBACK (off by default): see _fallback."""
+    ev = _serve_events(P, t0, t1, thr, still)
+    if not ev and FALLBACK and not getattr(P, "fallback", True):
+        ev = _fallback(P.mid, t0, t1, thr, still)
+    return ev
+
+
+# Far-server fallback (2026-12-21 A/B, research flag; docs/history.md "RTMPose fallback"). BWEH_POSE_FALLBACK=<folder>:
+# where YOLO finds no serve, the window is written to <folder>/<id>/want.txt, and if <folder>/<id> holds pose for it
+# (near pass = the YOLO cache, far pass = RTMPose on the same 3x far crop, made by pose_alt.py fill in its own venv),
+# the serve is looked for in that pose instead.
+FALLBACK = os.environ.get("BWEH_POSE_FALLBACK", "")
+_FB = {}
+
+
+def _fallback(mid, t0, t1, thr, still):
+    d = Path(FALLBACK) / mid
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "want.txt", "a") as fh:
+        fh.write(f"{t0 - 2.5:.2f} {t1:.2f}\n")
+    if mid not in _FB:
+        _FB[mid] = Pose(mid, root=FALLBACK) if any(d.glob("seg_*.npz")) else None
+    Q = _FB[mid]
+    need = range(int(math.ceil(t0 * FPS)), int(math.floor(t1 * FPS)) + 1)
+    if Q is None or sum(k in Q.done for k in need) < 0.8 * len(need):
+        return []
+    return _serve_events(Q, t0, t1, thr, still)
+
+
+def _serve_events(P, t0, t1, thr=THR, still=None):
+    still = STILL if still is None else still
     ka, s, x = P.armup_series(t0, t1)
     ev = []
     for e, name in ((-1, "near"), (1, "far")):

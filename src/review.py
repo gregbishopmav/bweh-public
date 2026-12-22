@@ -2672,9 +2672,12 @@ class Match:
 
 def speed_up(src, out, speed):
     """The whole video `speed` times faster (Final video speed): picture at the same frame rate (frames dropped
-    evenly), sound at the same pitch (atempo), encoded like the point segments."""
+    evenly), sound at the same pitch (atempo), encoded like the point segments. The sound is first lined up with its
+    timestamps (aresample async): each rendered piece's sound runs a few ms past its picture and the join overlaps
+    them, which plays fine at 1x, but atempo would keep every sample and drift ~3 s behind over a 27-min video
+    (2026-12-21, full 3277 at 1.15x)."""
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src),
-                    "-vf", f"setpts=PTS/{speed:g},fps={_probe(src)}", "-af", f"atempo={speed:g}",
+                    "-vf", f"setpts=PTS/{speed:g},fps={_probe(src)}", "-af", f"aresample=async=1000:first_pts=0,atempo={speed:g}",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                     "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out)],
                    check=True, stdin=subprocess.DEVNULL)

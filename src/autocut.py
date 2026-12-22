@@ -719,17 +719,29 @@ def resolve_input(a):
         m = re.fullmatch(r"GX\d\d(\d{4})", p.stem, re.I)
         if m and not a.id:   # one GoPro chapter given directly: treat its folder as the recording
             return {"kind": "folder", "input": raw, "mid": m.group(1), "folder": p.parent, "file": None}
+        parts = camera_parts(p)   # also with --id: jobs always pass the id inspect_input gave
+        if len(parts) > 1:   # one part of a DJI recording the camera split into several files: the whole recording
+            return dji_source(raw, parts, a)
         mid = a.id or file_match_id(p)
         return {"kind": "file", "input": raw, "mid": mid, "folder": p.parent, "file": p.resolve(), "title": p.name}
     if p.is_dir():
         ids = sorted({re.match(r"GX\d\d(\d{4})\.MP4", q.name, re.I).group(1)
                       for q in p.glob("GX*.MP4") if re.match(r"GX\d\d\d{4}\.MP4", q.name, re.I)})
+        if not ids:
+            groups = dji_recordings(p)
+            if a.id:
+                groups = [g for g in groups if file_match_id(g[0]) == a.id]
+            if len(groups) == 1:
+                return dji_source(raw, groups[0], a)
+            if groups:
+                raise FetchError(f"several recordings in folder {[file_match_id(g[0]) for g in groups]}: pass --id")
         if a.id:
             mid = a.id
         elif len(ids) == 1:
             mid = ids[0]
         elif not ids:
-            raise FetchError(f"no GoPro chapters (GX01xxxx.MP4 ...) in {p}. For a single video pass the file itself.")
+            raise FetchError(f"no GoPro chapters (GX01xxxx.MP4 ...) or DJI videos (DJI_....MP4) in {p}. "
+                             f"For a single video pass the file itself.")
         else:
             raise FetchError(f"several recordings in folder {ids}: pass --id")
         return {"kind": "folder", "input": raw, "mid": mid, "folder": p, "file": None}
@@ -748,6 +760,77 @@ def read_file_list(p):
         if ln.strip() and f.is_file():
             out.append(f)
     return out
+
+
+# DJI cameras (Osmo Action 4/5: DJI_<yyyymmddhhmmss>_<nnnn>_D.MP4; older ones DJI_<nnnn>.MP4) split one long
+# recording into several files that share no id (GoPro chapters do: GX01xxxx, GX02xxxx). Parts are found by time:
+# a file belongs to the recording before it when it starts where that one ends.
+DJI_RE = re.compile(r"DJI_(?:(\d{14})_)?(\d{4})(?:_[A-Za-z]+)?", re.I)
+DJI_JOIN_GAP = 5.0          # seconds between one part's end and the next part's start
+_PROBE = {}
+
+
+def _start_len(f):
+    """(start, seconds) of a video file: start from the DJI name (local time) or its creation_time tag (None if
+    neither), length from ffprobe. Cached by path, size and time."""
+    st = f.stat()
+    key = (str(f), st.st_size, st.st_mtime)
+    if key not in _PROBE:
+        start, dur = None, 0.0
+        try:
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=creation_time",
+                                "-of", "json", str(f)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               timeout=60)
+            fmt = json.loads(r.stdout or "{}").get("format", {})
+            dur = float(fmt.get("duration") or 0)
+            ct = (fmt.get("tags") or {}).get("creation_time")
+            if ct:
+                import datetime as _dt
+                start = _dt.datetime.fromisoformat(ct.replace("Z", "+00:00")).timestamp()
+        except Exception:  # noqa: BLE001
+            pass
+        m = DJI_RE.fullmatch(f.stem)
+        if m and m.group(1):
+            start = time.mktime(time.strptime(m.group(1), "%Y%m%d%H%M%S"))
+        _PROBE[key] = (start, dur)
+    return _PROBE[key]
+
+
+def dji_recordings(folder):
+    """The DJI recordings in a folder: lists of files, each list one recording in order (most are one file)."""
+    fs = [q for q in Path(folder).iterdir() if q.is_file() and q.suffix.lower() in VIDEO_EXT and DJI_RE.fullmatch(q.stem)]
+    fs.sort(key=lambda q: (DJI_RE.fullmatch(q.stem).group(1) or "", int(DJI_RE.fullmatch(q.stem).group(2)), q.name))
+    groups = []
+    for f in fs:
+        if groups:
+            (s0, d0), (s1, _) = _start_len(groups[-1][-1]), _start_len(f)
+            if s0 is not None and s1 is not None and (abs(s1 - (s0 + d0)) <= DJI_JOIN_GAP or abs(s1 - s0) <= 1):
+                groups[-1].append(f)
+                continue
+        groups.append([f])
+    return groups
+
+
+def camera_parts(p):
+    """Every file of the recording video file `p` is part of: its DJI split parts, else just [p]."""
+    p = Path(p)
+    if not DJI_RE.fullmatch(p.stem):
+        return [p]
+    return next((g for g in dji_recordings(p.parent) if any(q.samefile(p) for q in g)), [p])
+
+
+def dji_source(raw, parts, a):
+    """resolve_input's answer for a DJI recording: its parts joined in order (a .bwehfiles list next to the work)."""
+    mid = a.id or file_match_id(parts[0])
+    lst = None
+    if not getattr(a, "print_id", False):
+        d = ROOT / "work" / mid
+        d.mkdir(parents=True, exist_ok=True)
+        lst = d / f"parts_{mid}{LIST_EXT}"
+        lst.write_text("".join(f"{q.resolve()}\n" for q in parts), encoding="utf-8")
+    return {"kind": "files", "input": raw, "mid": mid, "folder": parts[0].parent, "file": None,
+            "files": [str(q) for q in parts], "list": str(lst) if lst else None,
+            "title": parts[0].name if len(parts) == 1 else f"{parts[0].name} + {len(parts) - 1} more part(s)"}
 
 
 def file_match_id(p):

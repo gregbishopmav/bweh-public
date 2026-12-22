@@ -276,6 +276,15 @@ def court_warning(mid):
         return None
 
 
+def lens_warning(mid):
+    """Plain-words warning when the picture looks hazy or blurry (haze.warning: a smudged or wet lens), else None."""
+    try:
+        import haze
+        return haze.warning(mid)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def library():
     jobs = JOBS.snapshot()
     live = [j for j in jobs if j.get("mid") and j["status"] in ("queued", "running")]
@@ -326,6 +335,7 @@ def library():
             "deep_job": ({k: deep[mid].get(k) for k in ("id", "status", "step", "detail")} if mid in deep else None),
             "analysed": deep_done(mid),
             "court_warning": court_warning(mid),
+            "lens_warning": lens_warning(mid),
             "to_check": (check_count(mid, rv) if rv and not stale and not (read_json(d / "upload.json", None) or {}).get("url")
                          and not active.get(mid) else None),
             # step 2 of scoring (the user 2026-12-04): the video watched through in Preview cuts?
@@ -505,8 +515,11 @@ def inbox_scan():
     jobs = JOBS.snapshot() if JOBS else []
     active = {j.get("mid") for j in jobs if j["status"] in ("queued", "running")}
     items, gopro = [], {}
+    from autocut import DJI_RE, dji_recordings, file_match_id
+    for g in dji_recordings(d):      # DJI: one recording may be split into several files
+        items.append({"mid": file_match_id(g[0]), "input": str(g[0]), "files": [str(f) for f in g]})
     for q in sorted(Path(d).iterdir()):
-        if not q.is_file() or q.suffix.lower() not in VIDEO_EXT:
+        if not q.is_file() or q.suffix.lower() not in VIDEO_EXT or DJI_RE.fullmatch(q.stem):
             continue
         m = re.fullmatch(r"GX\d\d(\d{4})\.MP4", q.name, re.I)
         if m:
@@ -746,17 +759,26 @@ def inspect_input(raw):
                     e = ids.setdefault(m.group(1), {"id": m.group(1), "chapters": 0, "gb": 0.0})
                     e["chapters"] += 1
                     e["gb"] += q.stat().st_size / 1e9
+            dji = False
+            if not ids:                 # DJI camera: recordings found by time (a long one is split into parts)
+                from autocut import dji_recordings, file_match_id
+                for g in dji_recordings(p):
+                    i = file_match_id(g[0])
+                    ids[i] = {"id": i, "chapters": len(g), "gb": sum(q.stat().st_size for q in g) / 1e9}
+                dji = bool(ids)
             res.update(kind="folder", recordings=sorted(ids.values(), key=lambda x: x["id"]))
             for r in res["recordings"]:
                 r["gb"] = round(r["gb"], 1)
             if not ids:
                 return {"ok": False, "kind": "folder",
-                        "message": "No GoPro chapters (GX01xxxx.MP4 ...) in this folder. For one video, pick the file itself."}
+                        "message": "No GoPro chapters (GX01xxxx.MP4 ...) or DJI videos (DJI_….MP4) in this folder. "
+                                   "For one video, pick the file itself."}
             if len(ids) > 1:
                 res["message"] = "This folder holds several recordings: choose one."
                 res["mid"] = None
                 return res
-            res["message"] = "GoPro folder: {chapters} chapter(s), {gb} GB.".format(**res["recordings"][0])
+            res["message"] = ("DJI recording: {chapters} part(s), {gb} GB." if dji else
+                              "GoPro folder: {chapters} chapter(s), {gb} GB.").format(**res["recordings"][0])
         elif p.is_file():
             if p.suffix.lower() not in VIDEO_EXT:
                 return {"ok": False, "message": f"Not a video file ({', '.join(sorted(VIDEO_EXT))})."}
@@ -770,6 +792,9 @@ def inspect_input(raw):
         if r["kind"] == "folder" and res.get("kind") == "file":
             res["kind"] = "folder"
             res["message"] = "One GoPro chapter: its whole recording in that folder is used."
+        if r["kind"] == "files" and res.get("kind") == "file":
+            res["message"] = (f"One part of a DJI recording the camera split into {len(r['files'])} files: "
+                              f"all {len(r['files'])} are joined, in order.")
     except FetchError as e:
         if res.get("kind") == "url":
             res["mid"] = None      # id known after the download
