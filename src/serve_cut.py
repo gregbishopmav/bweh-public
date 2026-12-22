@@ -12,14 +12,15 @@ import os
 
 import numpy as np
 
-# 2026-12-21 (history "3268's extras"), OFF by default: CUT_RESERVE_HEARD=1 drops a fault + second serve pair when
+# 2026-12-21 (history "3268's extras"), ON by default since 2026-12-21 (owner's OK after a 3277 sound-path check: one
+# clip changed, closer to the edit; CUT_RESERVE_HEARD=0 = the old way): drops a fault + second serve pair when
 # nothing is heard at the "second serve". A real second serve is struck (and heard); on cold pose a player's arm raised
 # after a short point ended (3268: 3736, 3889, 4608) was taken for a re-serve, so the real point was treated as a fault
 # and its clip moved after it (a missed point + an extra).
 # Kept as before when the second serve lies inside the strike span (+ RESERVE_TOL) or a loud strike (serve_pose.LOUD_DB,
 # the fault rule's own "loud") is heard from 0.4 s before to 1.2 s after it: some real second serves fall after the
 # span (3274 4897, 3275 4526: 32-34 dB strikes 0.7 s after the arm-up). The rejected ones had none (or <= 15 dB).
-RESERVE_HEARD = os.environ.get("CUT_RESERVE_HEARD", "0") == "1"
+RESERVE_HEARD = os.environ.get("CUT_RESERVE_HEARD", "1") == "1"
 RESERVE_TOL = 0.5
 
 

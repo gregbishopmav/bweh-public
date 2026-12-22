@@ -7,7 +7,6 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 ## 2026.12.21 — Final video speed, DJI cameras
 
 - **Final video speed: speed yourself up to professional level!** In Match setup, and one last time before rendering: *As it happened* (1×), *Nobody will notice* (1.05×), *Make us look faster than we are* (1.10×) or *How we remember it* (1.15×). The whole scored video plays a touch faster, with the sound at its normal pitch, and each choice shows how much shorter it makes your video (about 2½ minutes off a 20-minute video at 1.15×). New matches start with your last choice.
-- Match setup is shorter (the note under **Guess winners again** is now its tooltip) and scrolls when it is still taller than your screen, with **Done** always at the bottom.
 - Playback speed has a new 1.25× step (1×, 1.25×, 1.5×, 2×), for watching a little quicker without it looking rushed.
 - **DJI action cameras** (Osmo Action and others): a long recording the camera split into several files is found and joined by itself. Pick any one part, the whole folder, or drop the files in your inbox folder.
 - **Hazy picture warning:** a fingerprint or water on the lens blurs everything, and Bweh then finds the court, the ball and the points less well. The match card now says so (a red **Hazy picture** chip), so you can wipe the lens before your next match.

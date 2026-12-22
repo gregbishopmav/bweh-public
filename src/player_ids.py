@@ -465,7 +465,8 @@ def break_units(D, gap=LINEUP_GAP):
 def compare_break(D, k, lo, hi, n=4, win=LINEUP_WIN):
     """The 4 people just before unit k vs just after: each side fitted on its own (<= win s, not past lo / hi),
     then each player's colour at the break compared WITHIN each half (never across the net: Cupertino). Returns
-    (similarity matrix before x after, matched pairs [(p_before, p_after, sim)])."""
+    (similarity matrix before x after, matched pairs [(p_before, p_after, sim)], partners changed?: the usual pairs
+    of the 8 units before vs the 8 after, people matched across the break)."""
     a = max(lo, int(np.searchsorted(D.tp, D.tp[k - 1] - win)))
     b = min(hi, int(np.searchsorted(D.tp, D.tp[k] + win)))
     side = []
@@ -473,17 +474,31 @@ def compare_break(D, k, lo, hi, n=4, win=LINEUP_WIN):
         E = sub(D, u0, u1)
         if E.npts < 3 or not starts(E, n, 1):
             return None
-        _, assign, _ = best_fit(E, n, m=8)
-        side.append(centroids(E, assign, n, SIGMA)[at])
-    Cb, Ca = side
+        _, assign, info = best_fit(E, n, m=8)
+        q = [u["pairing"] for u in info]
+        side.append((centroids(E, assign, n, SIGMA)[at], q[-8:] if at else q[:8]))
+    (Cb, qb), (Ca, qa) = side
     S = np.einsum("phd,qhd->pqh", Cb, Ca).mean(2)
     r, c = linear_sum_assignment(-S)
-    return S, [(int(x), int(y), round(float(S[x, y]), 3)) for x, y in zip(r, c)]
+    swapped = None
+    if n == 4:
+        from collections import Counter
+        back = {int(y): int(x) for x, y in zip(r, c)}
+        pairs = lambda q, m: frozenset(frozenset(m.get(x, x) for x in t) for t in PAIRS4[q])
+        tb = Counter(pairs(q, {}) for q in qb).most_common(1)[0][0]
+        ta = Counter(pairs(q, back) for q in qa).most_common(1)[0][0]
+        swapped = tb != ta
+    return S, [(int(x), int(y), round(float(S[x, y]), 3)) for x, y in zip(r, c)], swapped
 
 
 LINEUPS = __import__("os").environ.get("PID_LINEUPS", "1") == "1"
 LINEUP_THR = float(__import__("os").environ.get("PID_LINEUP_THR", "0"))     # research: a person this unlike = new
 LINK_THR = float(__import__("os").environ.get("PID_LINK_THR", "0.80"))       # the same person in a later line-up
+# ON by default since 2026-12-21 (owner's OK; PID_LINEUP_SWAP=0 = the old way): a partner swap among the same 4 people
+# with no score typed for it. Old way: the least-alike break (3276: 141, real 113; 3207 simulated: 55, real 39). Now:
+# the breaks after the previous change where the usual pairs differ either side, the one whose least-alike person is
+# MOST alike (nobody new): 113 and 39.
+LINEUP_SWAP = __import__("os").environ.get("PID_LINEUP_SWAP", "1") == "1"
 
 
 def norm_name(x):
@@ -576,7 +591,7 @@ def find_lineups(D, n, log=print):
     rows = told_lineups(getattr(D, "mid", None))
     groups = people_groups(rows)
     want = max(0, len(groups) - 1 - len(forced))
-    cuts, scored = [], {}
+    cuts, scored, swapped = [], {}, {}
     if want or LINEUP_THR > 0:
         for k in ks:
             # 20 min either side, across other breaks (3276: bounding each side by the next break left 5 points)
@@ -585,6 +600,7 @@ def find_lineups(D, n, log=print):
                 continue
             sims = sorted(x[2] for x in r[1])
             scored[k] = sims[0]
+            swapped[k] = r[2]
             log(f"  break before point {int(D.unit_point[k]) + 1} ({D.t_first[k] - D.t_last[k - 1]:.0f} s): "
                 f"same-person likeness {sims}")
             if LINEUP_THR > 0 and sims[0] < LINEUP_THR:
@@ -615,6 +631,12 @@ def find_lineups(D, n, log=print):
                 # break, looked MORE alike than 12 breaks with nobody new; 3276 without its scores: 128 s, the
                 # longest, is the change, while the least-alike break was 5 points late)
                 k = max(pool, key=lambda k: D.t_first[k] - D.t_last[k - 1])
+                used.add(k)
+                cuts.append(k)
+            elif (pool and LINEUP_SWAP and near is None and groups[j][0] == groups[j - 1][0]
+                  and [k for k in pool if swapped.get(k) and k > max(cuts, default=0)]):
+                # same people, new partners, no score (PID_LINEUP_SWAP): where the pairs change, nobody new
+                k = max((k for k in pool if swapped.get(k) and k > max(cuts, default=0)), key=lambda k: scored[k])
                 used.add(k)
                 cuts.append(k)
             elif pool:
