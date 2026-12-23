@@ -1637,6 +1637,10 @@ CHECKS = [
     ("thorough_cut", "Thorough cutting (overnight, slower)",
      "Also tracks the players at full resolution: 1-3 extra hours on the graphics card per match, for about 1 % "
      "better who-won guesses. Off = the cut is ready to review hours sooner (recommended)."),
+    ("more_points", "Find more missed points (recommended)",
+     "Looks again at the odd gaps between clips, where a quiet point may have been missed, by watching the players. "
+     "About 20-30 extra minutes for a 2-hour match. Finds most missed points; may add a few extra clips you remove "
+     "in Review. Needs a graphics card: skipped on a PC without one."),
 ]
 ADV = [
     ("use_ball", "Ball tracking for point ends", "Better end-of-point cuts (graphics card, a few minutes per match)."),
@@ -2278,6 +2282,8 @@ class MatchCard(QFrame):
             chips.append(chip("Court lines not confirmed", "bad"))
         if r.get("lens_warning"):
             chips.append(chip("Hazy picture", "bad"))
+        if r.get("end_check"):
+            chips.append(chip("Check the match end", "warn"))
         if r.get("archived"):
             chips.append(chip("Archived"))
         if r.get("recording_removed"):
@@ -2798,6 +2804,8 @@ class LibraryPage(QWidget):
             a.triggered.connect(lambda: win.open_review(r["mid"], players=True))
             if r.get("needs_start"):
                 mn.addAction("Pick the match start").triggered.connect(lambda: win.open_start(r["mid"]))
+            if r.get("end_check"):
+                mn.addAction("Check the match end").triggered.connect(lambda: win.open_review(r["mid"], end=True))
             mn.addAction("Open folder").triggered.connect(lambda: open_path(win.app.OUT / r["mid"]))
             mn.addAction("Rename…").triggered.connect(lambda: win.rename_match(r["mid"], r["title"]))
             mn.addSeparator()
@@ -3914,6 +3922,137 @@ class StartPage(QWidget):
     def close_page(self):
         if self.vp:
             self.vp.stop()
+
+
+# ---------------------------------------------------------------- Match end check
+class MatchEndDialog(QDialog):
+    """Match end (the owner 2026-12-22): people sometimes keep hitting after the match. A few seconds of a clip can't
+    show where a match ended, so this shows the raw footage with the last stretch of the timeline (clips as blocks,
+    the guessed extras darker) and the last clips with the breaks between them. Picking the last real point marks
+    every clip after it "not a point" (left out of the video, still in the list; match_end.py, Match.set_match_end)."""
+
+    SHOW = 16           # last clips listed
+
+    def __init__(self, rw):
+        super().__init__(rw)
+        self.rw, m = rw, rw.m
+        import app as appmod
+        self.setWindowTitle(f"Match end – {appmod.match_title(m.mid)}")
+        self.resize(1180, 820)
+        pts = [(p[0], p[1]) for p in m.points]
+        self.pts = pts
+        g = m.match_end_guess()
+        cur = (m.data.get("match_end") or {}).get("t")
+        import match_end as me
+        if cur is not None:
+            k = (me.after(pts, cur) or [len(pts)])[0]
+        elif g:
+            k = g[1]
+        else:
+            k = len(pts)
+        self.k = k                                  # first clip after the end (len = nothing after)
+        lay = QVBoxLayout(self)
+        txt = ("Sometimes people keep hitting after the match. Watch around the end, then pick the <b>last real point</b>: "
+               "the clips after it are marked <i>not a point</i> and left out of the video. Nothing is deleted: they stay "
+               "in the list, and <b>Keep every clip</b> puts them back.")
+        if g and cur is None:
+            txt += (f"<br><span style='color:#b36b00'>The app's guess: the match ended after point {g[1]} "
+                    f"(then a {round((pts[g[1]][0] - pts[g[1] - 1][1]) / 60)}-minute break and {len(pts) - g[1]} more "
+                    "clip(s)).</span>")
+        elif cur is not None:
+            txt += f"<br>Current end: after point {k} ({hms(cur, True)})."
+        n = QLabel(th(txt))
+        n.setWordWrap(True)
+        lay.addWidget(n)
+        sp = QSplitter(Qt.Horizontal)
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.vp = VideoPanel(self, time_fn=lambda s: "recording " + hms(s, True))
+        self.vp.load(rw.raw_file)
+        ll.addWidget(self.vp, 1)
+        self.tline = RawTimeline(self)
+        dur = max(pts[-1][1] + 120.0, 1.0) if pts else 1.0
+        self.tline.set_data(pts, set(), set(range(k, len(pts))), -1, dur)
+        lo = pts[max(0, min(k, len(pts)) - 8)][0] - 60 if pts else 0.0
+        hi = pts[-1][1] + 60 if pts else dur
+        self.tline.view, self.tline.zoomed = (max(0.0, lo), hi), True
+        self.tline.setToolTip("The last stretch of the match: clips are blocks, the ones after the end are darker. "
+                              "Click to watch that moment; drag across the top strip to zoom.")
+        self.tline.seekRequested.connect(lambda t: self.vp.seek(t, True))
+        self.vp.positionChanged.connect(self.tline.set_pos)
+        ll.addWidget(self.tline)
+        sp.addWidget(left)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.addWidget(QLabel(th("<span style='color:#5a6578'>The last clips, in recording time (click to watch)</span>")))
+        self.lst = QListWidget()
+        first = max(0, len(pts) - self.SHOW)
+        for i in range(first, len(pts)):
+            if i > first:
+                gap = pts[i][0] - pts[i - 1][1]
+                if gap >= 120:
+                    it = QListWidgetItem(f"      — {round(gap / 60)}-minute break —")
+                    it.setFlags(Qt.NoItemFlags)
+                    self.lst.addItem(it)
+            w = m.data.get("winners", {}).get(str(i))
+            tag = "  (not a point)" if w == "x" else ""
+            it = QListWidgetItem(f"Point {i + 1} · {hms(pts[i][0], True)} · {round(pts[i][1] - pts[i][0])} s{tag}")
+            it.setData(Qt.UserRole, i)
+            if i >= k:
+                it.setForeground(QColor(th("#8a8f98")))
+            self.lst.addItem(it)
+            if i == k - 1:
+                self.lst.setCurrentItem(it)
+        self.lst.itemClicked.connect(self._watch)
+        rl.addWidget(self.lst, 1)
+        sp.addWidget(right)
+        sp.setSizes([760, 380])
+        lay.addWidget(sp, 1)
+        bl = QHBoxLayout()
+        b = QPushButton("The match ends after the selected point")
+        b.setStyleSheet(th("QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"))
+        b.clicked.connect(self._use_selected)
+        bl.addWidget(b)
+        b = QPushButton("Keep every clip")
+        b.setToolTip("Nothing came after the match: put back any clips the match end left out.")
+        b.clicked.connect(lambda: self._apply(None))
+        bl.addWidget(b)
+        bl.addStretch(1)
+        b = QPushButton("Cancel")
+        b.clicked.connect(self.reject)
+        bl.addWidget(b)
+        lay.addLayout(bl)
+        if pts:                                     # start a minute before the last real point
+            QTimer.singleShot(0, lambda: self.vp.seek(max(0.0, pts[max(0, k - 1)][0] - 60.0), play=False))
+
+    def _watch(self, it):
+        i = it.data(Qt.UserRole)
+        if i is not None:
+            self.vp.seek(max(0.0, self.pts[i][0] - 3.0), True)
+
+    def _use_selected(self):
+        it = self.lst.currentItem()
+        i = it.data(Qt.UserRole) if it else None
+        if i is None:
+            QMessageBox.information(self, APP_NAME, "Click the last real point in the list first.")
+            return
+        self._apply(self.pts[i][1] + 0.5 if i < len(self.pts) - 1 else None)
+
+    def _apply(self, t):
+        log_event(f"match end: {t}")
+        n = self.rw.m.set_match_end(t)
+        self.vp.stop()
+        self.rw.scores = self.rw.m.scores()
+        self.rw.draw()
+        self.rw.status.setText(th(f"Match end set: {len(n)} clip(s) after it marked <i>not a point</i>." if t is not None
+                                  else "Every clip kept."))
+        self.accept()
+
+    def reject(self):
+        self.vp.stop()
+        super().reject()
 
 
 # ---------------------------------------------------------------- Players dialog
@@ -5098,6 +5237,13 @@ class ReviewWindow(QMainWindow):
         self.findbtn.setFocusPolicy(Qt.NoFocus)
         self.findbtn.clicked.connect(self.find_missing)
         hl3.addWidget(self.findbtn)
+        self.endbtn = QPushButton("Match end…")
+        self.endbtn.setToolTip("Leave out clips played after the match was over (a set for fun, practice).")
+        self.endbtn.setFocusPolicy(Qt.NoFocus)
+        self.endbtn.clicked.connect(lambda: MatchEndDialog(self).exec())
+        hl3.addWidget(self.endbtn)
+        import app as _appmod
+        self.endbtn.setVisible(_appmod.match_end_on())
         self.rmkbtn = QPushButton("Re-mark a stretch…")
         self.rmkbtn.setToolTip("Watch the raw footage straight through and mark each serve and who won (M). "
                                "Replaces the points in the stretch with yours.")
@@ -8976,7 +9122,7 @@ class MainWindow(QMainWindow):
         self.lib.sig = None
         self.lib.refresh()
 
-    def open_review(self, mid, players=False):
+    def open_review(self, mid, players=False, end=False):
         rw = self.reviews.get(mid)
         if rw:
             rw.showNormal()
@@ -8984,6 +9130,8 @@ class MainWindow(QMainWindow):
             rw.activateWindow()
             if players:
                 rw.open_players()
+            if end:
+                MatchEndDialog(rw).exec()
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -8999,6 +9147,8 @@ class MainWindow(QMainWindow):
         self.reviews[mid] = rw
         if not rw.restore_layout():
             rw.show()
+        if end:
+            QTimer.singleShot(300, lambda: MatchEndDialog(rw).exec())
 
     def _offer_report(self, j):
         what = j.get("title") or (f"Match {j['mid']}" if j.get("mid") else "A job")

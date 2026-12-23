@@ -41,6 +41,7 @@ JOBS_F = APPDIR / "jobs.json"
 sys.path.insert(0, str(SRC))
 
 import review                                           # noqa: E402  (review page routes + Match)
+import match_end                                       # noqa: E402  (clips after the match: guess)
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
 DEFAULTS = {
@@ -67,6 +68,8 @@ DEFAULTS = {
     "thorough_cut": False,         # "Thorough cutting (overnight, slower)": full-res player tracking (track_full.py,
                                    # 1-3 h GPU) in the cut job + the reader's visual end; off = fast, reader reads
                                    # whole clips (2026-11-28: ~1 point of who-won, not worth the wait before review)
+    "more_points": True,           # "Find more points": autocut --more-points (vcut.cut_gaps, ~20-30 min GPU; skipped
+                                   # on a PC without a usable graphics card). On by default: the owner 2026-12-22
     "show_training": True,         # Library: "Deep analysis (for training)" (off in a build shared with friends)
     "speed_pack_skip": "",         # "Don't ask again" for this graphics-card speed-up (speed_pack.py kind)
     "speed_note_seen": False,      # the one-time "no graphics card speed-up for this PC" note was shown
@@ -117,6 +120,11 @@ def shared_copy():
 
 
 SHARED = shared_copy()
+
+
+def match_end_on():
+    """Match end (match_end.py, 2026-12-22) waits for the owner's OK before friends get it: off in a shared copy."""
+    return not SHARED or os.environ.get("BWEH_MATCH_END") == "1"
 
 
 def load_settings():
@@ -336,6 +344,9 @@ def library():
             "analysed": deep_done(mid),
             "court_warning": court_warning(mid),
             "lens_warning": lens_warning(mid),
+            # clips after a very long break late in the match, end not yet checked (match_end.py, 2026-12-22)
+            "end_check": (match_end_on() and not score.get("match_end") and bool(pts)
+                          and match_end.guess([(p["s"], p["e"]) for p in pts]) is not None),
             "to_check": (check_count(mid, rv) if rv and not stale and not (read_json(d / "upload.json", None) or {}).get("url")
                          and not active.get(mid) else None),
             # step 2 of scoring (the user 2026-12-04): the video watched through in Preview cuts?
@@ -816,6 +827,7 @@ STEPS = [  # (substring of an autocut stdout line, step shown to the user)
     ("full-match pose (", "Body pose over the whole match (optional, for cutting)"),
     ("serve detection by pose", "Finding serves (body pose)"),
     ("ball tracking inside each point", "Tracking the ball for point ends"),
+    ("find more points: tracking", "Looking again at the gaps between clips (Find more points)"),
 ]
 
 
@@ -951,6 +963,8 @@ class Jobs:
             c.append("--no-ball")
         if not s.get("use_pose", True):
             c.append("--no-pose")
+        if s.get("more_points"):
+            c.append("--more-points")
         if s.get("delete_source") and j["render"]:
             c.append("--delete-source")
         return c

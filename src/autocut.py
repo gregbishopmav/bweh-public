@@ -255,6 +255,8 @@ def main():
     ap.add_argument("--skip-warmup", action="store_true",
                     help="looking for the match start (the app's first job): find it from the players first and only "
                          "analyse (pose, ball) candidates from shortly before it; earlier ones are listed unanalysed")
+    ap.add_argument("--more-points", action="store_true",
+                    help="Find more points (slower): track the players in the odd gaps between clips (vcut.cut_gaps)")
     ap.add_argument("--no-gap-scan", action="store_true", help="skip the pose scan for points the audio missed")
     ap.add_argument("--full-pose-fps", type=float, default=None,
                     help="pose over the whole match at this many frames/s before cutting (default BWEH_FULL_POSE_FPS / "
@@ -569,6 +571,22 @@ def main():
                 print("  " + line, flush=True)
         except Exception as ex:  # noqa: BLE001
             print(f"visual end skipped: {ex!r}", flush=True)
+    import vcut as _vc
+    if a.more_points and not _vc.ADD_ON:
+        import gpu as _gpu
+        if not (_gpu.torch_gpu() or _gpu.dml()):        # hours on the processor: not worth it there
+            print("find more points: skipped (no graphics card)", flush=True)
+            a.more_points = False
+    if (_vc.ADD_ON or a.more_points) and not a.no_pose and pts:   # 2026-12-22: points the sound missed (off by default)
+        try:
+            vcut = _vc
+            # the setting tracks only the odd gaps between clips; CUT_VISION_ADD=1 (tests) the whole match
+            vis = vcut.cut(mid, a.start) if _vc.ADD_ON else vcut.cut_gaps(
+                mid, [w for w in vcut.gap_windows(pts) if a.start is None or w[1] > a.start])
+            pts, added = vcut.add_missing([list(p) for p in pts], vis, lo=a.start)
+            print(f"  vision additions: {len(added)} point(s) the sound missed, seen from the players' movement", flush=True)
+        except Exception as ex:  # noqa: BLE001  (never lose the cut over this optional step)
+            print(f"vision additions skipped: {ex!r}", flush=True)
     DUMP["pts_final"] = [list(p) for p in pts]
     if os.environ.get("AUTOCUT_DUMP"):
         Path(os.environ["AUTOCUT_DUMP"]).write_bytes(pickle.dumps(DUMP))

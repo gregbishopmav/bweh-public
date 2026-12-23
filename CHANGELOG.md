@@ -4,6 +4,12 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.22 — Fewer missed points
+
+- **Fewer missed points when the sound is quiet.** Soft hitting can be too quiet for Bweh to hear, so a point went missing from the cut. Now Bweh also watches the players in the suspicious gaps between clips and puts back the points it sees played: in our tests it found about 6 of every 10 points that used to go missing. Cutting takes about 20–30 minutes longer for a 2-hour match, and you may see an extra clip now and then to remove in Review. Needs a graphics card; turn it off in Settings with **Find more missed points**.
+
+---
+
 ## 2026.12.21 — Final video speed, DJI cameras
 
 - **Final video speed: speed yourself up to professional level!** In Match setup, and one last time before rendering: *As it happened* (1×), *Nobody will notice* (1.05×), *Make us look faster than we are* (1.10×) or *How we remember it* (1.15×). The whole scored video plays a touch faster, with the sound at its normal pitch, and each choice shows how much shorter it makes your video (about 2½ minutes off a 20-minute video at 1.15×). New matches start with your last choice.

@@ -402,22 +402,97 @@ def cut(mid, start=None, log=print):
     k0, k1 = int(t0 * FPS), int(P.k.max()) + 1 if len(P.k) else int(t0 * FPS)
     if k1 <= k0:
         return []
-    F = frame_features(P, k0, k1)
-    single = is_singles(F)
-    if single:
-        F = frame_features(P, k0, k1, singles=True)
-        log("vision cut: singles (about two players on court): singles model", flush=True)
-    p = inplay_curve(prep(F), load_model(SMODEL if single else MODEL))
-    ev = sp.serve_events(P, t0, k1 / FPS)
+    return _cut_spans(mid, P, [(k0, k1, t0)], log)
+
+
+def _cut_spans(mid, P, spans, log=print):
+    """Vision clips from the frame spans [(k0, k1[, serve search from t s])], each through the network on its own."""
     import pickle
+    import serve_pose as sp
+    single = is_singles(np.vstack([frame_features(P, q[0], q[1]) for q in spans]))
+    if single:
+        log("vision cut: singles (about two players on court): singles model", flush=True)
+    model = load_model(SMODEL if single else MODEL)
     om = SOMODEL if single else OMODEL
     oclf = pickle.loads(om.read_bytes()) if om.exists() else None
-    pts = segment(p, F, ev, t_off=k0 / FPS, oclf=oclf)
-    log(f"vision cut: {len(pts)} points from the players' movement ({len(ev)} serves seen)", flush=True)
-    if end_snap_on() and EMODEL.exists() and pts:
-        rows = end_candidates(p, F, load_hits(mid), pts, t_off=k0 / FPS)
-        if rows:
-            eclf = pickle.loads(EMODEL.read_bytes())
-            pts, n = snap_ends(pts, rows, eclf.predict_proba(np.array([x for _, _, x in rows], np.float64))[:, 1])
-            log(f"vision cut: {n} of {len(pts)} ends moved to the last strike heard on our court", flush=True)
-    return pts
+    eclf = pickle.loads(EMODEL.read_bytes()) if end_snap_on() and EMODEL.exists() else None
+    H = load_hits(mid) if eclf is not None else None
+    out, n_ev, n_snap = [], 0, 0
+    for q in spans:
+        k0, k1 = q[0], q[1]
+        F = frame_features(P, k0, k1, singles=single)
+        p = inplay_curve(prep(F), model)
+        ev = sp.serve_events(P, q[2] if len(q) > 2 else k0 / FPS, k1 / FPS)
+        pts = segment(p, F, ev, t_off=k0 / FPS, oclf=oclf)
+        n_ev += len(ev)
+        if eclf is not None and pts:
+            rows = end_candidates(p, F, H, pts, t_off=k0 / FPS)
+            if rows:
+                pts, n = snap_ends(pts, rows, eclf.predict_proba(np.array([x for _, _, x in rows], np.float64))[:, 1])
+                n_snap += n
+        out += pts
+    log(f"vision cut: {len(out)} points from the players' movement ({n_ev} serves seen)", flush=True)
+    if eclf is not None and out:
+        log(f"vision cut: {n_snap} of {len(out)} ends moved to the last strike heard on our court", flush=True)
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- "Find more points" (2026-12-22): gaps only
+# The points the sound misses leave an odd gap between its clips: longer than the time between two points, shorter
+# than a change of ends. Held out on 8 matches, 22 of the 23 points vision added back sat in a 40-200 s gap, and those
+# gaps are 20-40 % of a match, so tracking the players only there costs about a third of a full-match run.
+GAP_MIN, GAP_MAX = 40.0, 200.0
+GAP_MARGIN = 10.0       # s of the sound clips either side, so the network sees the play before and after the gap
+
+
+def gap_windows(sound, g0=GAP_MIN, g1=GAP_MAX, mg=GAP_MARGIN):
+    """[(t0, t1)] around the gaps between consecutive sound clips that are g0-g1 s long."""
+    s = sorted(sound, key=lambda q: q[0])
+    return [(max(0.0, s[i][1] - mg), s[i + 1][0] + mg) for i in range(len(s) - 1)
+            if g0 <= s[i + 1][0] - s[i][1] <= g1]
+
+
+def cut_gaps(mid, windows, log=print):
+    """Vision clips inside the windows only: pose is computed (and cached) just there."""
+    import serve_pose as sp
+    import serve_cut
+    if not windows:
+        log("find more points: no odd gaps between the clips: nothing to look at", flush=True)
+        return []
+    serve_cut.ensure_court(mid)
+    tot = sum(b - a for a, b in windows)
+    log(f"find more points: tracking the players in {len(windows)} gaps ({tot / 60:.0f} min of video)", flush=True)
+    glog = lambda m, **k: log(m.replace("full-match pose", "gap pose"), **k)   # keeps the job's step label
+    for a, b in windows:
+        sp.ensure_full(mid, 1, t0=a, t1=b, log=glog)
+    P = sp.Pose(mid)
+    spans = [(int(a * FPS), int(b * FPS)) for a, b in windows if b - a >= 5.0]
+    return _cut_spans(mid, P, spans, log) if spans else []
+
+
+# ---------------------------------------------------------------- sound cut + vision additions (2026-12-22)
+# Quiet hitters (3277): some points have strikes too soft for the sound cutter, so it never proposes them. The vision
+# cut sees the players play them. CUT_VISION_ADD=1 adds the vision clips no sound clip covers (within the match:
+# between the first and last sound clip), when the in-play network is sure (conf >= ADD_THR). Held-out test on 8
+# matches (vision = leave-one-match-out models): missed 38 -> 15, extras 20 -> 27 (docs/history.md 2026-12-22).
+ADD_ON = os.environ.get("CUT_VISION_ADD", "0") == "1"
+ADD_THR = float(os.environ.get("CUT_VISION_ADD_THR", "0.8"))
+ADD_PAD = 2.0           # a vision clip within this many seconds of a sound clip is the same point, not a new one
+
+
+def add_missing(sound, vis, thr=ADD_THR, pad=ADD_PAD, lo=None):
+    """sound = [[s, e, p], ...] (the final sound cut), vis = [(s, e, conf), ...] -> (sound + added, added)."""
+    if not sound:
+        return list(sound), []
+    lo = sound[0][0] if lo is None else max(lo, sound[0][0])
+    hi = sound[-1][1]
+    add = []
+    for v in vis:
+        a, b = float(v[0]), float(v[1])
+        c = float(v[2]) if len(v) > 2 else 1.0
+        if c < thr or a < lo or b > hi:
+            continue
+        if any(min(b, y) - max(a, x) > -pad for x, y, *_ in sound):
+            continue
+        add.append([a, b, c])
+    return sorted(list(sound) + add, key=lambda q: q[0]), add

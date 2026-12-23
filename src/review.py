@@ -255,7 +255,7 @@ class Match:
     # tool while the page is open) is kept on save and picked up again by reload_foreign()
     OWN = ("lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
            "first_servers",
-           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "cleared", "layout", "texts", "watched", "keep_clips")
+           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "cleared", "layout", "texts", "watched", "keep_clips", "match_end")
 
     def save(self):
         disk = {}
@@ -986,6 +986,32 @@ class Match:
         self.data["keep_clips"] = kc
         self.save()
         return on
+
+    # ---- match end (the owner 2026-12-22, src/match_end.py): clips after it are marked "not a point"; it remembers
+    # which ones it marked so moving the end or "keep everything" undoes only those
+    def match_end_guess(self):
+        import match_end
+        return match_end.guess([(p[0], p[1]) for p in self.points])
+
+    def set_match_end(self, t):
+        """t = raw second the match ended (clips starting after it are not points), or None = keep every clip."""
+        import match_end
+        self.push_undo("match end")
+        W = self.data.setdefault("winners", {})
+        old = self.data.get("match_end") or {}
+        # marked clips are remembered by their raw start time: adding / removing clips renumbers them
+        for i, p in enumerate(self.points):
+            if (any(abs(p[0] - m) < 0.6 for m in old.get("marked") or []) and W.get(str(i)) == "x"
+                    and str(i) not in (self.data.get("keep_clips") or {})):
+                W.pop(str(i), None)
+        marked = []
+        for i in match_end.after([(p[0], p[1]) for p in self.points], t):
+            if str(i) not in W:
+                W[str(i)] = "x"
+                marked.append(round(float(self.points[i][0]), 2))
+        self.data["match_end"] = {"t": None if t is None else round(float(t), 2), "marked": marked}
+        self.save()
+        return marked
 
     def setup(self, body):
         for k in ("names", "first_server", "match_tb", "show_guesses", "ending", "title", "kind", "title_auto",
