@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (QMenu, QCompleter, QSystemTrayIcon, QToolButton, 
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 PORTABLE = (ROOT / "runtime" / "python.exe").exists()
-LOW_CONF = 0.65          # suggested winners below this confidence are highlighted for checking
+LOW_CONF = 0.55          # = review.CHECK_LOW: suggested winners below this are highlighted for checking
 APP_NAME = "Bweh"
 RELEASES = "https://github.com/gregbishopmav/bweh-public/releases/latest"
 
@@ -307,8 +307,11 @@ def _dark_palette():
     return p
 
 
-def chip(text, color=None):
+def chip(text, color=None, href=None):
+    """A status dot + text on a match card; with href, a link the card opens (the chip asks you to do something)."""
     c = {"ok": "#1f8f5a", "warn": "#b36b00", "bad": "#c4314b", "gold": "#8a6d00", None: "#5a6578"}.get(color, color)
+    if href:
+        return f"<a href='{href}' style='color:{c}'>&#9679; {esc(text)}</a>"
     return f"<span style='color:{c}'>&#9679; {esc(text)}</span>"
 
 
@@ -1602,49 +1605,127 @@ class PlayerDialog(QDialog):
 
 
 # ---------------------------------------------------------------- cut settings form (New match + Settings)
+STRAIGHTEN = [("zoom", "Zoom to fill", "Rotate it level and zoom in just enough to hide the corners (recommended)"),
+              ("blur", "Blurred corners", "Rotate it level with no zoom; the corners are filled with a blur"),
+              ("off", "Off", "Leave the footage as filmed")]
+
+
+def look_options():
+    """How your videos look (2026-12-23): [(settings key, match key, label, [(value, text)])]. Settings holds the
+    defaults; Before rendering changes one match and can make its choice the default."""
+    import review
+    from scoreboard_overlay import STYLES
+    return [
+        ("straighten", "straighten", "Straighten a tilted camera", [(v, t) for v, t, _ in STRAIGHTEN]),
+        ("board_style_default", "board_style", "Scoreboard",
+         [(k, v["label"]) for k, v in STYLES.items()] + [("none", "None (no scoreboard)")]),
+        ("watermark_default", "watermark", "Bweh mark", list(review.Match.WATERMARKS.items())),
+        ("ending_default", "ending", "Ending", list(review.Match.ENDINGS.items())),
+        ("video_speed_default", "video_speed", "Final video speed",
+         [(v, f"{n} ({_spd(v)})") for v, n in review.Match.SPEEDS]),
+    ]
+
+
+def look_default(s, skey):
+    v = s.get(skey)
+    return float(v or 1.0) if skey == "video_speed_default" else v
+
+
+def scoreboard_pixmap(style, names=("Name1/Name2", "Name3*/Name4"), big=True):
+    """A sample score box in `style` on a grey court-like ground (None for no scoreboard)."""
+    if not style or style == "none":
+        return None
+    from scoreboard_overlay import draw
+    from scoring import State
+    im = draw(State(sets=((6, 4),), games=(3, 5), points=(1, 3), server=1), tuple(names), scale=0.5,
+              out_scale=0.5, style=style, tag="SET POINT" if big else None)
+    bg = QPixmap(im.width + 16, im.height + 16)
+    bg.fill(QColor(th("#7d8fa6")))
+    p = QPainter(bg)
+    p.drawImage(8, 8, QImage(im.tobytes("raw", "RGBA"), im.width, im.height, im.width * 4,
+                             QImage.Format_RGBA8888).copy())
+    p.end()
+    return bg
+
+
+class LookForm(QWidget):
+    """Settings → How your videos look: one dropdown per look option (the defaults new matches start with)."""
+    def __init__(self, s, parent=None):
+        super().__init__(parent)
+        f = QFormLayout(self)
+        f.setContentsMargins(0, 0, 0, 0)
+        self.boxes = {}
+        for skey, _, label, opts in look_options():
+            b = QComboBox()
+            b.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            for v, t in opts:
+                b.addItem(t, v)
+            self.boxes[skey] = b
+            if skey == "board_style_default":          # the owner: it must show what it looks like
+                self.pv = QLabel()
+                r = QHBoxLayout()
+                r.addWidget(b)
+                r.addWidget(self.pv)
+                r.addStretch(1)
+                f.addRow(label, r)
+                b.currentIndexChanged.connect(lambda _: self._preview())
+            else:
+                r = QHBoxLayout()
+                r.addWidget(b)
+                r.addStretch(1)
+                f.addRow(label, r)
+        self.set(s)
+        self._preview()
+
+    def _preview(self):
+        try:
+            pm = scoreboard_pixmap(self.boxes["board_style_default"].currentData())
+            self.pv.setPixmap(pm) if pm else self.pv.clear()
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"style preview failed: {ex}")
+
+    def set(self, s):
+        for skey, b in self.boxes.items():
+            b.setCurrentIndex(max(0, b.findData(look_default(s, skey))))
+
+    def get(self):
+        return {k: b.currentData() for k, b in self.boxes.items()}
+
+
 CUT_FIELDS = [
-    ("straighten", "Straighten a tilted camera (finished videos)", [
-        ("zoom", "Zoom to fill", "Rotate it level and zoom in just enough to hide the corners (recommended)"),
-        ("blur", "Blurred corners", "Rotate it level with no zoom; the corners are filled with a blur"),
-        ("off", "Off", "Leave the footage as filmed")]),
     ("show_faults", "First-serve faults and lets", [
         (False, "Cut them", "Keep second serves only (recommended)"),
         (True, "Show them", "Keep the fault before the second serve")]),
     ("start_new_game", "Start of the first point of each game", [
-        ("low", "Low: a few bounces early", "Include the server bouncing the ball (a moment to see who serves)"),
-        ("high", "High: at the toss", "Start right at the serve toss")]),
+        ("low", "A few bounces before the serve", "Include the server bouncing the ball (a moment to see who serves)"),
+        ("high", "At the serve toss", "Start right at the serve toss")]),
     ("start_other", "Start of every other point", [
-        ("low", "Low: a few bounces early", "Include the bounces before the serve"),
-        ("high", "High: at the toss", "Start right at the serve toss (recommended)")]),
+        ("low", "A few bounces before the serve", "Include the bounces before the serve"),
+        ("high", "At the serve toss", "Start right at the serve toss (recommended)")]),
     ("end", "End of each point", [
-        ("low", "Low: wait longer", "Almost never cuts a point short; some dead time after"),
+        ("low", "Wait longer", "Almost never cuts a point short; some dead time after"),
         ("medium", "Medium", "Waits for the last ball to land (recommended)"),
-        ("high", "High: cut tight", "Shortest video; may cut before the last ball lands")]),
+        ("high", "Cut tight", "Shortest video; may cut before the last ball lands")]),
+    # one choice for what used to be two linked checkboxes (confirm_start + auto_start), 2026-12-23
+    ("match_start", "Match start (the first real point, after the warm-up)", [
+        ("auto", "Let Bweh decide", "Bweh picks the first point and carries on; it stops and asks only when it has "
+                                    "no idea, and the card says Start guessed · check it when it isn't sure "
+                                    "(recommended)"),
+        ("ask", "Always let me pick", "The cut stops after finding the points so you click the first real point")]),
 ]
-CHECKS = [
+FILE_CHECKS = [                                 # shown under Files, beside the inbox folder (2026-12-23)
     ("auto_cut_inbox", "Start cutting new footage in the inbox by itself",
      "As soon as a recording has finished copying into the inbox folder (its size stops changing for 1.5 min), the "
      "cut starts with these settings and a notification says so. Off = click Cut it on the Library's yellow bar."),
-    ("confirm_start", "Let me confirm the match start before the video is made",
-     "The app stops after finding the points so you can click the first real point (skips the warm-up). Recommended."),
-    ("auto_start", "...unless the app can make a guess",
-     "The cut carries on from the app's own start: the end of the warm-up when it's clear (four at the baselines, a "
-     "break, then doubles play), else its best guess, and the Library card then says Start guessed · check it. "
-     "Change it later on the Match start tab. It still asks when it has no guess at all. Off = always ask."),
     ("delete_source", "Delete the downloaded video after cutting",
      "Saves disk (about 1 GB per hour of 1080p). Only the download or the app's own copy is deleted, never your files "
      "or GoPro chapters. It is downloaded again if a later render needs it."),
-    ("thorough_cut", "Thorough cutting (overnight, slower)",
-     "Also tracks the players at full resolution: 1-3 extra hours on the graphics card per match, for about 1 % "
-     "better who-won guesses. Off = the cut is ready to review hours sooner (recommended)."),
+]
+CHECKS = [
     ("more_points", "Find more missed points (recommended)",
      "Looks again at the odd gaps between clips, where a quiet point may have been missed, by watching the players. "
      "About 20-30 extra minutes for a 2-hour match. Finds most missed points; may add a few extra clips you remove "
      "in Review. Needs a graphics card: skipped on a PC without one."),
-]
-ADV = [
-    ("use_ball", "Ball tracking for point ends", "Better end-of-point cuts (graphics card, a few minutes per match)."),
-    ("use_pose", "Serve detection (body pose)", "Finds the first point of each game and faults left inside a clip."),
 ]
 
 
@@ -1654,32 +1735,41 @@ class CutForm(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.groups, self.checks = {}, {}
+        # one row per choice (the owner 2026-12-23: the boxes took too much height): the choices side by side, and
+        # what the picked one does in grey after them (each choice's own line is its tooltip)
+        fl = QFormLayout()
+        fl.setVerticalSpacing(6)
         for k, q, opts in CUT_FIELDS:
-            box = QGroupBox(q)
-            bl = QHBoxLayout(box)
+            row = QHBoxLayout()
             g = QButtonGroup(self)
             for n, (v, t, d) in enumerate(opts):
                 rb = QRadioButton(t)
                 rb.setToolTip(th(d))
                 rb.setProperty("val", json.dumps(v))
                 g.addButton(rb, n)
-                col = QVBoxLayout()
-                col.addWidget(rb)
-                dl = QLabel(th(d))
-                dl.setWordWrap(True)
-                dl.setStyleSheet(th("color:#5a6578; margin-left:22px"))
-                col.addWidget(dl)
-                bl.addLayout(col, 1)
+                row.addWidget(rb)
+            dl = QLabel()
+            dl.setWordWrap(True)
+            dl.setStyleSheet(th("color:#5a6578; margin-left:10px"))
+            row.addWidget(dl, 1)
+            g.idToggled.connect(lambda i, on, dl=dl, opts=opts: on and dl.setText(th(opts[i][2])))
             self.groups[k] = (g, opts)
-            lay.addWidget(box)
+            fl.addRow(q.split(" (")[0], row)
+        lay.addLayout(fl)
         for k, q, d in CHECKS:
             lay.addWidget(self._check(k, q, d))
-        adv = QGroupBox("Advanced")
-        al = QVBoxLayout(adv)
-        for k, q, d in ADV:
-            al.addWidget(self._check(k, q, d))
-        lay.addWidget(adv)
         self.set(s)
+
+    def file_checks(self, s):
+        """FILE_CHECKS as one widget, for the Settings page's Files box (they are still this form's checks)."""
+        w = QWidget(self)               # owned by the form until a layout takes it
+        l = QVBoxLayout(w)
+        l.setContentsMargins(0, 0, 0, 0)
+        for k, q, d in FILE_CHECKS:
+            l.addWidget(self._check(k, q, d))
+        for k, _, _ in FILE_CHECKS:
+            self.checks[k].setChecked(bool(s.get(k)))
+        return w
 
     def _check(self, k, q, d):
         w = QWidget()
@@ -1695,6 +1785,7 @@ class CutForm(QWidget):
         return w
 
     def set(self, s):
+        s = dict(s, match_start="auto" if (s.get("auto_start", True) or not s.get("confirm_start", True)) else "ask")
         for k, (g, opts) in self.groups.items():
             for n, (v, _, _) in enumerate(opts):
                 if s.get(k) == v:
@@ -1709,6 +1800,9 @@ class CutForm(QWidget):
                 o[k] = opts[g.checkedId()][0]
         for k, cb in self.checks.items():
             o[k] = cb.isChecked()
+        ms = o.pop("match_start", None)
+        if ms:
+            o["confirm_start"], o["auto_start"] = True, ms == "auto"
         return o
 
 
@@ -2198,6 +2292,13 @@ class MatchCard(QFrame):
         self._press = None
         super().mouseReleaseEvent(e)
 
+    def contextMenuEvent(self, e):
+        """Right-click a card: the same menu as a row in the Details view (the owner 2026-12-22: it did nothing)."""
+        lib = getattr(self.win, "lib", None)
+        mn = lib._build_menu([self.r]) if lib is not None and hasattr(lib, "_build_menu") else None
+        if mn is not None:
+            mn.exec(e.globalPos())
+
     def __init__(self, win, r):
         super().__init__()
         self.win, self.r = win, r
@@ -2259,7 +2360,7 @@ class MatchCard(QFrame):
         if r.get("job"):
             chips.append(chip("queued" if r["job"]["status"] == "queued" else r["job"]["step"], "gold"))
         if r.get("needs_start"):
-            chips.append(chip("Pick the match start", "warn"))
+            chips.append(chip("Pick the match start", "warn", href="start"))
         elif r.get("start_unsure"):           # carried on with an unsure guess: check the first point
             chips.append(chip("Start guessed · check it", "warn"))
         if r["points"]:
@@ -2283,7 +2384,7 @@ class MatchCard(QFrame):
         if r.get("lens_warning"):
             chips.append(chip("Hazy picture", "bad"))
         if r.get("end_check"):
-            chips.append(chip("Check the match end", "warn"))
+            chips.append(chip("Check the match end", "warn", href="end"))
         if r.get("archived"):
             chips.append(chip("Archived"))
         if r.get("recording_removed"):
@@ -2302,6 +2403,15 @@ class MatchCard(QFrame):
             chips.append(chip("On YouTube", "ok"))
         c = QLabel(th(" &nbsp; ".join(chips)))
         c.setWordWrap(True)
+        c.setTextInteractionFlags(Qt.LinksAccessibleByMouse)     # the underlined chips open what they ask for
+        c.setContextMenuPolicy(Qt.NoContextMenu)                  # right-click falls through to the card's menu
+
+        def _chip(href, mid=r["mid"]):
+            if href == "start":
+                win.open_start(mid)
+            elif href == "end":
+                win.open_start(mid)               # the match end sits beside the start
+        c.linkActivated.connect(_chip)
         lay.addWidget(c)
         pg = (r.get("job") or {}).get("progress")
         if pg:                                   # "Step 9 of 16 · about 35 min left"; every step on a click
@@ -2353,9 +2463,11 @@ class MatchCard(QFrame):
         row = QGridLayout()
         hot = "QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"   # = the ▶ step
         # buttons in workflow order, numbered like the step line above them
-        b = QPushButton("3 · Match start && cut")
+        b = QPushButton("3 · Match start && end" if win.app.match_end_on() else "3 · Match start && cut")
         b.setToolTip("Pick where the real match begins (after the warm-up). This cuts the match, or cuts it again "
-                     "with the latest cutting rules (your marks are kept only if the points don't change).")
+                     "with the latest cutting rules (your marks are kept only if the points don't change)."
+                     + (" Also where you pick the match end, if people kept hitting afterwards."
+                        if win.app.match_end_on() else ""))
         b.setEnabled(bool(r["points"]))
         b.clicked.connect(lambda: win.open_start(r["mid"]))
         if step == 3:
@@ -3759,7 +3871,8 @@ class StartPage(QWidget):
         self.d = d
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
-        top.addWidget(QLabel(th(f"<b style='font-size:14pt'>Match start: {esc(d['title'])}</b>")))
+        top.addWidget(QLabel(th(f"<b style='font-size:14pt'>Match start{' &amp; end' if d.get('end_on') else ''}: "
+                                f"{esc(d['title'])}</b>")))
         top.addStretch(1)
         lay.addLayout(top)
         cands = d["candidates"]
@@ -3790,6 +3903,26 @@ class StartPage(QWidget):
         n = QLabel(th(txt))
         n.setWordWrap(True)
         lay.addWidget(n)
+        if d.get("end_on"):                      # the match end: same decision as the start, at the other end
+            er = QHBoxLayout()
+            if d.get("end_t") is not None:
+                et = f"<b>Match end:</b> set by you: clips after {hms(d['end_t'], True)} are left out of the video."
+            elif d.get("end_guess") is not None:
+                et = (f"<b>Match end:</b> <span style='color:#b36b00'>it looks like people kept hitting after the "
+                      f"match</span> (a long break, then more clips from {hms(d['end_guess'], True)}). Check it.")
+            else:
+                et = "<b>Match end:</b> every clip to the end of the recording is kept."
+            el = QLabel(th(et))
+            el.setWordWrap(True)
+            er.addWidget(el, 1)
+            eb = QPushButton("Pick the match end…")
+            eb.setToolTip("Watch the end of the recording and pick the last real point: the clips after it (a set "
+                          "for fun, practice) are left out of the video. Nothing is deleted.")
+            eb.clicked.connect(lambda: win.open_review(mid, end=True))
+            if d.get("end_guess") is not None and d.get("end_t") is None:
+                eb.setStyleSheet(th("QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"))
+            er.addWidget(eb)
+            lay.addLayout(er)
         sp = QSplitter(Qt.Horizontal)
         left = QWidget()
         ll = QVBoxLayout(left)
@@ -5093,6 +5226,14 @@ class ReviewWindow(QMainWindow):
                 m.data["video_speed"] = float(win.app.load_settings().get("video_speed_default", 1.0) or 1.0)
             except Exception:  # noqa: BLE001
                 pass
+        for k, sk in (("board_style", "board_style_default"), ("ending", "ending_default")):   # 2026-12-23
+            if k not in m.data:
+                try:
+                    v = win.app.load_settings().get(sk)
+                    if v:
+                        m.data[k] = v
+                except Exception:  # noqa: BLE001
+                    pass
         self.cur = 0
         self.rp_start = None
         self.rp_k = None
@@ -5627,34 +5768,15 @@ class ReviewWindow(QMainWindow):
         self.kindbox.currentTextChanged.connect(lambda _: self._auto_title())
         self.nA.setPlaceholderText("Name1/Name2")
         self.nB.setPlaceholderText("Name3/Name4")
-        if m.players:
-            # the user 2026-12-02: typing the teams here looked like the way to do it, but who is who comes from the
-            # court picture; so with players found, the picture is the one place to name them and the team boxes
-            # only show the result
-            self.pbtn.setText("Name the players on the court picture…")
-            self.pbtn.setStyleSheet(th("QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"))
-            form.addRow("Players", self.pbtn)
-            for e in (self.nA, self.nB):
-                e.setReadOnly(True)
-                e.setToolTip("Made from the player names. To change or swap them, use the court picture above.")
-                e.setPlaceholderText("from the court picture")
-            form.addRow("Team 1 – near end at the 1st point", self.nA)
-            form.addRow("Team 2 – far end at the 1st point", self.nB)
-        else:
-            form.addRow("Team 1 – near end at the 1st point (key 1)", self.nA)
-            form.addRow("Team 2 – far end at the 1st point (key 2)", self.nB)
-            QWidget.setTabOrder(self.nA, self.nB)
-        row = QHBoxLayout()
-        row.addWidget(self.fs)
-        row.addWidget(self.srvbtn)
-        row.addStretch(1)
-        form.addRow("Serves first", row)
-        self.setsed = SetsEditor(self._save_sets)
-        self.setsed.set_from(m.data)
-        form.addRow("What was played", self.setsed)
+        # 2026-12-23: Match setup = the facts about the match. With players found, who is who comes from the court
+        # picture (Players), so the team and serves-first rows give way to one "Who's who" row under From the video;
+        # the look of the video (scoreboard, mark, ending, speed, straighten) is in Before rendering.
         self.lued = LineupsEditor(self._save_lineups, singles=(m.data.get("format") == "singles"))
         self.lued.set_rows(m.lineups_told())
         form.addRow("Who played", self.lued)
+        self.setsed = SetsEditor(self._save_sets)
+        self.setsed.set_from(m.data)
+        form.addRow("What was played", self.setsed)
         self._sets_label(form)
         # the final score as remembered (optional, the user 2026-12-02): a mismatch points at the games to look at
         self.memed = QLineEdit()
@@ -5669,7 +5791,43 @@ class ReviewWindow(QMainWindow):
         mrow.addWidget(self.memnote)
         form.addRow("Final score you remember", mrow)
         self._mem_note()
-        form.addRow("Ending", self.endbox)
+        if not m.players:                      # no court picture: the teams and the first server are typed here
+            form.addRow("Team 1 – near end at the 1st point (key 1)", self.nA)
+            form.addRow("Team 2 – far end at the 1st point (key 2)", self.nB)
+            QWidget.setTabOrder(self.nA, self.nB)
+            row = QHBoxLayout()
+            row.addWidget(self.fs)
+            row.addWidget(self.srvbtn)
+            row.addStretch(1)
+            form.addRow("Serves first", row)
+        fh = QLabel(th("<b>From the video</b>"))
+        fh.setStyleSheet(th("color:#5a6578; margin-top:10px"))
+        form.addRow(fh)
+        if m.players:
+            for e in (self.nA, self.nB):
+                e.setReadOnly(True)
+                e.setToolTip("Made from the player names. To change or swap them, use Players.")
+            self.pbtn.setText("Players…")
+            self.whoslbl = QLabel()
+            self.whoslbl.setWordWrap(True)
+            wr = QHBoxLayout()
+            wr.addWidget(self.whoslbl, 1)
+            wr.addWidget(self.pbtn)
+            form.addRow("Who's who", wr)
+        self.startlbl = QLabel()
+        self.startlbl.setWordWrap(True)
+        stb = QPushButton("Change…")
+        stb.setToolTip("Opens the match start" + (" and end" if self._end_on() else "") + " picker")
+        stb.clicked.connect(self._open_start_picker)
+        sr0 = QHBoxLayout()
+        sr0.addWidget(self.startlbl, 1)
+        sr0.addWidget(stb)
+        form.addRow("Match start and end" if self._end_on() else "Match start", sr0)
+        c2 = QHBoxLayout()
+        c2.addWidget(self.cam2btn)
+        c2.addStretch(1)
+        form.addRow("Camera 2", c2)
+        self._setup_facts()
         # "Guess winners again" lives here (the user 2026-12-04: rarely needed, so out of the top bar, with the why)
         # the user 2026-12-21: the long why is a tooltip now, Match setup had grown taller than the screen
         why = ("<p>Rarely needed. The cut already guessed who won every point, and the guesses follow your marks as "
@@ -5707,7 +5865,6 @@ class ReviewWindow(QMainWindow):
         self.bigchk.toggled.connect(self._set_big_points)
         sr.addWidget(self.bigchk)
         sr.addWidget(self.stylepv)
-        form.addRow("Scoreboard", sr)
         # the Bweh mark in the corner of the scored video (the user 2026-12-02); a new match starts with the last choice
         self.wmbox = QComboBox()
         for k, v in self.m.WATERMARKS.items():
@@ -5725,7 +5882,6 @@ class ReviewWindow(QMainWindow):
             wmp.setPixmap(QPixmap(str(wmf)).scaledToHeight(30, Qt.SmoothTransformation))
         wmr.addWidget(wmp)
         wmr.addStretch(1)
-        form.addRow("Bweh mark", wmr)
         # Final video speed (the user 2026-12-21): a small table, the funny name, the speed, and plain fact
         spg = QGridLayout()
         spg.setHorizontalSpacing(18)
@@ -5751,7 +5907,6 @@ class ReviewWindow(QMainWindow):
         spw.setLayout(spg)
         spw.setToolTip("Plays the whole scored video a little faster, sound at its normal pitch. Listen to the "
                        "result and pick what looks right to you.")
-        form.addRow("Final video speed", spw)
         self._show_video_speed()
         # the user 2026-12-06: "what is Reset positions? I have no idea what that button is for"
         rpos = QPushButton("Move back to the usual places")
@@ -5766,13 +5921,7 @@ class ReviewWindow(QMainWindow):
             self.draw()
             self.status.setText("Scoreboard and Bweh mark back in their usual places.")
         rpos.clicked.connect(_reset_pos)
-        rpr = QHBoxLayout()
-        rpr.addWidget(rpos)
-        rph = QLabel("Drag the scoreboard or the Bweh mark on the video to move them.")
-        rph.setStyleSheet(th("color:#5a6578"))
-        rpr.addWidget(rph, 1)
-        form.addRow("Scoreboard, mark", rpr)
-        form.addRow("Camera 2", self.cam2btn)
+        self._reset_pos = _reset_pos
         bb = QPushButton("Done")
         bb.clicked.connect(d.close)
         bbr = QHBoxLayout()
@@ -5796,6 +5945,40 @@ class ReviewWindow(QMainWindow):
         self.setsed.setToolTip("Several line-ups: each gets its own scoreboard, scored this way; the scores typed in "
                                "Who played say how far each one went" if many else "")
 
+    def _end_on(self):
+        try:
+            return bool(self.win.app.match_end_on())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _open_start_picker(self):
+        """The start (and end) picker is a tab of the main window: open it and bring that window to the front (it
+        opened behind this one, so the click looked like it only closed Match setup)."""
+        self.setup_dlg.close()
+        self.win.open_start(self.m.mid)
+        if self.win.isMinimized():
+            self.win.showNormal()
+        self.win.raise_()
+        self.win.activateWindow()
+
+    def _setup_facts(self):
+        """Match setup's From the video rows: who is who and the match start (and end), as they stand now."""
+        nm = self.names()
+        if hasattr(self, "whoslbl"):
+            fs = self.m.data.get("first_server")
+            done = bool(self.m.data.get("player_names"))
+            srv = f" · {nm[fs]} served first" if fs in (0, 1) else ""
+            self.whoslbl.setText(th((f"<span style='color:#2e7d32'>✓</span> Team 1 {esc(nm[0])} (near end at the 1st "
+                                     f"point), Team 2 {esc(nm[1])}{esc(srv)}") if done else
+                                    "<span style='color:#b36b00'>Not named yet</span>: Players shows who is who"))
+        if hasattr(self, "startlbl"):
+            pts = self.m.points
+            t0 = hms(pts[0][0]) if pts else "–"
+            me = (self.m.data.get("match_end") or {}) if self._end_on() else {}
+            t1 = me.get("t") if isinstance(me, dict) else None
+            end = (f" to {hms(t1)}" if t1 else " to the end of the recording") if self._end_on() else ""
+            self.startlbl.setText(th(f"first point at {t0}{end}"))
+
     def open_setup(self, focus=None):
         if not getattr(self, "_setup_sized", False):
             # the user 2026-12-06: a little shorter and wider at first (wider = the notes wrap onto fewer lines)
@@ -5816,6 +5999,7 @@ class ReviewWindow(QMainWindow):
             if scr is not None:
                 w, h = min(w, scr.width() - 40), min(h, scr.height() - 60)
             self.setup_dlg.resize(w, h)
+        self._setup_facts()
         self.setup_dlg.show()
         self.setup_dlg.raise_()
         self.setup_dlg.activateWindow()
@@ -5838,15 +6022,7 @@ class ReviewWindow(QMainWindow):
                 self.stylepv.clear()
                 return
             big = getattr(self, "bigchk", None) is None or self.bigchk.isChecked()
-            im = draw(State(sets=((6, 4),), games=(3, 5), points=(1, 3), server=1), tuple(nm), scale=0.5,
-                      out_scale=0.5, style=self.stylebox.currentData(), tag="SET POINT" if big else None)
-            bg = QPixmap(im.width + 16, im.height + 16)
-            bg.fill(QColor(th("#7d8fa6")))
-            p = QPainter(bg)
-            p.drawImage(8, 8, QImage(im.tobytes("raw", "RGBA"), im.width, im.height, im.width * 4,
-                                     QImage.Format_RGBA8888).copy())
-            p.end()
-            self.stylepv.setPixmap(bg)
+            self.stylepv.setPixmap(scoreboard_pixmap(self.stylebox.currentData(), tuple(nm), big))
         except Exception as ex:  # noqa: BLE001
             log_event(f"style preview failed: {ex}")
 
@@ -6052,14 +6228,21 @@ class ReviewWindow(QMainWindow):
             flag = sc.get("flag") if sc else ""
             clr = (sc.get("cleared") or "") if sc else ""
             why = (getattr(self.m, "check_why", None) or {}).get(i) if not flag and not clr else None
+            pair = (getattr(self.m, "check_pair", None) or {}).get(i) if not flag and not clr and why is None else None
             it.setText(5, th(("⚠ " + short_note(flag)) if flag else ("✓ " + clr) if clr else
-                             f"↳ check guess ({why + 1})" if why is not None else ""))
+                             f"↳ check guess ({why + 1})" if why is not None else
+                             f"↔ check pair ({pair + 1})" if pair is not None else ""))
             it.setToolTip(5, flag or (f"You cleared this (K): {clr}. K again brings it back." if clr else
                                       f"Point {why + 1} has a point assumed missing before it, to make the score fit. "
                                       "If nothing is missing there, one of the guesses just before it is wrong: "
                                       "watch this one and mark who won (Enter if the guess is right)."
-                                      if why is not None else ""))
-            it.setForeground(5, QBrush(QColor(th("#c4314b" if flag else "#8a4b00" if why is not None else "#7d8796"))))
+                                      if why is not None else
+                                      f"This guess and point {pair + 1}'s are the least sure for each team in this "
+                                      "game. A wrong guess is most often one point given to the wrong team, which "
+                                      "the score can't catch: watch this one and mark who won (Enter if it's right)."
+                                      if pair is not None else ""))
+            it.setForeground(5, QBrush(QColor(th("#c4314b" if flag else "#8a4b00" if why is not None or pair is not None
+                                                 else "#7d8796"))))
             f = it.font(0)
             f.setBold(i == self.cur)
             for c in range(6):
@@ -6592,6 +6775,12 @@ class ReviewWindow(QMainWindow):
                     here = (f" <b>This point:</b> point {why + 1} needs a point assumed missing before it. If nothing "
                             "is missing there, one of the guesses just before it is wrong: mark who won here, or keep "
                             "the guess if it's right.")
+                    fix = "Keep the guess (Enter)" if self.m.suggestion(self.cur) else ""
+                elif (getattr(self.m, "check_pair", None) or {}).get(self.cur) is not None:
+                    pr = self.m.check_pair[self.cur]
+                    here = (f" <b>This point:</b> it and point {pr + 1} are the least sure guesses for each team in "
+                            "this game, and a wrong guess is most often one point given to the wrong team. Mark who "
+                            "won here, or keep the guess if it's right.")
                     fix = "Keep the guess (Enter)" if self.m.suggestion(self.cur) else ""
                 elif self.m.data.get("winners", {}).get(str(self.cur)) is None:
                     here = " <b>This point:</b> the guess is unsure. Mark who won (1 / 2, ↑ / ↓), or keep the guess."
@@ -7896,10 +8085,6 @@ class ReviewWindow(QMainWindow):
             with self.m.undo_group("final video speed"):
                 self.m.data["video_speed"] = v
                 self.m.save()
-        try:
-            self.win.app.save_settings({"video_speed_default": v})
-        except Exception:  # noqa: BLE001
-            pass
         self._show_video_speed()
         name = dict(self.m.SPEEDS)[self.m.video_speed()]
         self.status.setText(th(f"Final video speed: {name} ({_spd(v)})."))
@@ -7922,10 +8107,6 @@ class ReviewWindow(QMainWindow):
             pass
         self._mark_key = None
         self._update_mark()
-        try:
-            self.win.app.save_settings({"watermark_default": v})
-        except Exception:  # noqa: BLE001
-            pass
         self.status.setText(th(f"Bweh mark: {self.wmbox.currentText().lower()} (Render scored video to see it)."))
 
     def _save_remembered(self):
@@ -8139,6 +8320,90 @@ class ReviewWindow(QMainWindow):
         self.m.start_render()
         self._tick()
 
+    def _look_now(self, mkey, skey, s):
+        """This match's value for a look option (its own choice, else the Settings default)."""
+        if mkey == "video_speed":
+            return self.m.video_speed()
+        if mkey == "straighten":
+            return self.m.data.get("straighten") or s.get("straighten", "zoom")
+        return self.m.data.get(mkey) or look_default(s, skey)
+
+    def _set_look(self, mkey, v):
+        """Change one look option for this match, through the same paths Match setup used."""
+        if mkey == "video_speed":
+            self._set_video_speed(v)
+        elif mkey == "board_style":
+            self.stylebox.setCurrentIndex(max(0, self.stylebox.findData(v)))
+            self._set_style()
+        elif mkey == "watermark":
+            self.wmbox.setCurrentIndex(max(0, self.wmbox.findData(v)))
+            self._set_watermark()
+        elif mkey == "ending":
+            self.endbox.setCurrentIndex(max(0, self.endbox.findData(v)))
+            self.m.setup({"ending": v})
+        elif mkey == "straighten":
+            self.m.setup({"straighten": v})
+
+    def _look_group(self):
+        """Before rendering → This video (2026-12-23): the look options, starting from the Settings defaults. A row
+        changed for this match is outlined and offers Make this my default (writes Settings)."""
+        g = QGroupBox("This video (starts from your Settings)")
+        f = QFormLayout(g)
+        s = self.win.app.load_settings()
+        cuts = self._speed_cuts()
+        for skey, mkey, label, opts in look_options():
+            b = QComboBox()
+            b.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            for v, t in opts:
+                if mkey == "video_speed" and v != 1.0:
+                    t += f" · {cuts[v]} shorter"
+                b.addItem(t, v)
+            b.setCurrentIndex(max(0, b.findData(self._look_now(mkey, skey, s))))
+            mk = QLabel(th("<a href='#'>Make this my default</a>"))
+            mk.setToolTip("New matches start with this (changes it in Settings → How your videos look)")
+            row = QHBoxLayout()
+            row.addWidget(b)
+            row.addWidget(mk)
+            row.addStretch(1)
+            if mkey == "board_style":
+                col = QVBoxLayout()
+                col.addLayout(row)
+                col.addWidget(self.bigchk)
+                col.addWidget(self.stylepv)
+                self._style_preview()
+                self.bigchk.show()                   # hidden again after the last Before rendering
+                self.stylepv.show()
+                f.addRow(label, col)
+            else:
+                f.addRow(label, row)
+
+            def show(b=b, mk=mk, skey=skey):
+                diff = b.currentData() != look_default(self.win.app.load_settings(), skey)
+                mk.setVisible(diff)
+                b.setStyleSheet(th("QComboBox{border:1px solid #2f6fd6; border-radius:3px; padding:2px 24px 2px 6px}") if diff else "")
+
+            def changed(_, b=b, mkey=mkey, show=show):
+                self._set_look(mkey, b.currentData())
+                show()
+
+            def make_default(_, b=b, skey=skey, show=show, label=label):
+                self.win.app.save_settings({skey: b.currentData()})
+                self.status.setText(th(f"{esc(label)}: new matches now start with {esc(b.currentText())}."))
+                show()
+            b.activated.connect(changed)
+            mk.linkActivated.connect(make_default)
+            show()
+        rp = QPushButton("Move back to the usual places")
+        rp.setToolTip("Put the scoreboard and the Bweh mark back in their usual places")
+        rp.clicked.connect(lambda: self._reset_pos())
+        rr = QHBoxLayout()
+        rr.addWidget(rp)
+        rh = QLabel("The scoreboard and the Bweh mark can also be dragged on the video.")
+        rh.setStyleSheet(th("color:#5a6578"))
+        rr.addWidget(rh, 1)
+        f.addRow("", rr)
+        return g
+
     def _render_check(self, info):
         """Before rendering (the user 2026-12-04): one list of what's still shaky, each line jumps to its point, so a
         wrong set is caught before the video is made and uploaded. True = render."""
@@ -8165,7 +8430,7 @@ class ReviewWindow(QMainWindow):
         fin = self.m.final()
         d = QDialog(self)
         d.setWindowTitle("Before rendering")
-        d.resize(640, 420)
+        d.resize(720, 640)
         lay = QVBoxLayout(d)
         res = ""
         segr = []
@@ -8209,19 +8474,7 @@ class ReviewWindow(QMainWindow):
             lay.addWidget(ln)
         if not items:
             lay.addStretch(1)
-        # Final video speed, changeable right here (the user 2026-12-21: a dropdown, not a trip to Match setup)
-        sr_ = QHBoxLayout()
-        sr_.addWidget(QLabel("Final video speed"))
-        spbox = QComboBox()
-        cuts = self._speed_cuts()
-        for v, name in self.m.SPEEDS:
-            spbox.addItem(f"{name} ({_spd(v)})" + ("" if v == 1.0 else f" · {cuts[v]} shorter"), v)
-        spbox.setCurrentIndex(max(0, spbox.findData(self.m.video_speed())))
-        spbox.activated.connect(lambda _: self._set_video_speed(spbox.currentData()))
-        self._render_speed = spbox
-        sr_.addWidget(spbox)
-        sr_.addStretch(1)
-        lay.addLayout(sr_)
+        lay.addWidget(self._look_group())
         bb = QHBoxLayout()
         bb.addStretch(1)
         fix = QPushButton("Go back")
@@ -8240,7 +8493,12 @@ class ReviewWindow(QMainWindow):
         lst.itemClicked.connect(jump)
         self._render_dlg = d
         log_event(f"render check: {len(items)} items")
-        return d.exec() == QDialog.Accepted
+        ok = d.exec() == QDialog.Accepted
+        for w_ in (self.bigchk, self.stylepv):    # shared with Match setup's hidden widgets: they outlive this window
+            w_.setParent(self)
+            w_.hide()
+        d.deleteLater()
+        return ok
 
     def _draw_chips(self):
         """Game chips at the top right, a row per set (the user 2026-12-04): each set's games in order, filled in the winner's
@@ -8583,8 +8841,18 @@ class SettingsPage(QWidget):
         lay = QVBoxLayout(w)
         lay.addWidget(QLabel("<b style='font-size:14pt'>Settings</b>"))
         s = app.load_settings()
-        g = QGroupBox("Default cut settings for new matches")
+        g = QGroupBox("How it cuts (every new match)")
         QVBoxLayout(g).addWidget(self._form(s))
+        lay.addWidget(g)
+        g = QGroupBox("How your videos look (new matches start with these)")
+        gl = QVBoxLayout(g)
+        self.look = LookForm(s)
+        gl.addWidget(self.look)
+        n = QLabel("Change any of them for one match in the Before rendering window, which opens when you render; "
+                   "its Make this my default link changes them here.")
+        n.setWordWrap(True)
+        n.setStyleSheet(th("color:#5a6578"))
+        gl.addWidget(n)
         lay.addWidget(g)
         f = QGroupBox("Files")
         fl = QVBoxLayout(f)
@@ -8600,6 +8868,7 @@ class SettingsPage(QWidget):
         b.clicked.connect(lambda: self._pick_to(self.inb, "Inbox folder"))
         r.addWidget(b)
         fl.addLayout(r)
+        fl.addWidget(self.form.file_checks(s))
         n = QLabel("Export folder (optional): finished videos (points-only and scored) are also copied here, e.g. "
                    "the folder you upload from. Each match's working files always stay in the app's own folder "
                    "(output\\<id>), so the app stays self-contained.")
@@ -8681,6 +8950,7 @@ class SettingsPage(QWidget):
         super().showEvent(e)
         s = self.win.app.load_settings()
         self.form.set(s)
+        self.look.set(s)
         self.exp.setText(s.get("export_dir") or "")
         self.inb.setText(s.get("inbox_dir") or "")
         self.train.setChecked(bool(s.get("show_training", True)))
@@ -8697,6 +8967,7 @@ class SettingsPage(QWidget):
 
     def save(self):
         o = self.form.get()
+        o.update(self.look.get())
         o["export_dir"] = self.exp.text().strip()
         o["inbox_dir"] = self.inb.text().strip()
         o["show_training"] = self.train.isChecked()

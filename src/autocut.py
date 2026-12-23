@@ -198,7 +198,7 @@ def render(stitched, pts, out, tmp):
             print(f"tilt not measured: {ex}", flush=True)
     for i, (s, e, _) in enumerate(pts):
         vf = straighten.vf(mid, s)                 # tilted camera stretch: rotated + zoomed (straighten.py), else None
-        tag = "" if vf is None else f"_r{straighten.roll_at(mid, s):+.1f}{straighten.style()[0]}"
+        tag = "" if vf is None else f"_r{straighten.roll_at(mid, s):+.1f}{straighten.style(mid)[0]}"
         seg = tmp / f"seg_{s:09.2f}_{e:09.2f}{tag}.mp4"   # keyed by time, so re-runs with other points never reuse stale ones
         if not seg.exists():
             # NVENC needs a newer NVIDIA driver (>= 610) than this PC has; libx264 with CUDA decode runs ~4x real time
@@ -572,6 +572,11 @@ def main():
         except Exception as ex:  # noqa: BLE001
             print(f"visual end skipped: {ex!r}", flush=True)
     import vcut as _vc
+    if a.more_points and not _vc.ADD_ON and a.no_render and not a.start and not a.tag:
+        # first pass (looking for the match start, nothing rendered): the cut from the start picked next re-runs this
+        # step over the same gaps after the start, so here it would only cost time, partly on the warm-up (2026-12-23)
+        print("find more points: after the match start is picked", flush=True)
+        a.more_points = False
     if a.more_points and not _vc.ADD_ON:
         import gpu as _gpu
         if not (_gpu.torch_gpu() or _gpu.dml()):        # hours on the processor: not worth it there

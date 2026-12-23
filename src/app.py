@@ -45,8 +45,12 @@ import match_end                                       # noqa: E402  (clips afte
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
 DEFAULTS = {
-    "video_speed_default": 1.0,   # Final video speed of scored videos (last Match setup / Before rendering choice)
-    "watermark_default": "off",   # the Bweh mark on scored videos: off | top_right | bottom_right (last Match setup choice)
+    # How your videos look (Settings, 2026-12-23): what a new match starts with; Before rendering changes one match,
+    # and its "Make this my default" link writes these (a match's choice no longer carries over by itself)
+    "video_speed_default": 1.0,   # Final video speed of scored videos
+    "watermark_default": "off",   # the Bweh mark on scored videos: off | top_right | bottom_right
+    "board_style_default": "classic",   # scoreboard style (scoreboard_overlay.STYLES key, or none)
+    "ending_default": "walkoff",  # how the scored video ends (review.Match.ENDINGS key)
     "auto_cut_inbox": True,       # new footage in the inbox starts cutting by itself once the copy has finished
     "library_order": "",          # the Library's order once the user drags a card (match ids, comma-separated)
     "setup_size": "",             # Match setup window: "w,h" as the user last left it
@@ -127,6 +131,9 @@ def match_end_on():
     return not SHARED or os.environ.get("BWEH_MATCH_END") == "1"
 
 
+HIDDEN_SETTINGS = ("use_ball", "use_pose", "thorough_cut")
+
+
 def load_settings():
     s = dict(DEFAULTS)
     s.update({k: v for k, v in (SHARED.get("defaults") or {}).items() if k in DEFAULTS})
@@ -134,6 +141,11 @@ def load_settings():
         s.update(json.loads(SETTINGS_F.read_text(encoding="utf-8")))
     except Exception:
         pass
+    # taken off the Settings screen 2026-12-23 (turning them off only made the cut worse): always the default now, so
+    # nobody stays stuck with an old choice. BWEH_TEST_SWITCHES=1 lets settings.json change them, for testing only.
+    if os.environ.get("BWEH_TEST_SWITCHES") != "1":
+        for k in HIDDEN_SETTINGS:
+            s[k] = DEFAULTS[k]
     return s
 
 
@@ -1732,7 +1744,11 @@ def start_check(mid):
             "first_now": cur[0]["s"] if cur else None,
             "proxy": (WORK / mid / "raw_proxy.mp4").exists(), "sheet": (d / "start_check.jpg").exists(),
             "scored": len([w for w in (score.get("winners") or {}).values()]),
-            "input": guess_input(mid), "needs_start": bool(aj.get("needs_start"))}
+            "input": guess_input(mid), "needs_start": bool(aj.get("needs_start")),
+            # Match end sits beside the start (the owner 2026-12-22): set end / the app's guess (match_end.py)
+            "end_on": match_end_on() and bool(cur) and not aj.get("needs_start"),
+            "end_t": (score.get("match_end") or {}).get("t"),
+            "end_guess": (match_end.guess([(p["s"], p["e"]) for p in cur]) or (None,))[0] if cur else None}
 
 
 # ---------------------------------------------------------------- thumbnails

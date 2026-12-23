@@ -4,9 +4,22 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.23 — Cleaner screens, fewer points to check
+
+- **Fewer points to check.** The score check list asks about fewer guesses Bweh can work out by itself, and adds **↔ check pair** for the kind of wrong guess the score alone can't catch: one point in a game given to the wrong team.
+
+- **Choose how the video looks just before you render.** The Before rendering window has a new **This video** group: straighten, scoreboard (with a picture of the style), Bweh mark, ending and final video speed. Each starts from your defaults in **Settings → How your videos look**. Change one for a single match and you can click **Make this my default**. A match's choices no longer quietly carry over to the next match.
+
+- **A shorter Match setup.** It now holds just the facts about the match. Under **From the video** there are rows for who's who (opens Players), the match start, and camera 2.
+
+- **A shorter Settings tab.** Each cut choice is one row, and the choices now say what they do (*A few bounces before the serve*, *At the serve toss*, *Cut tight*) instead of Low / High. Match start is one choice: **Let Bweh decide** or **Always let me pick**. The inbox options sit next to the inbox folder. Thorough cutting and the switches that turned off ball tracking and serve detection are gone: they only ever made cuts slower or worse.
+
+---
+
 ## 2026.12.22 — Fewer missed points
 
 - **Fewer missed points when the sound is quiet.** Soft hitting can be too quiet for Bweh to hear, so a point went missing from the cut. Now Bweh also watches the players in the suspicious gaps between clips and puts back the points it sees played: in our tests it found about 6 of every 10 points that used to go missing. Cutting takes about 20–30 minutes longer for a 2-hour match, and you may see an extra clip now and then to remove in Review. Needs a graphics card; turn it off in Settings with **Find more missed points**.
+- Right-click a match card for the same menu as in the Details view, and click the orange **Pick the match start** chip to go straight there.
 
 ---
 

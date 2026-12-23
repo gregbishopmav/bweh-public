@@ -28,7 +28,15 @@ MIN_DEG, AGREE_DEG = 0.5, 1.0     # AGREE_DEG: only in the log now
 HW, HL = 10.97 / 2, 23.77 / 2
 
 
-def style():
+def style(mid=None):
+    """zoom | blur | off: the match's own choice (Before rendering, 2026-12-23), else the Settings default."""
+    if mid:
+        try:
+            v = json.loads((ROOT / "output" / str(mid) / "score.json").read_text(encoding="utf-8")).get("straighten")
+            if v in ("zoom", "blur", "off"):
+                return v
+        except Exception:
+            pass
     try:
         s = json.loads((ROOT / "output" / "_app" / "settings.json").read_text())
         return s.get("straighten", "zoom")
@@ -130,7 +138,7 @@ def zoom_for(deg, w=1920, h=1080):
 
 def vf(mid, t, w=1920, h=1080):
     """ffmpeg filter (no labels) straightening the stretch at recording time t, or None."""
-    st = style()
+    st = style(mid)
     deg = roll_at(mid, t)
     if st == "off" or not deg:
         return None

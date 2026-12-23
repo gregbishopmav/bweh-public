@@ -75,6 +75,10 @@ def _same_set(done, typed):
             return True
     return False
 
+CHECK_LOW = 0.55          # unmarked guesses below this go on the check list (was 0.65 until 2026-12-23)
+PAIR_HIGH = 0.80          # swapped-pair check: guesses below this can be half of a pair (see to_check)
+
+
 class Match:
     def __init__(self, mid, video):
         self.mid, self.video = mid, Path(video)
@@ -255,7 +259,7 @@ class Match:
     # tool while the page is open) is kept on save and picked up again by reload_foreign()
     OWN = ("lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
            "first_servers",
-           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "cleared", "layout", "texts", "watched", "keep_clips", "match_end")
+           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end")
 
     def save(self):
         disk = {}
@@ -1015,7 +1019,7 @@ class Match:
 
     def setup(self, body):
         for k in ("names", "first_server", "match_tb", "show_guesses", "ending", "title", "kind", "title_auto",
-                  "board_style", "sets_plan", "big_points"):
+                  "board_style", "sets_plan", "big_points", "straighten"):
             if k in body:
                 self.data[k] = body[k]
         self.save()
@@ -1310,7 +1314,7 @@ class Match:
                 return g
         return self._team_suggestion(i)
 
-    def to_check(self, scores=None, low=0.65):
+    def to_check(self, scores=None, low=CHECK_LOW):
         """The points worth the user's eyes (moved here from the review window 2026-12-04 so the Library card can count
         them too): unmarked points whose guess is missing or below `low`, points the Check column flags, and the first
         point of each run of 'not settled' points (where the score starts to go wrong)."""
@@ -1347,7 +1351,30 @@ class Match:
                 if (scores[k] or {}).get("new_game"):
                     break
                 k -= 1
-        return sorted(set(out) | set(self.check_why))
+        # swapped pairs (2026-12-23): a guess the app is fairly sure of is most often wrong as half of a swap, one point
+        # of a game given to the wrong team, so the game still adds up and the score check can't see it. In each game,
+        # the shakiest unmarked guess (< PAIR_HIGH) for each team: if both teams have one, both join the list.
+        # Replayed on five finished matches with the owner's marks as the answer: 253 -> 175 looks, wrong guesses
+        # left for the watch-through 27 -> 2 (together with `low` 0.65 -> 0.55). {point: its pair partner}
+        self.check_pair = {}
+        game, cur = {}, 0
+        for i in range(len(self.points)):
+            sc = scores[i] if i < len(scores) else None
+            if (sc or {}).get("new_game"):
+                cur += 1
+            sg = g.get(i)
+            side = (sc or {}).get("winner")
+            if w.get(str(i)) is None and sg is not None and sg[1] < PAIR_HIGH and side in (0, 1):
+                k = (cur, side)
+                if k not in game or sg[1] < g[game[k]][1]:
+                    game[k] = i
+        for c in {k[0] for k in game}:
+            if (c, 0) in game and (c, 1) in game:
+                a, b = game[(c, 0)], game[(c, 1)]
+                for x, y in ((a, b), (b, a)):
+                    if x not in out and x not in self.check_why:
+                        self.check_pair[x] = y
+        return sorted(set(out) | set(self.check_why) | set(self.check_pair))
 
     MAYBE_LONG_S = 2.0
 
