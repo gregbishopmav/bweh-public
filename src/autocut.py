@@ -392,6 +392,14 @@ def main():
                 spans = [x for x in spans if x[0] >= cut_t]
                 print(f"match start found early ({early_r['serve']:.0f}s): {len(skipped)} warm-up candidates before "
                       f"{cut_t:.0f}s not analysed", flush=True)
+            else:
+                import quick                    # answered in the Quick questions, else the quick look's guess
+                q = quick.start_hint(mid)
+                if q is not None:
+                    cut_t = q - WARMUP_MARGIN
+                    skipped, spans = [x for x in spans if x[0] < cut_t], [x for x in spans if x[0] >= cut_t]
+                    print(f"match start from the quick look ({q:.0f}s): {len(skipped)} candidates before "
+                          f"{cut_t:.0f}s not analysed", flush=True)
         except Exception as ex:  # noqa: BLE001
             print(f"early match start skipped: {ex!r}", flush=True)
             early_r = None

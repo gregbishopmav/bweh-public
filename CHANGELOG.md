@@ -4,6 +4,32 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.24 — Four steps, and questions while it cuts
+
+- **Four steps instead of seven:** Add, Quick questions, Check and watch, Finish. The colours tell you where a match stands: orange is your turn, blue is Bweh working, green is done, red needs fixing.
+
+- **Answer the questions while it cuts.** A few minutes after you add footage, Bweh finds the first serve and asks who's who, while the long cut carries on. Skip them and it uses its best guess.
+
+- **Add footage and walk away.** Bweh no longer stops half-way to ask where the match starts. If you change the start later, only the last part of the cut is made again. Prefer it to wait for you? That's in Settings.
+
+- **About a quarter less cutting time on NVIDIA RTX cards.** TensorRT for RTX is now standard on them. It sets itself up in about a minute, and stays on only if a test on your PC shows it finds the same players, faster. It now speeds up finding the players too.
+
+- **Picks up where it left off.** If Bweh closes or crashes during a cut, the cut carries on from the last finished step when you open it again.
+
+- **Stop the cut** is new in a match's menu, and a cut that stopped has **Try again** on its card.
+
+- **One menu everywhere.** **More ▾** on a card and a right-click offer the same things, including Upload, Cut again and Clean up raw files.
+
+- **Final video progress on the card** ("point 25 of 176"), with a warning if you close Bweh before it's done.
+
+- **Faster undo.** Ctrl+Z after changing a clip's start or end is instant, and every change takes one Ctrl+Z.
+
+- **Finish without marking every point.** Once nothing is left to check and you've watched it through, you can finish. New matches start with Bweh's guesses showing.
+
+- **↔ check pair** no longer shows on a match you've marked as uploaded.
+
+---
+
 ## 2026.12.23 — Cleaner screens, fewer points to check
 
 - **Fewer points to check.** The score check list asks about fewer guesses Bweh can work out by itself, and adds **↔ check pair** for the kind of wrong guess the score alone can't catch: one point in a game given to the wrong team.

@@ -42,6 +42,7 @@ sys.path.insert(0, str(SRC))
 
 import review                                           # noqa: E402  (review page routes + Match)
 import match_end                                       # noqa: E402  (clips after the match: guess)
+import quick                                           # noqa: E402  (Quick questions: the answers, step states)
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
 DEFAULTS = {
@@ -76,6 +77,7 @@ DEFAULTS = {
                                    # on a PC without a usable graphics card). On by default: the owner 2026-12-22
     "show_training": True,         # Library: "Deep analysis (for training)" (off in a build shared with friends)
     "speed_pack_skip": "",         # "Don't ask again" for this graphics-card speed-up (speed_pack.py kind)
+    "boost_skip": "",              # "Don't ask again" for the standard speed boost of this card (boosts.default_boost)
     "speed_note_seen": False,      # the one-time "no graphics card speed-up for this PC" note was shown
     "export_dir": "",              # finished videos are also copied here (empty = only output/<id>/)
     "inbox_dir": "",               # folder where raw footage is dropped; the Library offers new recordings in it
@@ -311,6 +313,12 @@ def library():
     # a deep analysis (training) job does not block anything the user does with the match: kept apart from "job"
     active = {j["mid"]: j for j in live if j.get("task") != "deep"}
     deep = {j["mid"]: j for j in live if j.get("task") == "deep"}
+    last = {}                                   # each match's newest cut: one that stopped shows on the card (Try again)
+    for j in jobs:
+        if j.get("mid") and not j.get("task") and (j.get("created") or 0) >= (last.get(j["mid"], {}).get("created") or 0):
+            last[j["mid"]] = j
+    failed = {m: {"id": j["id"], "status": j["status"], "error": j.get("error") or ""} for m, j in last.items()
+              if j["status"] in ("failed", "cancelled", "interrupted")}
     ids = set()
     if OUT.exists():
         ids |= {p.name for p in OUT.iterdir() if p.is_dir() and not p.name.startswith("_") and re.fullmatch(ID_RE, p.name)
@@ -354,6 +362,9 @@ def library():
                          progress=job_progress(active[mid])) if mid in active else None),
             "deep_job": ({k: deep[mid].get(k) for k in ("id", "status", "step", "detail")} if mid in deep else None),
             "analysed": deep_done(mid),
+            "quick": quick.state(mid, live=mid in active),
+            "failed": failed.get(mid) if mid not in active else None,
+            "scored_fresh": quick.scored_fresh(d, mid), "rendering": rendering(mid),
             "court_warning": court_warning(mid),
             "lens_warning": lens_warning(mid),
             # clips after a very long break late in the match, end not yet checked (match_end.py, 2026-12-22)
@@ -366,8 +377,9 @@ def library():
                                                                default=-1),
             "mtime": max(times) if times else time.time(),
         })
-    # a match with a job running first, then by last worked on; folders without a cut go last
-    rows.sort(key=lambda r: (not r["job"], not (r["points"] or r["job"]), -r["mtime"]))
+    # a match with a job running first, then by last worked on (one whose cut stopped too: it waits
+    # for Try again); folders without a cut go last
+    rows.sort(key=lambda r: (not r["job"], not (r["points"] or r["job"] or r["failed"]), -r["mtime"]))
     return rows
 
 
@@ -416,8 +428,7 @@ def check_count(mid, video):
 
 
 # ---------------------------------------------------------------- workflow + inbox
-STEP_NAMES = ["Add footage", "Cut", "Match start & cut", "Players", "Review & score", "Render", "Upload"]
-
+STEP_NAMES = quick.STEPS
 
 def set_title(mid, title):
     """Rename a match from its card (the user 2026-12-06): the job's name, and Match setup's when it has one; a name
@@ -439,34 +450,9 @@ def set_title(mid, title):
 
 
 def workflow_step(r):
-    """(step 1..7, what to do next) for a Library row: the numbered sequence shown on each match card."""
-    if r.get("job"):
-        return 2, "The app is cutting this match (see Jobs). Nothing to do until it finishes."
-    if (r.get("upload") or {}).get("url"):
-        return 8, "Done: it's on YouTube."
-    if r.get("needs_start"):
-        return 3, "Click Match start and confirm where the match begins (the warm-up is cut)."
-    if not r.get("points") or not r.get("review_video") or r.get("stale"):
-        return 2, "Not cut yet (or the video is out of date): make the video."
-    done = r["scored"] + r["not_points"]
-    scored_video = any(v["kind"] == "scored" for v in r.get("videos", []))
-    # rendered after the last scoring change = finished, even with the app's guesses standing in for unmarked points
-    # (the user 2026-12-02: rendered after checking only the doubtful points; the card still said Review & score)
-    try:
-        d = OUT / r["mid"]
-        fresh = (d / f"{r['mid']}_scored.mp4").stat().st_mtime >= (d / "score.json").stat().st_mtime
-    except (OSError, KeyError):
-        fresh = False
-    if scored_video and (done >= r["points"] or fresh):
-        return 7, "Finished. Click Upload to put the scored video on YouTube."
-    # the user 2026-12-06: who is who (Team 1 / Team 2, who serves first) right after the match start, before scoring
-    if r.get("players") and not r.get("players_named") and not done:
-        return 4, ("Click Players: on the first serve, say who each player is and who serves. Then Review & score. "
-                   "(Or skip both and upload the points-only video now: Open folder.)")
-    if done < r["points"]:
-        return 5, ("Optional: Review & score to add a scoreboard. Or skip it and upload the points-only video now "
-                   "(Open folder).")
-    return 6, "Every point is scored: in Review & score, click Render scored video."
+    """(the step that is lit 1..4, 5 = all done, what to do next) for a Library row (quick.flow has the details)."""
+    f = quick.flow(r)
+    return f["now"], f["next"]
 
 
 UPLOAD_URL = "https://www.youtube.com/upload"      # opens YouTube Studio's upload page for the signed-in channel
@@ -843,6 +829,43 @@ STEPS = [  # (substring of an autocut stdout line, step shown to the user)
 ]
 
 
+_TIED = None
+
+
+def tied(p):
+    """The programs a job starts (and whatever they start) end when Bweh does, also when Bweh is killed or crashes:
+    a cut that went on unseen would work on the same files as the one started after reopening. A Windows job object
+    whose only handle is ours does that. Returns p."""
+    global _TIED
+    if os.name != "nt":
+        return p
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        if _TIED is None:
+            class Basic(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("flags", wt.DWORD), ("c", ctypes.c_size_t),
+                            ("d", ctypes.c_size_t), ("e", wt.DWORD), ("f", ctypes.c_size_t), ("g", wt.DWORD),
+                            ("h", wt.DWORD)]
+
+            class Ext(ctypes.Structure):
+                _fields_ = [("basic", Basic), ("io", ctypes.c_uint64 * 6), ("m", ctypes.c_size_t * 4)]
+            k.CreateJobObjectW.restype = wt.HANDLE
+            k.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+            k.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+            k.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            h, x = k.CreateJobObjectW(None, None), Ext()
+            x.basic.flags = 0x2000                      # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not h or not k.SetInformationJobObject(h, 9, ctypes.byref(x), ctypes.sizeof(x)):
+                return p
+            _TIED = (k, h)
+        _TIED[0].AssignProcessToJobObject(_TIED[1], int(p._handle))
+    except Exception:  # noqa: BLE001  (only a safety net: the cut itself never depends on it)
+        pass
+    return p
+
+
 class Jobs:
     def __init__(self):
         self.lock = threading.RLock()
@@ -995,7 +1018,9 @@ class Jobs:
                 p = subprocess.Popen(cmd, cwd=SRC, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                self.proc = p
+                self.proc = tied(p)
+                if attempt == 1 and not j.get("task") and (j.get("start") in (None, 0, 0.0) or self._look_missing(j)):
+                    threading.Thread(target=self._quick_look, args=(j, p, env), daemon=True).start()
                 buf = b""
                 while True:
                     chunk = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(1)
@@ -1040,6 +1065,57 @@ class Jobs:
                         error=j.get("error") or f"autocut exited with code {rc}; see the log")
             return
         self._finish(j)
+
+    def _look_missing(self, j):
+        """A cut carried on after Bweh was closed in the middle: the quick look may never have finished."""
+        mid = j.get("mid")
+        return bool(mid) and quick.look(mid) is None and not (OUT / mid / "score.json").exists()
+
+    def kill(self):
+        """Closing Bweh: stop the cut and everything running beside it."""
+        for p in [self.proc] + list(getattr(self, "hprocs", ())):
+            if p and p.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+
+    def interrupted(self, mid):
+        """The newest cut of a match, when closing Bweh (or a crash) stopped it in the middle: its id, else None."""
+        with self.lock:
+            js = [j for j in self.jobs if j.get("mid") == mid and not j.get("task")]
+            j = max(js, key=lambda j: j.get("created") or 0, default=None)
+            return j["id"] if j and j["status"] == "interrupted" else None
+
+    def carry_on(self):
+        """Bweh opens again after it was closed (or crashed) during a cut: the cut goes on by itself. Once per cut:
+        one that stops Bweh every time then waits for Carry on. -> the matches it goes on with"""
+        out = []
+        for mid in {j.get("mid") for j in self.snapshot() if j["status"] == "interrupted" and j.get("mid")}:
+            j = self.get(self.interrupted(mid) or "")
+            # a recent one only: an old cut given up on must not start months later
+            if j and not j.get("carried") and time.time() - (j.get("started") or j.get("created") or 0) < 3 * 86400:
+                j["carried"] = True
+                self.requeue(j["id"])
+                out.append(mid)
+        return out
+
+    def _quick_look(self, j, cut, env):
+        """Beside a new match's cut: as soon as the recording is copied, find the first and last serve and the players
+        (quick_look.py), so the Quick questions come after minutes, not after the cut. Never touches the cut."""
+        while cut.poll() is None and not (j.get("mid") and quick.video(j["mid"]).exists()):
+            time.sleep(1)
+        mid = j.get("mid")
+        if not mid or j.get("cancel") or not quick.video(mid).exists() or quick.look(mid) is not None:
+            return
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.hprocs = getattr(self, "hprocs", set())
+        with open(LOGS / f"quick_{mid}.log", "a", encoding="utf-8") as log:
+            p = subprocess.Popen([self._cmd(j)[0], "-u", "quick_look.py", mid], cwd=SRC, env=env, stdout=log,
+                                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.hprocs.add(tied(p))
+            rc = p.wait()
+            self.hprocs.discard(p)
+        if rc != 0 and not j.get("cancel"):
+            quick.failed(mid, f"exit code {rc}")
 
     def _parse(self, j, line, st):
         t = line.strip()
@@ -1199,7 +1275,7 @@ class Jobs:
                     write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')}  {subprocess.list2cmdline(cmd)}\n")
                     p = subprocess.Popen(cmd, cwd=SRC, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    self.hprocs.add(p)
+                    self.hprocs.add(tied(p))
                     for raw in p.stdout:            # to the log + a progress line on the card (track15 = 1-3 h)
                         line = raw.decode("utf-8", "replace").rstrip()
                         write(line + "\n")
@@ -1233,12 +1309,20 @@ class Jobs:
             r = j.get("result") or {}
             self.update(j, status="done", step="Speed-up installed: restart Bweh to use it",
                         detail=r.get("check") or "", ended=time.time())
+            try:                             # an RTX card: TensorRT for RTX comes with it (under a minute)
+                import boosts
+                bid = boosts.default_boost()
+                if bid:
+                    boost_job(bid)
+            except Exception as ex:  # noqa: BLE001
+                print(f"(speed boost not queued: {ex})", file=sys.stderr, flush=True)
             return
         if j.get("task") == "boost":
             r = j.get("result") or {}
             self.update(j, status="done", step="Speed boost works: used from the next cut on",
-                        detail=(f"checked on match {r.get('match')}, about {r.get('speed', 0):.1f}x on the AI models"
-                                if r.get("match") else ""), ended=time.time())
+                        detail=(f"checked on {'match ' + r['match'] if r.get('match') else 'sample pictures'}, about "
+                                f"{r.get('speed', 0):.1f}x on the AI models" if r.get("speed") else ""),
+                        ended=time.time())
             return
         if j.get("task") == "share":
             r = j.get("result") or {}
@@ -1277,6 +1361,7 @@ class Jobs:
             if j.get("start") not in (None, 0, 0.0):
                 aj["start"] = j["start"]
                 aj["start_auto"] = bool(j.get("auto"))
+            if j["render"]:
                 aj["start_unsure"] = bool(j.get("auto") and j.get("unsure"))   # carried on with a guess: check it
             auto = res.get("auto_start")
             if first and (auto is not None or res.get("start_guess") is not None):
@@ -1285,8 +1370,15 @@ class Jobs:
             # later); the card then says "Start guessed · check it". No guess at all still asks.
             unsure = auto is None and res.get("start_guess") is not None
             pick = auto if auto is not None else res.get("start_guess")
-            go_on = (needs_start and first and pick is not None and j["settings"].get("auto_start", True)
-                     and os.environ.get("BWEH_AUTO_START", "1") != "0")
+            told = quick.answers(mid).get("start")      # answered in the Quick questions: the user's word, always used
+            if told is not None:
+                pick, unsure = quick.cut_start(told), False
+                aj["guess"] = pick
+            elif pick is None:                          # the finder has no answer: the quick look's guess, else
+                pick, unsure = (quick.look(mid) or {}).get("start"), True      # everything from the first point on
+                pick = quick.cut_start(pick) if pick is not None else 0.0
+            go_on = (needs_start and first and (told is not None or (j["settings"].get("auto_start", True)
+                     and os.environ.get("BWEH_AUTO_START", "1") != "0")))
             if go_on:
                 aj["needs_start"] = False
             (d / "app_job.json").write_text(json.dumps(aj, indent=1), encoding="utf-8")
@@ -1295,7 +1387,7 @@ class Jobs:
                 self.update(j, status="done", step=(f"Match start {'guessed' if unsure else 'found'}: "
                                                     f"{int(pick) // 60}:{int(pick) % 60:02d}"), detail="", result=res,
                             ended=time.time())
-                confirm_start(mid, pick, auto=True, unsure=unsure)
+                confirm_start(mid, pick, auto=told is None, unsure=unsure)
                 return
         early, self._early = getattr(self, "_early", None), None
         if early is not None:                   # started while the video rendered: wait for them to finish
@@ -1313,7 +1405,7 @@ class Jobs:
             except Exception as ex:
                 res["export_error"] = repr(ex)
         self.update(j, status="needs_start" if needs_start else "done",
-                    step="Pick the match start" if needs_start else "Done", detail="", result=res, ended=time.time())
+                    step="Quick questions are waiting" if needs_start else "Done", detail="", result=res, ended=time.time())
 
 
 def helper_progress(line):
@@ -1732,6 +1824,76 @@ def confirm_start(mid, start, render=True, auto=False, unsure=False):
     return j
 
 
+def quick_plan(mid, start):
+    """What the answer "the first serve is at start" means for the cut: "kept" (it already begins there), "later" (the
+    first part is still running and picks it up) or "recut" (the last part is made again from there)."""
+    if start is None:
+        return "kept"
+    aj = read_json(OUT / mid / "app_job.json", {}) or {}
+    live = [j for j in JOBS.snapshot() if j.get("mid") == mid and not j.get("task") and j["status"] in ("queued", "running")]
+    if any(not j.get("render") for j in live):
+        return "later"
+    cut2 = next((j for j in live if j.get("render")), None)
+    used = cut2.get("start") if cut2 else aj.get("start")
+    pts = read_points(mid)
+    # after the cut the first clip says it best; before it, the start it cuts from
+    return "kept" if quick.same_start(start, used, pts[0] if pts and not cut2 and not aj.get("needs_start") else None) \
+        else "recut"
+
+
+def quick_save(mid, ans, new_end=False):
+    """The Quick questions' answers are in: keep them, and cut again from the picked start when the cut used another one
+    (finished steps are reused). new_end: the last serve was changed on a match that has its end already. -> the plan"""
+    plan = quick_plan(mid, ans.get("start"))
+    quick.save(mid, ans)
+    f = OUT / mid / "app_job.json"
+    aj = read_json(f, {}) or {}
+    cut2 = next((j for j in JOBS.snapshot() if j.get("mid") == mid and not j.get("task") and j.get("render")
+                 and j["status"] in ("queued", "running")), None)
+    if plan == "kept" and ans.get("start") is not None:
+        if aj.get("start_unsure"):
+            aj["start_unsure"] = False
+            f.write_text(json.dumps(aj, indent=1), encoding="utf-8")
+        if cut2:
+            JOBS.update(JOBS.get(cut2["id"]), unsure=False)
+    if plan == "recut":
+        if cut2:                                     # cutting from another start: stop it, finished steps are kept
+            JOBS.cancel(cut2["id"])
+        confirm_start(mid, quick.cut_start(ans["start"]))
+    elif plan == "kept" and not cut2 and match_end_on() and ans.get("end") is not None:
+        m = get_match(mid)                           # already cut: the end counts right away
+        if m is not None:
+            quick.apply_end(m, force=new_end)
+    return plan
+
+
+def quick_info(mid):
+    """What the Quick questions window starts from: the answers so far, else what the cut uses, else the quick look."""
+    aj = read_json(OUT / mid / "app_job.json", {}) or {}
+    score = read_json(OUT / mid / "score.json", {}) or {}
+    a, q = quick.answers(mid), quick.look(mid) or {}
+    waiting = bool(aj.get("needs_start"))
+    live = [j for j in JOBS.snapshot() if j.get("mid") == mid and j["status"] in ("queued", "running")]
+    pts = [] if waiting or live else read_points(mid)      # while it cuts, the list still holds the warm-up
+    start, end, set_end = a.get("start"), a.get("end"), (score.get("match_end") or {}).get("t")
+    if start is None:
+        start = pts[0]["s"] + quick.LEAD if pts else q.get("start") if q.get("start") is not None else aj.get("guess")
+    if end is None and pts:
+        cut = set_end if set_end is not None else (match_end.guess([(p["s"], p["e"]) for p in pts]) or (None,))[0]
+        before = [p for p in pts if cut is None or p["s"] < cut] or pts
+        end = before[-1]["s"] + quick.LEAD
+    if end is None:
+        end = q.get("end")
+    roster = aj.get("roster") or next(((j.get("opts") or {}).get("roster") for j in live
+                                       if (j.get("opts") or {}).get("roster")), None) or []
+    return {"mid": mid, "title": match_title(mid), "start": start, "end": end, "answers": a, "waiting": waiting,
+            "cutting": bool(live), "sure": bool(q.get("sure")) or a.get("start") is not None, "end_on": match_end_on(),
+            "look": bool(q) and not q.get("failed"), "roster": [str(x) for x in roster if str(x).strip()],
+            "names": score.get("player_names") or {}, "players": (OUT / mid / "players.json").exists() and bool(pts),
+            "has_end": bool(score.get("match_end")), "scored": len(score.get("winners") or {}),
+            "video": str(quick.video(mid)) if quick.video(mid).exists() else str(WORK / mid / "raw_proxy.mp4")}
+
+
 def start_check(mid):
     d = OUT / mid
     cands = read_points(mid, "start_candidates.csv") or read_points(mid)
@@ -1821,6 +1983,15 @@ def render_points(mid):
     return out
 
 
+def rendering(mid=None):
+    """The scored videos being made right now: {match: "25/176" or ""}; with mid: that one's text, else None. Kept by
+    the match itself, so it's known with the review window closed too."""
+    with _MLOCK:
+        r = {k: m.render_status for k, (_, m) in _MATCHES.items() if m.render_status.startswith("rendering")}
+    r = {k: (re.search(r"\d+/\d+", s) or [""])[0] for k, s in r.items()}
+    return r if mid is None else r.get(mid)
+
+
 def get_match(mid):
     d = OUT / mid
     v = review.newest_video(mid)
@@ -1836,6 +2007,10 @@ def get_match(mid):
             return old[1]
         m = AppMatch(mid, v)
         m.warning = ""
+        try:
+            quick.apply_end(m, match_end_on())
+        except Exception as ex:  # noqa: BLE001  (the review opens either way)
+            print(f"quick answers: match end not set: {ex!r}", flush=True)
         if mt(d / "points.csv") > mt(v) + 2:
             m.warning = (f"the point list is newer than {v.name}: render the points video again (Library) "
                          f"before scoring, or the clips will not line up")

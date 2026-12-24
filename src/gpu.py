@@ -241,12 +241,21 @@ def yolo_model(path, task=None):
 class _Guarded:
     """A boosted YOLO model: on any error the boost is switched off (boosts.fail) and this match carries on with the
     standard model."""
+    # Most frames per call an engine takes (TensorRT for RTX: its size range below; people.py sends 32 at a time)
+    MAX_BATCH = {"trt_rtx": 16}
+
     def __init__(self, bid, model, path, task):
         self.bid, self.m, self.path, self.task, self.std = bid, model, path, task, None
 
     def predict(self, *a, **k):
         if self.std is None:
             try:
+                n = self.MAX_BATCH.get(self.bid)
+                if n and a and isinstance(a[0], (list, tuple)) and len(a[0]) > n:
+                    out = []
+                    for i in range(0, len(a[0]), n):
+                        out += self.m.predict(list(a[0][i:i + n]), *a[1:], **k)
+                    return out
                 return self.m.predict(*a, **k)
             except Exception as ex:  # noqa: BLE001
                 import boosts
@@ -313,7 +322,11 @@ def _patch_ort_boost(bid, folder):
         if bid == "ort_cpu":
             return real(path, so, providers=["CPUExecutionProvider"], **k)
         _ep_options(so, bid, folder)
-        return real(path, so, **k)
+        s = real(path, so, **k)
+        # 2026-12-23: on an error ONNX Runtime quietly carries on on the processor (hours instead of minutes, and no
+        # error for _Guarded to see). Off: the error reaches _Guarded, which goes back to the standard model.
+        s.disable_fallback()
+        return s
     ort.InferenceSession = session
     _EP_PATCHED = bid
 

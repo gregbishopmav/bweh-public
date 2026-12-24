@@ -236,6 +236,10 @@ QPushButton:pressed, QPushButton:checked {{ background:{btn_p}; }}
 QPushButton:default {{ border-color:{acc}; }}
 QPushButton:disabled {{ color:{dis}; background:{win}; border-color:{bd}; }}
 QPushButton:focus {{ border-color:{acc}; }}
+QRadioButton::indicator {{ width:13px; height:13px; border:1px solid {bd_s}; border-radius:7px; background:{base}; }}
+QRadioButton::indicator:hover {{ border-color:{acc}; }}
+QRadioButton::indicator:checked {{ border-color:{acc}; background:qradialgradient(cx:0.5, cy:0.5, radius:0.5,
+    fx:0.5, fy:0.5, stop:0 {acc}, stop:0.55 {acc}, stop:0.65 {base}, stop:1 {base}); }}
 QToolButton {{ border-radius:6px; padding:2px 6px; }}
 QToolButton:hover {{ background:{btn_h}; }}
 QLineEdit, QPlainTextEdit, QTextEdit {{
@@ -305,6 +309,45 @@ def _dark_palette():
     for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
         p.setColor(QPalette.Disabled, role, QColor("#6b7380"))
     return p
+
+
+# One meaning per colour on a match card (2026-12-23): background, text, border; light then dark theme.
+STEP_COL = {"done": (("#e3f4ea", "#1b6e43", "#a9d9bd"), ("#1d3a2a", "#7ed3a4", "#2f6b4a")),       # green: done
+            "now": (("#ffedc9", "#7a4a00", "#e0a030"), ("#54400f", "#ffd27a", "#c08a20")),        # orange: your turn
+            "work": (("#e3eefc", "#1d4f91", "#b9d0ee"), ("#1c2b40", "#a9c8f5", "#34507a")),       # blue: Bweh works
+            "todo": (("#f4f6f8", "#6b7585", "#dde3ea"), ("#2a2e35", "#949eae", "#3a404a")),       # grey: not yet
+            "bad": (("#fde7ea", "#a3172f", "#f0b3bd"), ("#4a1f27", "#ff9aa8", "#8a3a48"))}        # red: a problem
+
+
+def step_col(state):
+    return STEP_COL[state][1 if _THEME["dark"] else 0]
+
+
+class StepButton(QPushButton):
+    """A step on a match card: its name on the left, what it needs on the right, in its state's colour."""
+
+    def __init__(self, left, right="", state="todo"):
+        super().__init__()
+        self.state = state
+        self.setAccessibleName(left + (": " + right if right else ""))
+        bg, fg, br = step_col(state)
+        self.setStyleSheet("QPushButton{background:%s;border:1px solid %s;border-radius:4px;padding:0}"
+                           "QPushButton:hover:enabled{border:1px solid %s}QLabel{color:%s;background:transparent;border:0}"
+                           % (bg, br, fg, fg))
+        self.setCursor(Qt.PointingHandCursor)
+        l = QHBoxLayout(self)
+        l.setContentsMargins(9, 0, 9, 0)
+        a, b = QLabel(left), QLabel(right)
+        f = a.font()
+        f.setBold(state in ("now", "bad"))
+        a.setFont(f)
+        b.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        for w in (a, b):
+            w.setAttribute(Qt.WA_TransparentForMouseEvents)
+        l.addWidget(a)
+        l.addWidget(b, 1)
+        self.setMinimumHeight(max(30, a.sizeHint().height() + 12))
+        self.setMinimumWidth(l.sizeHint().width())
 
 
 def chip(text, color=None, href=None):
@@ -1707,11 +1750,9 @@ CUT_FIELDS = [
         ("medium", "Medium", "Waits for the last ball to land (recommended)"),
         ("high", "Cut tight", "Shortest video; may cut before the last ball lands")]),
     # one choice for what used to be two linked checkboxes (confirm_start + auto_start), 2026-12-23
-    ("match_start", "Match start (the first real point, after the warm-up)", [
-        ("auto", "Let Bweh decide", "Bweh picks the first point and carries on; it stops and asks only when it has "
-                                    "no idea, and the card says Start guessed · check it when it isn't sure "
-                                    "(recommended)"),
-        ("ask", "Always let me pick", "The cut stops after finding the points so you click the first real point")]),
+    ("match_start", "Quick questions (the first serve, who is who)", [
+        ("auto", "Carry on if I don't answer", "Bweh cuts on with its best guess; answer any time (recommended)"),
+        ("ask", "Wait for my answers", "The cut stops after finding the points until you answered")]),
 ]
 FILE_CHECKS = [                                 # shown under Files, beside the inbox folder (2026-12-23)
     ("auto_cut_inbox", "Start cutting new footage in the inbox by itself",
@@ -1936,6 +1977,7 @@ class LineupsEditor(QWidget):
             for w in (cells[2], boxes[1], cells[6], boxes[3]):
                 w.setVisible(False)
         x = QPushButton("✕")
+        x.setStyleSheet("padding:0")         # the normal 12 px sides left only a dot of the ✕
         x.setFixedWidth(28)
         x.setToolTip("Remove this line-up")
         x.clicked.connect(lambda _=0, k=k: self._remove(k))
@@ -2114,6 +2156,7 @@ class SetsEditor(QWidget):
                 self.grid.addWidget(ch, k, 3)
             if len(self.rows) > 1:
                 x = QPushButton("✕")
+                x.setStyleSheet("padding:0")         # the normal 12 px sides left only a dot of the ✕
                 x.setFixedWidth(28)
                 x.setToolTip("Remove this set")
                 x.clicked.connect(lambda _=False, k=k: self._remove(k))
@@ -2326,24 +2369,14 @@ class MatchCard(QFrame):
         tr.addWidget(t, 1)
         mb = QToolButton()
         mb.setText("More ▾")
-        mb.setToolTip("Archive, free up space, delete")
+        mb.setToolTip("Everything you can do with this match (right-click gives the same)")
         mb.setPopupMode(QToolButton.InstantPopup)
         mb.setAutoRaise(True)
         mb.setStyleSheet("QToolButton::menu-indicator{image:none; width:0}")
-        mn = QMenu(mb)
-        busy = bool(r.get("job"))
-        a = mn.addAction("Move back to the Library" if r.get("archived") else "Archive")
-        a.setToolTip("Archived matches are kept (nothing is deleted) but only show in the Library's Archived view")
-        a.triggered.connect(lambda _=False, mid=r["mid"], on=not r.get("archived"): win.archive_match(mid, on))
-        a = mn.addAction("Free up space…")
-        a.setEnabled(not busy and not r.get("recording_removed"))
-        a.triggered.connect(lambda _=False, mid=r["mid"]: win.free_match_space(mid))
-        mn.addSeparator()
-        a = mn.addAction("Delete this match…")
-        a.setEnabled(not busy)
-        a.triggered.connect(lambda _=False, mid=r["mid"], ti=r["title"]: win.delete_match(mid, ti))
-        mn.setToolTipsVisible(True)
-        mb.setMenu(mn)
+        lib_ = getattr(win, "lib", None)
+        if lib_ is not None:
+            self.menu_ = lib_._build_menu([r])
+            mb.setMenu(self.menu_)
         tr.addWidget(mb, 0, Qt.AlignTop)
         lay.addLayout(tr)
         sub = f"Match {esc(r['mid'])}"
@@ -2356,72 +2389,46 @@ class MatchCard(QFrame):
         s = QLabel(th(f"<span style='color:#5a6578'>{sub}</span>"))
         s.setWordWrap(True)
         lay.addWidget(s)
-        chips = []
-        if r.get("job"):
-            chips.append(chip("queued" if r["job"]["status"] == "queued" else r["job"]["step"], "gold"))
-        if r.get("needs_start"):
-            chips.append(chip("Pick the match start", "warn", href="start"))
-        elif r.get("start_unsure"):           # carried on with an unsure guess: check the first point
-            chips.append(chip("Start guessed · check it", "warn"))
-        if r["points"]:
-            chips.append(chip(f"{r['points']} points · {r['play_min']} min"))
-            done = r["scored"] + r["not_points"]
-            chips.append(chip(f"Scored {done}/{r['points']}", "ok" if done >= r["points"] else "gold")
-                         if r["scored"] else chip("Not scored"))
-            tc = r.get("to_check")
-            if tc and tc != "pending":          # about a minute per point to check (the user's 3275 marks: 74 s on average, finding included)
-                chips.append(chip(f"{tc} to check · about {max(1, round(tc * 1.2))} min", "gold"))
-            elif tc == 0 and r.get("watch_left") and r.get("review_video"):     # step 2: watch the video through
-                chips.append(chip(f"Score settled · watch it: about {max(1, round(r['play_min']))} min", "gold"))
-        if r.get("players"):
-            chips.append(chip("Players named" if r["players_named"] else "Players found", "ok" if r["players_named"] else None))
+        # the step line, warnings and buttons (2026-12-23): 3 step buttons, one lit; one colour per meaning (STEP_COL)
+        line = []
+        if r["points"]:                          # total points and the cut's length
+            line.append(f"<b>{r['points']} points · {r['play_min']} min</b>")
         if r.get("replays"):
-            chips.append(chip(f"{r['replays']} replay(s)"))
-        if r.get("stale"):
-            chips.append(chip("Video out of date", "bad"))
-        if r.get("court_warning"):
-            chips.append(chip("Court lines not confirmed", "bad"))
-        if r.get("lens_warning"):
-            chips.append(chip("Hazy picture", "bad"))
-        if r.get("end_check"):
-            chips.append(chip("Check the match end", "warn", href="end"))
-        if r.get("archived"):
-            chips.append(chip("Archived"))
-        if r.get("recording_removed"):
-            chips.append(chip("Full recording removed"))
-        training = bool(win.app.load_settings().get("show_training", True))   # off in a build shared with friends
-        if training and r.get("deep_job"):
-            dj = r["deep_job"]
-            chips.append(chip("Deep analysis queued" if dj["status"] == "queued" else
-                              f"Deep analysis: {dj.get('step') or ''}" + (f" · {dj['detail']}" if dj.get("detail") else ""),
-                              "gold"))
-        elif training and r.get("analysed"):
-            chips.append(chip("Analysed", "ok"))
+            line.append(f"{r['replays']} replay{'s' if r['replays'] != 1 else ''}")
         if any(v["kind"] == "scored" for v in r["videos"]):
-            chips.append(chip("Scored video made", "ok"))
-        if (r.get("upload") or {}).get("url"):
-            chips.append(chip("On YouTube", "ok"))
-        c = QLabel(th(" &nbsp; ".join(chips)))
-        c.setWordWrap(True)
-        c.setTextInteractionFlags(Qt.LinksAccessibleByMouse)     # the underlined chips open what they ask for
-        c.setContextMenuPolicy(Qt.NoContextMenu)                  # right-click falls through to the card's menu
-
-        def _chip(href, mid=r["mid"]):
-            if href == "start":
-                win.open_start(mid)
-            elif href == "end":
-                win.open_start(mid)               # the match end sits beside the start
-        c.linkActivated.connect(_chip)
-        lay.addWidget(c)
-        pg = (r.get("job") or {}).get("progress")
-        if pg:                                   # "Step 9 of 16 · about 35 min left"; every step on a click
-            # hover = the whole list (kept up while the mouse stays); a click opens it in the card until clicked again
+            line.append("scored video made")
+        if r.get("archived"):
+            line.append("archived")
+        if r.get("recording_removed"):
+            line.append("full recording removed")
+        if line:
+            pl = QLabel(th("<span style='color:#3c4656'>" + " · ".join(line) + "</span>"))
+            pl.setWordWrap(True)
+            lay.addWidget(pl)
+        for w_ in (r.get("court_warning"), r.get("lens_warning")):
+            if w_:
+                cw = QLabel(th(f"<span style='color:#b3261e'>⚠ {esc(w_)}</span>"))
+                cw.setWordWrap(True)
+                cw.setStyleSheet(th("font-size:8.5pt"))
+                if w_ == r.get("court_warning"):
+                    cw.setToolTip("The court lines the app fitted are drawn on work/<match>/court.jpg.")
+                lay.addWidget(cw)
+        job = r.get("job")
+        if job:                                  # "Step 9 of 16 · about 35 min left"; every step on a click
+            pg = job.get("progress")
             opened = r["mid"] in MatchCard.STEPS_OPEN
-            pl = QLabel(th(f"<span style='color:#8a6d00'>⏳ <b>{esc(pg['text'])}</b></span> "
-                        f"<a href='steps' style='color:#1f6fd1'>{'hide the steps' if opened else 'show every step'}</a>"))
-            pl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
-            pl.setToolTip(th(win.app.progress_tip(pg)))
-            pl.setToolTipDuration(10 * 60 * 1000)     # stays while the mouse stays (Qt closes it after ~10 s otherwise)
+            txt = "Waiting for its turn" if job["status"] == "queued" else (pg or {}).get("text") or job.get("step") or "Cutting"
+            what = "" if job["status"] == "queued" else (job.get("step") or "")
+            jl = QLabel(f"<b>{esc(txt)}</b>" + (f"<br>{esc(what)}" if what and pg else "") +
+                        (f" · <a href='steps' style='color:{step_col('work')[1]}'>"
+                         f"{'hide the steps' if opened else 'show every step'}</a>" if pg else ""))
+            jl.setWordWrap(True)
+            jl.setTextInteractionFlags(Qt.LinksAccessibleByMouse)
+            jl.setContextMenuPolicy(Qt.NoContextMenu)
+            jl.setStyleSheet("QLabel{background:%s;color:%s;border:1px solid %s;border-radius:4px;padding:5px 8px}"
+                             % step_col("work"))
+            jl.setToolTip(th(win.app.progress_tip(pg)))
+            jl.setToolTipDuration(10 * 60 * 1000)     # stays while the mouse stays (Qt closes it after ~10 s otherwise)
 
             def _toggle(_l, mid=r["mid"]):
                 MatchCard.STEPS_OPEN.symmetric_difference_update({mid})
@@ -2429,106 +2436,51 @@ class MatchCard(QFrame):
                 if lib is not None:
                     lib.sig = None
                     lib.refresh()
-            pl.linkActivated.connect(_toggle)
-            lay.addWidget(pl)
-            if opened:
+            jl.linkActivated.connect(_toggle)
+            lay.addWidget(jl)
+            if opened and pg:
                 sl_ = QLabel(th("<br>".join(esc(x) for x in win.app.progress_tip(pg).split(chr(10)))))
                 sl_.setWordWrap(True)
                 sl_.setStyleSheet(th("font-size:8.5pt; color:#3c4656; padding-left:14px"))
                 lay.addWidget(sl_)
-        if r.get("court_warning"):
-            cw = QLabel(th(f"<span style='color:#b3261e'>⚠ {esc(r['court_warning'])}</span>"))
-            cw.setWordWrap(True)
-            cw.setStyleSheet(th("font-size:8.5pt"))
-            cw.setToolTip("The court lines the app fitted are drawn on work/<match>/court.jpg.")
-            lay.addWidget(cw)
-        if r.get("lens_warning"):
-            lw = QLabel(th(f"<span style='color:#b3261e'>⚠ {esc(r['lens_warning'])}</span>"))
-            lw.setWordWrap(True)
-            lw.setStyleSheet(th("font-size:8.5pt"))
-            lay.addWidget(lw)
-        step, nxt = win.app.workflow_step(r)
-        parts = []
-        for k, name in enumerate(win.app.STEP_NAMES, 1):
-            col, mark = ("#2e7d32", "✓") if k < step else ("#c47f00", "▶") if k == step else ("#9aa3b2", "")
-            parts.append(f"<span style='color:{col}'>{mark}{k} {esc(name)}</span>")
-        sl = QLabel(th(" <span style='color:#c8ced8'>›</span> ".join(parts) +
-                    f"<br><span style='color:#3c4656'><b>Next:</b> {esc(nxt)}</span>"))
+        fl = win.app.quick.flow(r)
+        if r.get("failed"):                      # what went wrong, with the button that fixes it
+            stop = {"failed": "The cut stopped with an error", "cancelled": "The cut was cancelled"}.get(
+                r["failed"]["status"], "The cut was interrupted")
+            b = StepButton(stop, "Try again" if r["failed"]["status"] != "interrupted" else "Carry on", "bad")
+            b.setToolTip(th(esc(r["failed"]["error"][:400]) or "Finished steps are kept."))
+            b.clicked.connect(lambda: win.retry_job(r["failed"]["id"]))
+            lay.addWidget(b)
+        elif r.get("stale") and not job:
+            b = StepButton("The video is older than the points", "Make it again", "bad")
+            b.clicked.connect(lambda: win.rerender(r["mid"]))
+            lay.addWidget(b)
+        for k, go, tip in ((2, win.open_quick, "The first serve, the last serve, who is who"
+                            if win.app.match_end_on() else "The first serve, who is who"),
+                           (3, win.open_review, "Mark who won the points Bweh isn't sure of, then watch it through"),
+                           (4, win.finish_match, "Make the video with the score, and upload it. Or just the points, "
+                                                 "without a score")):
+            b = StepButton(f"{'✓' if fl['states'][k] == 'done' else k}  {win.app.STEP_NAMES[k - 1]}", fl["texts"][k],
+                           fl["states"][k])
+            b.setEnabled(fl["can"][k])
+            b.setToolTip(tip if fl["can"][k] or not job else tip + ". Available when the job on this match finishes.")
+            b.clicked.connect(lambda _=False, go=go: go(r["mid"]))
+            lay.addWidget(b)
+        sl = QLabel(th(f"<span style='color:#3c4656'><b>Next:</b> {esc(fl['next'])}</span>" if fl["next"] else ""))
         sl.setWordWrap(True)
         sl.setStyleSheet(th("font-size:8.5pt"))
         lay.addWidget(sl)
-        # not while a job still runs on this match: after the video, the helpers (pose, score calls, guesses) still
-        # write serves.csv / score.json, and the review would miss them or race them
-        can_review = bool(r.get("review_video")) and not r.get("stale") and not r.get("job")
-        row = QGridLayout()
-        hot = "QPushButton{background:#fff1d6;border:1px solid #c47f00;font-weight:bold}"   # = the ▶ step
-        # buttons in workflow order, numbered like the step line above them
-        b = QPushButton("3 · Match start && end" if win.app.match_end_on() else "3 · Match start && cut")
-        b.setToolTip("Pick where the real match begins (after the warm-up). This cuts the match, or cuts it again "
-                     "with the latest cutting rules (your marks are kept only if the points don't change)."
-                     + (" Also where you pick the match end, if people kept hitting afterwards."
-                        if win.app.match_end_on() else ""))
-        b.setEnabled(bool(r["points"]))
-        b.clicked.connect(lambda: win.open_start(r["mid"]))
-        if step == 3:
-            b.setStyleSheet(th(hot))
-        row.addWidget(b, 0, 0)
-        b = QPushButton("5 · Review && score")
-        b.setToolTip("Mark who won each point. Step 6, the scored video, is made from this window "
-                     "(Render scored video).")
-        b.setEnabled(can_review)
-        if r.get("job") and r.get("review_video"):
-            b.setToolTip("Available when the job on this match finishes (it is still adding the review's help: "
-                         "server, score calls, who-won guesses).")
-        b.setDefault(True)
-        b.clicked.connect(lambda: win.open_review(r["mid"]))
-        if step in (5, 6):
-            b.setStyleSheet(th(hot))
-        row.addWidget(b, 1, 0)
-        if r.get("players"):
-            b = QPushButton("4 · Players")
-            b.setToolTip("On the first serve: who each player is (Team 1 = the near end) and who serves first")
-            b.setEnabled(can_review)
-            b.clicked.connect(lambda: win.open_review(r["mid"], players=True))
-            if step == 4:
-                b.setStyleSheet(th(hot))
-            row.addWidget(b, 0, 1)
-        b = QPushButton("Open folder")
-        b.setToolTip("The match's folder: the finished videos.")
-        b.clicked.connect(lambda: open_path(win.app.OUT / r["mid"]))
-        row.addWidget(b, 1, 1) if r.get("players") else row.addWidget(b, 0, 1)
-        if r.get("stale"):
-            b = QPushButton("Make the video again")
-            b.clicked.connect(lambda: win.rerender(r["mid"]))
-            row.addWidget(b, 2, 0, 1, 2)
-        if r["videos"] and not r.get("job"):
-            up = (r.get("upload") or {}).get("url")
-            b = QPushButton("7 · Upload…" if not up else "✓ Uploaded · details…")
-            b.setToolTip("Guided upload: opens YouTube Studio and the video file, with the title and description ready "
-                         "to paste; then paste the video's link here to mark the match done.")
-            b.clicked.connect(lambda: UploadDialog(win, r["mid"]).exec())
-            if step == 7:
-                b.setStyleSheet(th(hot))
-            row.addWidget(b, 5, 0, 1, 1 if up else 2)
-            if up:
-                b = QPushButton("▶ Watch on YouTube")
-                b.clicked.connect(lambda _=False, u=up: QDesktopServices.openUrl(QUrl(u)))
-                row.addWidget(b, 5, 1)
-        if training and r["points"] and not r.get("analysed") and not r.get("deep_job"):
-            b = QPushButton("Deep analysis (for training)")
-            b.setToolTip("Runs the slow full-resolution player tracking (1-3 h on the graphics card) and the rally "
-                         "reader with it, into separate training files. Never changes your marks, the point list, "
-                         "the guesses or the videos. Safe to start and walk away; Try again on the Jobs tab resumes.")
-            b.setEnabled(not r.get("job"))
-            b.clicked.connect(lambda: win.deep_analysis(r["mid"]))
-            row.addWidget(b, 6, 0, 1, 2)          # training only: below the numbered steps
-        if r.get("inbox_files") and r["videos"] and not r.get("job"):
-            b = QPushButton(f"🗑 Clean up raw files ({len(r['inbox_files'])} in the inbox)")
-            b.setToolTip("Sends this match's raw footage in your inbox folder to the Recycle Bin. "
-                         "The cut videos stay.")
-            b.clicked.connect(lambda: win.cleanup_inbox(r["mid"], r["inbox_files"]))
-            row.addWidget(b, 3, 0, 1, 2)
-        lay.addLayout(row)
+        up = (r.get("upload") or {}).get("url")
+        if up:
+            b = QPushButton("▶ Watch on YouTube")
+            b.clicked.connect(lambda _=False, u=up: QDesktopServices.openUrl(QUrl(u)))
+            lay.addWidget(b)
+            if r.get("inbox_files") and not job:
+                b = QPushButton(f"🗑 Clean up raw files ({len(r['inbox_files'])} in the inbox)")
+                b.setToolTip("Sends this match's raw footage in your inbox folder to the Recycle Bin. "
+                             "The cut videos stay.")
+                b.clicked.connect(lambda: win.cleanup_inbox(r["mid"], r["inbox_files"]))
+                lay.addWidget(b)
         if r["videos"]:
             line = QFrame()
             line.setFrameShape(QFrame.HLine)
@@ -2735,15 +2687,14 @@ class LibraryPage(QWidget):
         self.views.addWidget(self.area)
         self.views.addWidget(self.table)
         self.rows_now, self.details = [], {}
-        steps = [("1", "Add footage", "Copy it into your inbox folder, then click <b>Cut it</b> on the yellow bar. "
-                                      "Or <b>+ New match</b>."),
-                 ("2", "Find points", "The app finds every point. Progress shows on the match's card."),
-                 ("3", "Match start &amp; cut", "Confirm where the warm-up ends; the app makes the points video."),
-                 ("4", "Players", "On the first serve: who each player is and who serves first."),
-                 ("5", "Review &amp; score", "Optional: mark who won each point (the app guesses first)."),
-                 ("6", "Render", "Make the video with the scoreboard (button in the review window)."),
-                 ("7", "Upload", "<b>Upload…</b> on the card: a guided YouTube upload; paste the link back to mark it "
-                                 "done. Then archive it (card: More ▾).")]
+        steps = [("1", "Add", "Copy footage into your inbox folder: cutting starts by itself. Or <b>+ New match</b>, "
+                              "with who played and the score if you remember it."),
+                 ("2", "Quick questions", "A few minutes later: the first serve, who is who. Skip them and Bweh uses "
+                                          "its best guess." if not self.win.app.match_end_on() else
+                  "A few minutes later: the first serve, the last serve, who is who. Skip them and Bweh uses its best "
+                  "guess."),
+                 ("3", "Check and watch", "When the cut is done: mark the points it isn't sure of, then watch it through."),
+                 ("4", "Finish", "Choose the look, make the video, upload it. Or upload just the points, no score.")]
         sep = "<td width='1' bgcolor='#cfd6df'></td>"            # thin divider between the steps
         cells = sep.join(
             f"<td valign='top' style='padding:4px 12px 4px 12px'><span style='font-size:13pt;color:#c47f00'>"
@@ -2754,12 +2705,19 @@ class LibraryPage(QWidget):
         hb.setSpacing(0)
         tog = QPushButton()
         tog.setFlat(True)
-        tog.setStyleSheet(th("QPushButton{text-align:left;color:#3c4656;font-weight:bold;padding:2px}"))
-        how = QLabel(th(f"<table width='100%'><tr>{cells}</tr></table>"
-                     "<span style='color:#5a6578'>Each match card shows its step (✓ done, ▶ next) and highlights "
-                     "the button to click.</span>"))
+        how = QLabel()
         how.setWordWrap(True)
-        how.setStyleSheet(th("QLabel{background:#f6f8fb;border:1px solid #dde3ea;border-radius:4px;padding:4px 8px}"))
+        self.inbox = QFrame()
+
+        def paint():                                 # again after a light / dark switch (recolour)
+            tog.setStyleSheet(th("QPushButton{text-align:left;color:#3c4656;font-weight:bold;padding:2px}"))
+            how.setText(th(f"<table width='100%'><tr>{cells}</tr></table>"
+                           "<span style='color:#5a6578'>On each match: orange = your turn, green = done, blue = Bweh "
+                           "is working, red = something to fix.</span>"))
+            how.setStyleSheet(th("QLabel{background:#f6f8fb;border:1px solid #dde3ea;border-radius:4px;padding:4px 8px}"))
+            self.inbox.setStyleSheet(th("QFrame{background:#fff8e6;border:1px solid #f0d28a;border-radius:4px}"))
+        self._paint = paint
+        paint()
 
         def show_how(on, save=True):
             how.setVisible(on)
@@ -2773,8 +2731,6 @@ class LibraryPage(QWidget):
         hb.addWidget(tog)
         hb.addWidget(how)
         show_how(bool(self.win.app.load_settings().get("show_howto", True)), save=False)
-        self.inbox = QFrame()
-        self.inbox.setStyleSheet(th("QFrame{background:#fff8e6;border:1px solid #f0d28a;border-radius:4px}"))
         il = QHBoxLayout(self.inbox)
         self.inbox_l = QLabel()
         self.inbox_l.setWordWrap(True)
@@ -2785,6 +2741,7 @@ class LibraryPage(QWidget):
         b = QPushButton("Open inbox")
         b.clicked.connect(lambda: open_path(self.win.app.load_settings().get("inbox_dir") or "."))
         il.addWidget(b)
+        self.inbox_open = b
         self.inbox.hide()
         self.new_items = []
         lay = QVBoxLayout(self)
@@ -2797,6 +2754,14 @@ class LibraryPage(QWidget):
         self.cols = 0
         self.busy = False
         self._view_from_settings()
+
+    def recolour(self):
+        """Light / dark switched: every card and panel is made again in the new colours."""
+        self._paint()
+        self.sig = None
+        for c in self.cards:
+            c.row_sig = None
+        self.refresh()
 
     # ---- Tiles / Details
     def _view_key(self):
@@ -2822,8 +2787,6 @@ class LibraryPage(QWidget):
         self.sig = None
         self._render()
 
-    STEP_NAMES = ("", "Add footage", "Finding points", "Match start", "Players", "Review & score", "Render", "Upload")
-
     def _match(self, r, q):
         hay = " ".join([str(r.get("title") or ""), str(r.get("mid") or ""), " ".join(r.get("names") or []),
                         " ".join(str(x) for x in r.get("roster") or [])]).lower()
@@ -2843,8 +2806,8 @@ class LibraryPage(QWidget):
                 (d.get("date", "…") if r["mid"] in self.details else "…", d.get("date_ts", 0)),
                 (players, players.lower()),
                 (str(r["points"]) if r.get("points") else "", int(r.get("points") or 0)),
-                ("✓ On YouTube" if up else f"{step} · {self.STEP_NAMES[step] if 0 < step < 8 else ''}",
-                 8 if up else step),
+                ("✓ On YouTube" if up else "The cut stopped" if r.get("failed") else "Video out of date" if r.get("stale") else "Cutting" if r.get("job") and step == 1
+                 else f"{step} · {self.win.app.STEP_NAMES[step - 1]}" if step < 5 else "✓ Done", step),
                 (f"{d['bytes'] / 1e9:.1f} GB" if d.get("bytes") else ("…" if r["mid"] not in self.details else ""),
                  d.get("bytes", 0)),
                 ("removed" if r.get("recording_removed") else "kept", 1 if r.get("recording_removed") else 0),
@@ -2885,9 +2848,10 @@ class LibraryPage(QWidget):
         r = next((x for x in self.rows_now if it is not None and x["mid"] == it.data(Qt.UserRole + 1)), None)
         if r is None:
             return
-        if r.get("needs_start"):
-            self.win.open_start(r["mid"])
-        elif r.get("points"):
+        fl = self.win.app.quick.flow(r)                  # the lit step, else the review
+        if fl["now"] == 2 and fl["can"][2]:
+            self.win.open_quick(r["mid"])
+        elif fl["can"][3]:
             self.win.open_review(r["mid"])
         else:
             self.win.status_msg("Nothing to open yet: the app is still cutting this match (see Jobs).")
@@ -2898,32 +2862,58 @@ class LibraryPage(QWidget):
             mn.exec(self.table.viewport().mapToGlobal(pos))
 
     def _build_menu(self, rows):
-        """The Details view's right-click menu for the picked rows (built apart from showing it, so it can be checked
-        without a menu popping up)."""
+        """The menu of the picked matches: a card's More ▾, a right-click on a card and one in the Details view are this
+        same menu (2026-12-23), so every action is reachable from each. Built apart from showing it, so it can be
+        checked without a menu popping up."""
         if not rows:
             return None
         mn = QMenu(self)
         mn.setToolTipsVisible(True)
         win = self.win
-        busy = any(r.get("job") for r in rows)
+        busy = any(r.get("job") or r.get("rendering") is not None for r in rows)
         if len(rows) == 1:
             r = rows[0]
-            a = mn.addAction("Review && score")
-            a.setEnabled(bool(r.get("points")))
-            a.triggered.connect(lambda: win.open_review(r["mid"]))
-            a = mn.addAction("Players")
-            a.setEnabled(bool(r.get("players")))
-            a.triggered.connect(lambda: win.open_review(r["mid"], players=True))
-            if r.get("needs_start"):
-                mn.addAction("Pick the match start").triggered.connect(lambda: win.open_start(r["mid"]))
-            if r.get("end_check"):
-                mn.addAction("Check the match end").triggered.connect(lambda: win.open_review(r["mid"], end=True))
-            mn.addAction("Open folder").triggered.connect(lambda: open_path(win.app.OUT / r["mid"]))
-            mn.addAction("Rename…").triggered.connect(lambda: win.rename_match(r["mid"], r["title"]))
+            mid, can = r["mid"], win.app.quick.flow(r)["can"]
+
+            def add(text, go, on=True, tip=""):
+                a = mn.addAction(text)
+                a.setEnabled(bool(on))
+                a.setToolTip(tip)
+                a.triggered.connect(lambda _=False: go())
+            if r.get("failed"):
+                add("Try the cut again", lambda: win.retry_job(r["failed"]["id"]), tip="Finished steps are kept")
+            if r.get("job") and not (r["job"].get("task") or ""):
+                add("Stop the cut…", lambda: win.stop_cut(r["job"]["id"], r["title"]),
+                    tip="Finished steps are kept: Try again on the card carries on from there")
+            add("Quick questions…", lambda: win.open_quick(mid), can[2])
+            add("Check and watch", lambda: win.open_review(mid), can[3])
+            add("Players…", lambda: win.open_review(mid, players=True), can[3] and r.get("players"),
+                "Names, line-ups and who serves first")
+            add("Match start && end…" if win.app.match_end_on() else "Match start…", lambda: win.open_start(mid),
+                r.get("points"), "Every point found, to pick the first one from; or type a time")
+            add("Cut again with the latest rules…", lambda: win.recut_match(mid), r.get("points") and not busy,
+                "Same start, newest cutting rules. Your marks are kept only if the points don't change")
+            if r.get("stale"):
+                add("Make the points video again", lambda: win.rerender(mid), not busy)
             mn.addSeparator()
-        arch = bool(self.archbtn.isChecked())
+            add("Make the video with the score…", lambda: win.render_match(mid), can[3] and not busy)
+            add("Upload…" if not (r.get("upload") or {}).get("url") else "Upload details…",
+                lambda: UploadDialog(win, mid).exec(), r.get("videos") and not busy)
+            up = (r.get("upload") or {}).get("url")
+            if up:
+                add("Watch on YouTube", lambda: QDesktopServices.openUrl(QUrl(up)))
+            mn.addSeparator()
+            add("Open folder", lambda: open_path(win.app.OUT / mid), tip="The match's folder: the finished videos")
+            add("Rename…", lambda: win.rename_match(mid, r["title"]))
+            if r.get("inbox_files"):
+                add(f"Clean up raw files ({len(r['inbox_files'])} in the inbox)…",
+                    lambda: win.cleanup_inbox(mid, r["inbox_files"]), r["videos"] and not busy,
+                    "Sends this match's raw footage in your inbox folder to the Recycle Bin. The cut videos stay")
+            mn.addSeparator()
+        arch = all(r.get("archived") for r in rows)
         n = f" ({len(rows)})" if len(rows) > 1 else ""
         a = mn.addAction(("Move back to the Library" if arch else "Archive") + n)
+        a.setToolTip("Archived matches are kept (nothing is deleted) but only show in the Library's Archived view")
         a.triggered.connect(lambda: self._archive_many(rows, not arch))
         a = mn.addAction("Free up space" + n + "…")
         a.setEnabled(not busy and any(not r.get("recording_removed") for r in rows))
@@ -3008,6 +2998,13 @@ class LibraryPage(QWidget):
                                                                   for r in rows], sort_keys=True, default=str)
         if sig == self.sig:
             return
+        # a cut's progress changes every few seconds: never swap a card under a click that is half done or an open menu
+        if self.isVisible() and (QApplication.mouseButtons() != Qt.NoButton or QApplication.activePopupWidget()):
+            if not getattr(self, "_held", False):
+                self._held = True
+                QTimer.singleShot(250, lambda: (setattr(self, "_held", False), self._render()))
+            return
+        fresh = self.sig is None                     # asked for by name: build every card anew
         self.sig = sig
         self.rows_now = rows
         # keep where the user was scrolled (the user 2026-12-11: actions reloaded the list and left it at the bottom)
@@ -3022,8 +3019,15 @@ class LibraryPage(QWidget):
         if det:
             self._fill_table(rows)
             return
-        self.sig = sig
+        # only the cards whose match changed are built again: the others keep their buttons, tips and pictures
+        had = {} if fresh else {c.r["mid"]: c for c in self.cards if getattr(c, "row_sig", None)}
+        sigs = {r["mid"]: json.dumps({k: v for k, v in r.items() if k != "mtime"}, sort_keys=True, default=str)
+                for r in rows}
+        same = {m: c for m, c in had.items() if sigs.get(m) == c.row_sig}
         for c in self.cards:
+            if same.get(c.r["mid"]) is c:
+                self.grid.removeWidget(c)
+                continue
             # NOT setParent(None) + deleteLater(): that hands the card to Python AND has Qt delete it, so it was freed
             # twice (Qt, then Python's garbage collector) -> random crashes (access violation / 0xc0000374, 2026-11-14).
             self.grid.removeWidget(c)
@@ -3037,9 +3041,12 @@ class LibraryPage(QWidget):
                                "No matches yet. Drop footage in your inbox folder (Settings) or use + New match.")
             self.grid.addWidget(self.empty, 0, 0)
         for r in rows:
-            c = MatchCard(self.win, r)
+            c = same.get(r["mid"])
+            if c is None:
+                c = MatchCard(self.win, r)
+                c.row_sig = sigs[r["mid"]]
+                self._thumb(c, r)
             self.cards.append(c)
-            self._thumb(c, r)
         self.cols = 0
         self._relayout()
 
@@ -3047,9 +3054,12 @@ class LibraryPage(QWidget):
         d = self.win.app.load_settings().get("inbox_dir") or ""
         self.new_items = [it for it in inbox if it["state"] in ("new", "stopped")]
         self.inbox.show()
+        self.inbox_open.setVisible(bool(d))
         if not d:
-            self.inbox_l.setText("<b>Inbox:</b> not set up yet. Pick a folder to drop new footage into; new "
-                                 "recordings then show up here with a <b>Cut it</b> button. (Or use + New match.)")
+            self.inbox_l.setText("<b>Inbox:</b> not set up yet. Pick a folder for new footage: copy a recording into it and "
+                                 "Bweh " + ("cuts it by itself." if self.win.app.load_settings().get("auto_cut_inbox", True)
+                                            else "shows it here with a <b>Cut it</b> button.")
+                                 + " (Or use + New match.)")
             self.inbox_b.setText("Set inbox folder…")
             self.inbox_b.show()
             return
@@ -3063,10 +3073,13 @@ class LibraryPage(QWidget):
                 why.append(f"{short} under {self.win.app.INBOX_MIN_MINUTES} min (clips, not matches)")
             if auto and stopped:
                 why.append(f"{stopped} stopped or failed before")
+            soon = auto and len(self.new_items) > short + stopped
             self.inbox_l.setText(th(f"<b>Inbox:</b> {len(self.new_items)} new recording"
                                  f"{'s' if len(self.new_items) != 1 else ''}: {esc(names)}"
                                  + (f"<br><span style='color:#5a6578'>Not cut by themselves: {esc('; '.join(why))}. "
-                                    f"Cut it starts them.</span>" if why else "")))
+                                    f"Cut it starts them.</span>" if why else "")
+                                 + ("<br><span style='color:#5a6578'>Cutting starts by itself about 2 minutes after the "
+                                    "copy has finished.</span>" if soon else "")))
             self.inbox_b.setText(th(f"Cut {'them' if len(self.new_items) > 1 else 'it'}"))
             self.inbox_b.show()
         else:
@@ -3375,6 +3388,11 @@ class NewMatchDialog(QDialog):
             if it.widget():
                 it.widget().deleteLater()
 
+    def _grow(self):
+        """The list of recordings needs its own room: without this the rows below it were squashed (2026-12-24)."""
+        room = self.screen().availableGeometry().height() - 60
+        self.resize(self.width(), min(room, max(self.height(), self.sizeHint().height())))
+
     def inspect(self):
         v = self.inp.text().strip()
         if not v.lower().endswith(".bwehfiles"):          # typed / picked something else: no longer several files
@@ -3410,6 +3428,7 @@ class NewMatchDialog(QDialog):
                     self.recl.addWidget(rb)
                     if str(x["id"]) == str(self.mid):      # from the inbox: that recording
                         rb.setChecked(True)
+                QTimer.singleShot(0, self._grow)
                 return
             self.go.setEnabled(bool(ok))
 
@@ -3454,7 +3473,7 @@ class NewMatchDialog(QDialog):
 
 # ---------------------------------------------------------------- Jobs
 STATUS_TXT = {"queued": "Queued", "running": "Running", "done": "Done", "failed": "Failed", "cancelled": "Cancelled",
-              "needs_start": "Pick the start", "interrupted": "Interrupted"}
+              "needs_start": "Questions waiting", "interrupted": "Interrupted"}
 STATUS_COL = {"running": "#8a6d00", "done": "#1f8f5a", "failed": "#c4314b", "needs_start": "#b36b00",
               "interrupted": "#b36b00"}
 
@@ -3634,7 +3653,7 @@ class JobsPage(QWidget):
         jh.addWidget(bb)
         lay.addLayout(jh)
         n = QLabel("One heavy job runs at a time; the others wait. A crash (e.g. the graphics card busy) resumes by itself "
-                   "up to 4 times, keeping finished steps. Closing the app stops a running job; it can be resumed here. "
+                   "up to 4 times, keeping finished steps. Closing the app stops a running job; it carries on when you open the app again. "
                    "Ctrl+click or Shift+click picks several jobs to cancel or remove at once (Ctrl+A: all).")
         n.setWordWrap(True)
         n.setStyleSheet(th("color:#5a6578"))
@@ -3671,8 +3690,8 @@ class JobsPage(QWidget):
         br = QHBoxLayout()
         self.b_cancel = QPushButton("Cancel")
         self.b_retry = QPushButton("Try again")
-        self.b_start = QPushButton("Pick the match start")
-        self.b_review = QPushButton("Review && score")
+        self.b_start = QPushButton("Quick questions…")
+        self.b_review = QPushButton("Check and watch")
         self.b_folder = QPushButton("Open folder")
         self.b_remove = QPushButton("Remove from list")
         for b in (self.b_cancel, self.b_retry, self.b_start, self.b_review, self.b_folder, self.b_remove):
@@ -3690,7 +3709,7 @@ class JobsPage(QWidget):
         self.b_cancel.clicked.connect(lambda: self._op("cancel"))
         self.b_retry.clicked.connect(lambda: self._op("retry"))
         self.b_remove.clicked.connect(lambda: self._op("remove"))
-        self.b_start.clicked.connect(lambda: self.cur and self.cur.get("mid") and win.open_start(self.cur["mid"]))
+        self.b_start.clicked.connect(lambda: self.cur and self.cur.get("mid") and win.open_quick(self.cur["mid"]))
         self.b_review.clicked.connect(lambda: self.cur and self.cur.get("mid") and win.open_review(self.cur["mid"]))
         self.b_folder.clicked.connect(self._open_folder)
         self._show_detail(None)
@@ -3859,6 +3878,386 @@ class JobsPage(QWidget):
             for x in sel:
                 {"retry": jobs.requeue, "remove": jobs.remove}[op](x["id"])
         QTimer.singleShot(300, self.refresh)
+
+
+# ---------------------------------------------------------------- Quick questions (step 2)
+class MomentDialog(QDialog):
+    """Pick a moment in the recording: the video, jumps, and one button that takes the moment on screen."""
+
+    def __init__(self, parent, path, t, what):
+        super().__init__(parent)
+        self.t = None
+        self.setWindowTitle(what)
+        self.resize(980, 660)
+        lay = QVBoxLayout(self)
+        n = QLabel(th(f"Find <b>{esc(what.lower())}</b> and stop there. A few seconds early or late is fine."))
+        n.setWordWrap(True)
+        lay.addWidget(n)
+        self.vp = VideoPanel(self, time_fn=lambda s: hms(s, True))
+        self.vp.load(path)
+        lay.addWidget(self.vp, 1)
+        jr = QHBoxLayout()
+        for txt, d in (("−10 min", -600), ("−1 min", -60), ("−10 s", -10), ("+10 s", 10), ("+1 min", 60), ("+10 min", 600)):
+            b = QPushButton(txt)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(lambda _=False, d=d: self.vp.seek(max(0.0, self.vp.position() + d), True))
+            jr.addWidget(b)
+        jr.addStretch(1)
+        ok = QPushButton("Use this moment")
+        ok.setDefault(True)
+        ok.clicked.connect(self._use)
+        jr.addWidget(ok)
+        b = QPushButton("Cancel")
+        b.clicked.connect(self.reject)
+        jr.addWidget(b)
+        lay.addLayout(jr)
+        QTimer.singleShot(0, lambda: self.vp.seek(max(0.0, (t or 0.0) - 3.0), True))
+
+    def _use(self):
+        self.t = self.vp.position()
+        self.accept()
+
+    def done(self, r):
+        self.vp.stop()
+        super().done(r)
+
+
+class QuickDialog(QDialog):
+    """Quick questions (2026-12-23), a few minutes after footage is added: the first serve, the last serve, who is who,
+    one under the other with pictures, prefilled with the quick look's guesses. One button takes it all. Nothing waits
+    for it: Bweh cuts on with its guesses, and an answer that differs only makes the last part again."""
+    PIC, WHO = 272, 860
+
+    def __init__(self, win, mid):
+        super().__init__(win)
+        self.win, self.mid = win, mid
+        self.i = i = win.app.quick_info(mid)
+        self.start0, self.end0 = i["start"], i["end"]
+        self.start, self.end, self.new_end, self.seq = i["start"], i["end"], False, 0
+        self.people, self.people_t, self.edits, self.balls = [], None, [], []
+        self.setWindowTitle(f"Quick questions – {i['title']}")
+        scr = self.screen().availableGeometry() if self.screen() else None
+        self.resize(940, min(960, scr.height() - 60) if scr else 900)
+        lay = QVBoxLayout(self)
+        sub = ("The cut waits for your answers." if i["waiting"] else
+               "Bweh keeps cutting meanwhile: skip these and it uses its best guess." if i["cutting"] else
+               "Changing the first serve cuts the match again from there (finished steps are reused).")
+        h = QLabel(th(f"<span style='font-size:14pt'><b>{esc(i['title'])}</b></span><br>"
+                      f"<span style='color:#5a6578'>{sub}</span>"))
+        h.setWordWrap(True)
+        lay.addWidget(h)
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        self.bl = QVBoxLayout(body)
+        self.bl.setContentsMargins(0, 0, 8, 0)
+        self.rows = {}
+        self._moment("start", "Is this the first serve of the match?", "The first serve")
+        if i["end_on"]:
+            self._moment("end", "Is this the last serve of the match?", "The last serve")
+        self.who = QGroupBox("Who is who?")
+        self.wl = QVBoxLayout(self.who)
+        self.bl.addWidget(self.who)
+        self.bl.addStretch(1)
+        area.setWidget(body)
+        lay.addWidget(area, 1)
+        self.area = area
+        self.msg = QLabel()
+        self.msg.setWordWrap(True)
+        lay.addWidget(self.msg)
+        f = QHBoxLayout()
+        f.addStretch(1)
+        b = QPushButton("Not now")
+        b.setToolTip("Nothing is saved. The questions stay on the match's card.")
+        b.clicked.connect(self.reject)
+        f.addWidget(b)
+        self.ok = QPushButton("Looks right")
+        self.ok.setMinimumWidth(130)
+        self.ok.setDefault(True)
+        self.ok.clicked.connect(self.save)
+        f.addWidget(self.ok)
+        lay.addLayout(f)
+        for k in self.rows:
+            self._show(k)
+        self._who()
+
+    # ---- the first / last serve
+    def _moment(self, key, q, what):
+        g = QGroupBox(q)
+        r = QHBoxLayout(g)
+        pic = QLabel()
+        pic.setFixedSize(self.PIC, self.PIC * 9 // 16)
+        pic.setAlignment(Qt.AlignCenter)
+        pic.setStyleSheet("background:#000; color:#888")
+        r.addWidget(pic)
+        v = QVBoxLayout()
+        lab = QLabel()
+        lab.setWordWrap(True)
+        v.addWidget(lab)
+        b = QPushButton("Watch it, or pick another moment…")
+        b.clicked.connect(lambda: self._pick(key, what))
+        v.addWidget(b, 0, Qt.AlignLeft)
+        if key == "start":
+            b2 = QPushButton("There's no warm-up")
+            b2.setToolTip("The match is already on when the recording begins: keep everything from the start")
+            b2.clicked.connect(lambda: self._set(key, 0.0))
+            v.addWidget(b2, 0, Qt.AlignLeft)
+        v.addStretch(1)
+        r.addLayout(v, 1)
+        self.bl.addWidget(g)
+        self.rows[key] = (pic, lab, b)
+
+    def _pick(self, key, what):
+        d = MomentDialog(self, self.i["video"], getattr(self, key), what)
+        if d.exec() == QDialog.Accepted and d.t is not None:
+            self._set(key, d.t)
+
+    def _set(self, key, t):
+        setattr(self, key, float(t))
+        self.new_end = self.new_end or key == "end"
+        self._show(key)
+        if key == "start":
+            self._who()
+
+    def _show(self, key):
+        pic, lab, b = self.rows[key]
+        t = getattr(self, key)
+        if t is None:
+            pic.setText("no guess")
+            lab.setText(th("<b>Bweh couldn't tell.</b> A warm-up and a match look alike here (always so in singles): "
+                           "please show it the moment."))
+            b.setText("Show the moment…")
+            return
+        b.setText("Watch it, or pick another moment…")
+        mine = t != getattr(self, key + "0") or self.i["answers"].get(key) is not None
+        lab.setText(th(f"<span style='font-size:12pt'><b>{hms(t, True)}</b></span> "
+                       f"<span style='color:#5a6578'>in the recording · {'your pick' if mine else 'Bweh’s guess'}</span>"
+                       + ("<br>Everything before it (the warm-up) is left out." if key == "start" else
+                          "<br>Anything after that point is left out. Nothing is deleted.")))
+        import first_serve
+        run_bg(first_serve.frame, self.mid, t, done=lambda im, t=t: self._pic(pic, im) if getattr(self, key) == t else None,
+               fail=lambda m: None)
+
+    def _pic(self, pic, im):
+        try:
+            if im is None:
+                pic.setText("no picture")
+                return
+            h, w = im.shape[:2]
+            q = QImage(im.data, w, h, w * 3, QImage.Format_RGB888).copy()
+            pic.setPixmap(QPixmap.fromImage(q).scaled(pic.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        except RuntimeError:                     # the window was closed meanwhile
+            pass
+
+    # ---- who is who
+    def _clear_who(self):
+        self.edits, self.balls = [], []
+        while self.wl.count():
+            w = self.wl.takeAt(0).widget()
+            if w:
+                w.deleteLater()
+
+    def _who(self):
+        """The players at the first serve, a name box at each one's place."""
+        typed = self._typed()
+        self._clear_who()
+        self.seq += 1
+        if any(str(v).strip() for v in self.i["names"].values()) or self.i["players"]:
+            named = [str(v) for v in self.i["names"].values() if str(v).strip()]
+            self.wl.addWidget(QLabel(th(("Named already: <b>" + esc(", ".join(named)) + "</b>.") if named else
+                                        "The cut is done, so the Players window can show everyone.")))
+            b = QPushButton("Players…")
+            b.clicked.connect(self._players)
+            self.wl.addWidget(b, 0, Qt.AlignLeft)
+            return
+        if self.start is None or not self.i["look"]:
+            self.wl.addWidget(QLabel("Show the first serve above, then name the players here." if self.i["look"] else
+                                     "Bweh asks this after the cut, when it has followed the players."))
+            return
+        self.wl.addWidget(QLabel("Looking for the players…"))
+
+        def work(t=self.start, prev=self.i["answers"]):
+            import first_serve
+            import quick_look
+            if prev.get("people") and prev.get("start") == t:
+                p = {"t": prev["people_t"], "people": prev["people"]}
+            else:
+                p = quick_look.picture(self.mid, t)
+            return (p, first_serve.frame(self.mid, p["t"])) if p else None
+
+        def show(res, seq=self.seq):
+            try:
+                if seq == self.seq:
+                    self._clear_who()
+                    self._people(res, typed)
+            except RuntimeError:
+                pass
+        run_bg(work, done=show, fail=lambda m: show(None))
+
+    def _typed(self):
+        return [e.text().strip() for e in self.edits]
+
+    def done(self, r):
+        """Not now keeps what was typed for the next time this window opens (until Bweh closes)."""
+        drafts = self.win.__dict__.setdefault("_quick_drafts", {})
+        if r == QDialog.Accepted:
+            drafts.pop(self.mid, None)
+        elif any(self._typed()):
+            drafts[self.mid] = (self.start, self._typed(), [b.isChecked() for b in self.balls])
+        super().done(r)
+
+    def _people(self, res, typed=()):
+        if not res or res[1] is None:
+            self.wl.addWidget(QLabel("No clear picture of the players at that moment. Bweh asks again after the cut."))
+            return
+        p, im = res
+        d = getattr(self.win, "_quick_drafts", {}).get(self.mid)
+        if d and not any(typed) and d[0] == self.start and len(d[1]) == len(p["people"]):
+            typed, served = d[1], d[2]
+        else:
+            served = []
+        # far end first, each end from left to right: the name boxes then never cross
+        self.people = sorted((dict(x) for x in p["people"]), key=lambda x: (not x["far"], x["box"][0] + x["box"][2]))
+        self.people_t = p["t"]
+        n = QLabel(th("Name each player, and click the ball beside whoever is serving." if self.i["roster"] else
+                      "Type a name or initials for each player, and click the ball beside whoever is serving."))
+        n.setWordWrap(True)
+        self.wl.addWidget(n)
+        k = self.WHO / 1920.0
+        y0 = int(max(0, min(x["box"][1] for x in self.people) - 200))
+        import numpy as np
+        im = np.ascontiguousarray(im[y0:])
+        h, w = im.shape[:2]
+        H = int(h * k)
+        scene = QGraphicsScene(self)
+        scene.addPixmap(QPixmap.fromImage(QImage(im.data, w, h, w * 3, QImage.Format_RGB888).copy())
+                        .scaledToWidth(self.WHO, Qt.SmoothTransformation))
+        scene.setSceneRect(0, 0, self.WHO, H)
+        grp = QButtonGroup(self)
+        grp.setExclusive(True)
+        placed = []
+        for j, x in enumerate(self.people):
+            x1, y1, x2, y2 = (x["box"][0] * k, (x["box"][1] - y0) * k, x["box"][2] * k, (x["box"][3] - y0) * k)
+            rc = QGraphicsRectItem(x1 - 2, y1 - 2, x2 - x1 + 4, y2 - y1 + 4)
+            rc.setPen(QPen(QColor(TEAM_COL[1 if x["far"] else 0]), 2))
+            scene.addItem(rc)
+            row = QWidget()
+            row.setAttribute(Qt.WA_TranslucentBackground)
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(0, 0, 0, 0)
+            rl.setSpacing(2)
+            cur = (typed[j] if j < len(typed) else "") or x.get("name") or ""
+            if self.i["roster"]:
+                e = NameBox(self.i["roster"], cur)
+                e.setPlaceholderText("pick a name")
+                e.setFixedWidth(140)
+            else:
+                e = QLineEdit(cur)
+                e.setPlaceholderText("initials/name")
+                e.setFixedWidth(120)
+            rl.addWidget(e)
+            self.edits.append(e)
+            bt = QToolButton()
+            bt.setIcon(ball_icon())
+            bt.setIconSize(QSize(18, 18))
+            bt.setCheckable(True)
+            bt.setFixedSize(28, 28)
+            bt.setStyleSheet("QToolButton{border:2px solid transparent; border-radius:13px; padding:2px;"
+                             " background:rgba(255,255,255,150)}QToolButton:hover{border:2px solid #9aa3b2}"
+                             "QToolButton:checked{border:3px solid #f0b400; background:#fff1b8}")
+            bt.setToolTip("This player serves here")
+            bt.setFocusPolicy(Qt.NoFocus)
+            bt.setChecked(served[j] if any(served) else bool(x.get("server")))
+            grp.addButton(bt)
+            self.balls.append(bt)
+            rl.addWidget(bt)
+            row.setFixedWidth(e.width() + 2 + bt.width())       # its hint left out the ball: cut off at the edge
+            px = scene.addWidget(row)
+            pw, ph = row.width(), row.sizeHint().height()
+            py = max(2, y1 - ph - 14) if x["far"] else min(H - ph - 2, y2 + 4)
+            pxx = (x1 + x2) / 2 - pw / 2
+            mates = [(y["box"][0] + y["box"][2]) / 2 * k for y in self.people if y["far"] == x["far"] and y is not x]
+            for c in mates:                       # partners close together: one box to each side of the middle
+                mid = ((x1 + x2) / 2 + c) / 2
+                if abs((x1 + x2) / 2 - c) < pw + 8:
+                    pxx = mid - pw - 4 if (x1 + x2) / 2 <= c else mid + 4
+            pxx = max(2, min(self.WHO - pw - 2, pxx))
+            if any(QRectF(pxx, py, pw, ph).intersects(r_) for r_ in placed):
+                py = max(2, min(H - ph - 2, py - ph - 3 if x["far"] else py + ph + 3))
+            placed.append(QRectF(pxx, py, pw, ph))
+            px.setPos(pxx, py)
+            px.setZValue(3)
+            # whose box is it: a line from the name to the player
+            ln = scene.addLine(pxx + pw / 2, py + (ph if x["far"] else 0), (x1 + x2) / 2, y1 if x["far"] else y2,
+                               QPen(QColor(TEAM_COL[1 if x["far"] else 0]), 2))
+            ln.setZValue(2)
+        view = QGraphicsView(scene)
+        view.setFixedSize(self.WHO + 4, H + 4)
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.wl.addWidget(view)
+        if len(self.people) < 4:
+            m = QLabel(th("<span style='color:#5a6578'>Someone missing? Name the ones you see: Bweh asks about the rest "
+                          "after the cut.</span>"))
+            m.setWordWrap(True)
+            self.wl.addWidget(m)
+        QTimer.singleShot(50, self._fit)
+
+    def _fit(self):
+        """As tall as the questions need, never taller than it opened (which fits the screen)."""
+        try:
+            h = self.area.widget().sizeHint().height() + self.height() - self.area.viewport().height() + 4
+            if 300 < h < self.height():
+                self.resize(self.width(), h)
+        except RuntimeError:
+            pass
+
+    def _players(self):
+        self.reject()
+        self.win.open_review(self.mid, players=True)
+
+    # ---- save
+    def answer(self):
+        ppl = [dict(x, name=e.text().strip(), server=b.isChecked())
+               for x, e, b in zip(self.people, self.edits, self.balls)]
+        a = {"start": self.start, "end": self.end if self.i["end_on"] else None}
+        if any(x["name"] for x in ppl):
+            a.update(people=ppl, people_t=self.people_t)
+        elif self.i["answers"].get("people") and self.start == self.i["answers"].get("start"):
+            a.update({k: self.i["answers"][k] for k in ("people", "people_t")})
+        return a
+
+    def save(self):
+        a = self.answer()
+        if a["start"] is None:                   # "Looks right" to nothing would leave the warm-up in, marked done
+            self.msg.setText(th("<span style='color:#b36b00'>Bweh couldn't find the first serve: show the moment, or "
+                                "click There's no warm-up. (Not now leaves the question open.)</span>"))
+            return
+        if a["start"] is not None and a["end"] is not None and a["end"] <= a["start"]:
+            self.msg.setText(th("<span style='color:#c4314b'>The last serve comes before the first one: please check "
+                                "them.</span>"))
+            return
+        app = self.win.app
+        if self.i["scored"] and app.quick_plan(self.mid, a["start"]) == "recut" and QMessageBox.question(
+                self, APP_NAME, f"You have already scored {self.i['scored']} point(s). Changing the first serve cuts the "
+                "match again, so the marks may no longer line up.\n\nCut it again?") != QMessageBox.Yes:
+            return
+        self.ok.setEnabled(False)
+        log_event(f"quick questions: start {self.start0} -> {a['start']}, end {self.end0} -> {a['end']}, "
+                  f"{sum(1 for x in a.get('people') or [] if x['name'])} names")
+
+        def done(plan):
+            self.win.status_msg({"recut": "Thanks! Cutting again from the first serve you picked.",
+                                 "later": "Thanks! The cut uses your answers."}.get(plan, "Thanks! Saved."))
+            self.win.lib.sig = None
+            self.win.lib.refresh()
+            self.accept()
+
+        def fail(m):
+            self.ok.setEnabled(True)
+            self.msg.setText(th(f"<span style='color:#c4314b'>⚠ {esc(m)}</span>"))
+        run_bg(app.quick_save, self.mid, a, self.new_end, done=done, fail=fail)
 
 
 # ---------------------------------------------------------------- Match start check
@@ -4259,6 +4658,14 @@ class PlayersDialog(QDialog):
             self.at = first_serve.at_start(m.mid)
         except Exception as ex:  # noqa: BLE001
             log_event(f"first serve players failed: {ex}")
+        # the names given in the Quick questions, found again on the followed players
+        self.quick_ok, qserver = False, None
+        if not any(str(v).strip() for v in (m.data.get("player_names") or {}).values()):
+            qn, qserver, all_ = rw.win.app.quick.names_for(m.mid)
+            if qn:
+                self.names.update({str(k): v for k, v in qn.items()})
+                self.nm_pair, self.by_score = None, False
+                self.quick_ok = bool(all_ and self.at)
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(QLabel(th(f"Detected: <b>{esc(P.get('format'))}</b> (confidence "
@@ -4354,7 +4761,7 @@ class PlayersDialog(QDialog):
         lay.addLayout(foot)
         if self.at:
             self._order_from_picture()
-            self.server = self.at.get("server")
+            self.server = qserver if qserver is not None else self.at.get("server")
         self.build()
 
     def to_who_played(self):
@@ -5713,7 +6120,27 @@ class ReviewWindow(QMainWindow):
         self.go(0, play=False)
         self.tree.setFocus()
         if m.players and (players or not m.data.get("player_names")):
-            QTimer.singleShot(300, self.open_players)
+            QTimer.singleShot(300, self.open_players if players else self._first_names)
+
+    def _first_names(self):
+        """An unnamed match opens: the names from the Quick questions are used when each one was found again on the
+        followed players and nobody changed partners; else the Players window asks (with what was found filled in)."""
+        try:
+            ok = self.win.app.quick.names_for(self.m.mid)[2] and len(self.m.video_lineups()) == 1
+            if ok:
+                d = PlayersDialog(self)
+                ok = d.quick_ok
+                if ok:
+                    d.save()
+                    self.status.setText(th("Players named from your quick answers. Change them any time: "
+                                           "⚙ Match setup → Players."))
+                d.done(0)
+                d.deleteLater()
+        except Exception as ex:  # noqa: BLE001
+            log_event(f"quick names not used: {ex}")
+            ok = False
+        if not ok:
+            self.open_players()
 
     # ---- Match setup (set once per match)
     def _build_setup(self):
@@ -6800,14 +7227,20 @@ class ReviewWindow(QMainWindow):
                    f"min{where}) and fix what you see: [ / ] or drag an edge for a clip that runs on, 1 / 2 for a "
                    f"wrong winner.")
             btn = "Carry on watching" if watched >= 0 else "Start watching"
+        elif self.m.render_status.startswith("rendering"):
+            self._step = "making"
+            pt = re.search(r"(\d+)/(\d+)", self.m.render_status)
+            txt = ("<b>Making the video</b>" + (f": point {pt[1]} of {pt[2]}" if pt else "") + ". You can close this "
+                   "window; keep Bweh open until it's done.")
+            btn = ""
         elif not rendered:
             self._step = "render"
             txt = "<b>Ready:</b> scored and watched. Make the finished video."
             btn = "Render scored video"
         else:
             self._step = "done"
-            txt = "<b>Done:</b> the scored video is made. Upload it from its Library card (step 7)."
-            btn = ""
+            txt = "<b>Done:</b> the video with the score is made."
+            btn = "Upload…"
         dark = _THEME["dark"]               # its own colours per theme (the user 2026-12-04: light box in dark mode)
         self.stepbar.setStyleSheet("#stepbar { background: %s; border: 1px solid %s; border-radius: 6px; }"
                                    % (("#1c2b40", "#34507a") if dark else ("#e3eefc", "#b9d0ee")))
@@ -6843,6 +7276,8 @@ class ReviewWindow(QMainWindow):
                 self.go(j, play=True)
         elif st == "render":
             self.render()
+        elif st == "done":
+            UploadDialog(self.win, self.m.mid).exec()
 
     def go(self, i, play=True):
         self._hold = self._held_end = False
@@ -8040,8 +8475,9 @@ class ReviewWindow(QMainWindow):
     def next_check(self, d):
         """C / Shift+C: jump to the next / previous point to check (wraps around)."""
         if not self.m.data.get("show_guesses", False):
-            self.status.setText("Tick \"Show the app's guesses\" first: C jumps between the points the app is unsure of.")
-            return
+            self.guesses.setChecked(True)          # the check list is made of the guesses: show them
+            if not self.m.data.get("show_guesses", False):
+                self.setup()
         todo = self.to_check()
         if not todo:
             self.status.setText("Nothing left to check: every point is marked or confidently guessed.")
@@ -8186,6 +8622,7 @@ class ReviewWindow(QMainWindow):
         self.redobtn.setToolTip(th(f"Redo: {r} (Ctrl+Y)" if r else "Nothing to redo"))
 
     def undo(self, redo=False):
+        was = len(self.m.points), set(self.m.added)
         res = self.m.redo() if redo else self.m.undo()
         if not res:
             self.status.setText(th("Nothing to redo." if redo else "Nothing to undo."))
@@ -8193,7 +8630,17 @@ class ReviewWindow(QMainWindow):
         label, pts_changed = res
         word = "Redid" if redo else "Undid"
         log_event(f"{word.lower()}: {label}")
-        if pts_changed:                           # the point list changed back: the points video is made again
+        if pts_changed and was == (len(self.m.points), set(self.m.added)):
+            # only a clip's start or end moved back ([ / ] or a dragged edge): as light as the edit itself. The window
+            # stays open, and the points video is made again when it closes (2026-12-24)
+            self._clips_changed = True
+            self._reload_ui()
+            if not self.raw_mode:
+                self.rawchk.setChecked(True)
+            self.go(self.cur, play=False)
+            self.status.setText(th(f"↶ {word}: {label}." + ("" if redo else " Ctrl+Y puts it back.")))
+            return
+        if pts_changed:                           # points came or went: the points video is made again
             mid, win, cur = self.m.mid, self.win, self.cur
             self._clips_changed = False
             self.close()
@@ -8291,6 +8738,9 @@ class ReviewWindow(QMainWindow):
             self._sft = sft
             self.draw()
         st = self.m.render_status
+        if st.startswith("rendering") != getattr(self, "_was_rendering", False) or st.startswith("rendering"):
+            self._was_rendering = st.startswith("rendering")
+            self._draw_steps()                    # the step line says it's being made, then what comes next
         if st:
             col = "#c4314b" if "failed" in st else "#1f8f5a" if st.startswith("done") else "#8a6d00"
             if st.startswith("done:"):
@@ -8891,17 +9341,6 @@ class SettingsPage(QWidget):
         r.addStretch(1)
         fl.addLayout(r)
         lay.addWidget(f)
-        tg = QGroupBox("Training tools")
-        tl = QVBoxLayout(tg)
-        self.train = QCheckBox("Show training tools")
-        self.train.setChecked(bool(s.get("show_training", True)))
-        tl.addWidget(self.train)
-        n = QLabel("Adds \"Deep analysis (for training)\" to each match card: slow extra tracking whose results are "
-                   "only used to train and test the app. Turn off if you never train it.")
-        n.setWordWrap(True)
-        n.setStyleSheet(th("color:#5a6578; margin-left:22px"))
-        tl.addWidget(n)
-        lay.addWidget(tg)
         a = QGroupBox("About")
         al = QVBoxLayout(a)
         from PySide6 import __version__ as pyside_v
@@ -8953,7 +9392,6 @@ class SettingsPage(QWidget):
         self.look.set(s)
         self.exp.setText(s.get("export_dir") or "")
         self.inb.setText(s.get("inbox_dir") or "")
-        self.train.setChecked(bool(s.get("show_training", True)))
 
     def _pick_to(self, edit, title):
         d = QFileDialog.getExistingDirectory(self, title, edit.text() or str(Path.home()))
@@ -8970,7 +9408,6 @@ class SettingsPage(QWidget):
         o.update(self.look.get())
         o["export_dir"] = self.exp.text().strip()
         o["inbox_dir"] = self.inb.text().strip()
-        o["show_training"] = self.train.isChecked()
         if o["inbox_dir"] and self.win.app._protected(o["inbox_dir"]):
             QMessageBox.warning(self, APP_NAME, "That folder holds the project's training footage, which must never be "
                                 "cleaned up. Pick another folder for the inbox.")
@@ -9056,7 +9493,7 @@ class MainWindow(QMainWindow):
     def _restyle(self, t):
         apply_theme(t)
         self._show_theme()
-        self.lib.refresh()
+        self.lib.recolour()
         self.jobsp.refresh()
         for rw in list(self.reviews.values()):           # open review windows: their lists and score box redraw
             try:
@@ -9148,6 +9585,7 @@ class MainWindow(QMainWindow):
         m.addAction(a)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
+        QTimer.singleShot(4000, self._carry_on)
         self.timer.start(2000)
         self._n = 0
         self.lib.refresh()
@@ -9193,11 +9631,12 @@ class MainWindow(QMainWindow):
                  + (f" · {esc(jv.get('detail'))}" if jv.get("detail") else "") + (f" · {q} queued" if q else ""))
             self.jobl.setToolTip(th(self.app.progress_tip(pg)))
         else:
-            t = f"{q} job(s) queued" if q else f"<b>{ns} match(es) waiting for you to pick the start</b>" if ns else ""
+            t = f"{q} job(s) queued" if q else f"<b>{ns} match{"es" if ns != 1 else ""} waiting for your quick answers</b>" if ns else ""
             pg = None
         self.jobl.setText(th(t))
         self._taskbar(run, pg)
         self._notify_finished(jobs)
+        self._notify_quick(jobs)
         if self._n % 20 == 0:
             run_bg(self.app.inbox_scan, done=self._auto_inbox, fail=lambda m: None)
         w = self.tabs.currentWidget()
@@ -9227,18 +9666,46 @@ class MainWindow(QMainWindow):
             if was.get(j["id"]) not in ("running", "queued") or j["status"] in ("running", "queued"):
                 continue
             mid = j.get("mid") or ""
-            if j["status"] == "done" and any(o.get("mid") == mid and o["status"] in ("running", "queued")
+            if j["status"] in ("done", "cancelled") and mid and any(o.get("mid") == mid and o["status"] in ("running", "queued")
                                              for o in jobs if o["id"] != j["id"]):
-                continue                       # the next part of the same match carries on
-            name = f"Match {mid}" if mid else "Job"
-            msg = {"needs_start": "Pick where the match starts.", "failed": f"Failed: {j.get('error') or j.get('step')}",
+                continue        # the next part of the same match carries on (or it is cut again from the picked start)
+            name = self.app.match_title(mid) if mid else {"speedpack": "Speed-up", "boost": "Speed-up",
+                                                          "share": "Copy to share"}.get(j.get("task"), "Bweh")
+            msg = {"needs_start": "The quick questions are ready: the cut waits for them.", "failed": f"Failed: {j.get('error') or j.get('step')}",
                    "cancelled": "Cancelled."}.get(j["status"], (j.get("step") or "Done") +
-                                                  (" · ready to score" if j.get("task") is None and mid else ""))
+                                                  (" · ready to check and watch" if j.get("task") is None and mid else ""))
             self.notify(name, msg, j["status"] == "failed")
             if j["status"] == "failed" and self.app.SHARED:      # a friend's copy: offer to send a report back
                 QTimer.singleShot(300, lambda j=dict(j): self._offer_report(j))
 
+    def _notify_quick(self, jobs):
+        """Once per match, while it cuts: the quick look is done, the questions can be answered."""
+        seen = self.__dict__.setdefault("_quick_told", set())
+        for j in jobs:
+            mid = j.get("mid")
+            if j["status"] != "running" or j.get("task") or j.get("render") or not mid or mid in seen:
+                continue
+            if self.app.quick.look(mid) is None:
+                self.__dict__.setdefault("_quick_wait", set()).add(mid)
+                continue
+            seen.add(mid)
+            if mid in self.__dict__.get("_quick_wait", ()) and not self.app.quick.answers(mid):
+                self.notify(self.app.match_title(mid), "Quick questions are ready (about a minute). The cut goes on "
+                                                       "meanwhile.")
+                self.lib.refresh()
+
     AUTO_STABLE_S = 90.0
+
+    def _carry_on(self):
+        """A cut that was stopped by closing Bweh, or by a crash, goes on when it opens again."""
+        if not self.app.load_settings().get("auto_cut_inbox", True):
+            return
+        mids = self.app.JOBS.carry_on()
+        if mids:
+            log_event(f"carrying on: {mids}")
+            self.status_msg("Carrying on with the cut that was interrupted: "
+                            + ", ".join(self.app.match_title(m) for m in mids))
+            self.lib.refresh()
 
     def _auto_inbox(self, items):
         """New footage in the inbox starts cutting by itself once the copy has finished: its size has not changed for
@@ -9261,13 +9728,15 @@ class MainWindow(QMainWindow):
                 seen[it["mid"]] = (size, now)
             elif now - old[1] >= self.AUTO_STABLE_S:
                 seen.pop(it["mid"], None)
+                if self.app.JOBS.interrupted(it["mid"]):    # started before: carry_on or Carry on takes it further
+                    continue
                 try:
                     self.app.inbox_add(it)
                 except Exception as ex:  # noqa: BLE001
                     self.status_msg(f"Could not start {it['mid']}: {ex}")
                     continue
                 log_event(f"auto-cut inbox {it['mid']}")
-                self.notify(f"Match {it['mid']}", f"New footage ({it['gb']} GB) finished copying: cutting started.")
+                self.notify(self.app.match_title(it["mid"]), f"New footage ({it['gb']} GB) finished copying: cutting started.")
                 self.status_msg(f"{it['mid']}: new footage in the inbox, cutting started.")
                 self.lib.refresh()
         self._inbox_seen = seen
@@ -9320,6 +9789,9 @@ class MainWindow(QMainWindow):
     def _match_busy(self, mid):
         if mid in self.reviews and self.reviews[mid].isVisible():
             QMessageBox.information(self, APP_NAME, "Close this match's review window first.")
+            return True
+        if self.app.rendering(mid) is not None or mid in _REMAKE:
+            QMessageBox.information(self, APP_NAME, "This match's video is being made right now. Try again when it's done.")
             return True
         return False
 
@@ -9738,6 +10210,8 @@ class MainWindow(QMainWindow):
             d = speed_pack.detect()
             d["using"] = gpu.torch_gpu() or gpu.dml()
             d["card_now"] = gpu.card_name() or (d.get("card") if gpu.dml() else "")
+            import boosts
+            d["boost"] = boosts.default_boost() if d["using"] else ""
             return d
         run_bg(look, done=lambda d: self._speed_offer(d, force), fail=lambda m: force and QMessageBox.warning(
             self, APP_NAME, f"Couldn't check the graphics card: {m}"))
@@ -9758,7 +10232,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, APP_NAME, "Switched off. Restart Bweh to use the processor.")
             return
         if d.get("using"):
-            if force:
+            if d.get("boost") and (force or s.get("boost_skip") != d["boost"]):
+                self._boost_offer(d["boost"], d.get("card_now") or card)
+            elif force:
                 QMessageBox.information(self, APP_NAME, f"The AI models already run on your {d.get('card_now') or card}. "
                                         "Nothing to download.")
             return
@@ -9775,6 +10251,8 @@ class MainWindow(QMainWindow):
             return
         if s.get("speed_pack_skip") == kind and not force:
             return
+        rtx = (" Your RTX card then also gets NVIDIA's TensorRT for RTX (0.1 GB from pypi.org, about a minute), checked "
+               "the same way." if kind == "nvidia" and "rtx" in card.lower() else "")
         m = QMessageBox(self)
         m.setWindowTitle("Speed up Bweh")
         m.setIcon(QMessageBox.Question)
@@ -9785,7 +10263,7 @@ class MainWindow(QMainWindow):
             f"\n\nWhat gets downloaded: the graphics-card version of the AI "
             f"engine Bweh uses ({speed_pack.PACK[kind]['maker']}), about {d.get('gb', 0):.1f} GB from {d.get('host')}, "
             f"once. It runs as a job (Jobs tab); then a quick check makes sure your card gives the same answers as the "
-            f"processor before Bweh uses it.\n\nBefore you download: {speed_pack.PACK[kind]['help'][0].lower() + speed_pack.PACK[kind]['help'][1:]}")
+            f"processor before Bweh uses it.{rtx}\n\nBefore you download: {speed_pack.PACK[kind]['help'][0].lower() + speed_pack.PACK[kind]['help'][1:]}")
         dl = m.addButton("Download it", QMessageBox.AcceptRole)
         m.addButton("Not now", QMessageBox.RejectRole)
         never = m.addButton("Don't ask again", QMessageBox.DestructiveRole)
@@ -9805,6 +10283,34 @@ class MainWindow(QMainWindow):
         self.status_msg("Downloading the speed-up: progress on the Jobs tab")
         self.tabs.setCurrentWidget(self.jobsp)
         self.jobsp.select(j["id"])
+
+    def _boost_offer(self, bid, card):
+        """A PC that already runs on its RTX card: offer the engine that is the standard for it now, once."""
+        import boosts
+        b = boosts.BY_ID[bid]
+        m = QMessageBox(self)
+        m.setWindowTitle("Speed up Bweh")
+        m.setIcon(QMessageBox.Question)
+        m.setText(f"Cut matches in about a quarter less time on your <b>{esc(card)}</b>?")
+        m.setInformativeText(
+            f"Bweh now uses NVIDIA's own engine for RTX cards (TensorRT for RTX). It is about 100 MB from {b['host']} "
+            "and takes about a minute, once, as a job on the Jobs tab.\n\nBweh first checks that it finds the same "
+            "players and is faster on your card. If not, it stays off and nothing changes.")
+        yes = m.addButton("Set it up", QMessageBox.AcceptRole)
+        m.addButton("Not now", QMessageBox.RejectRole)
+        never = m.addButton("Don't ask again", QMessageBox.DestructiveRole)
+        m.setDefaultButton(yes)
+        m.exec()
+        if m.clickedButton() is never:
+            self.app.save_settings({"boost_skip": bid})
+            self.status_msg("You can set it up later: Jobs tab > Explore speed boosts")
+        elif m.clickedButton() is yes:
+            try:
+                self.app.boost_job(bid)
+            except ValueError as ex:
+                QMessageBox.warning(self, APP_NAME, str(ex))
+                return
+            self.status_msg("Setting up the speed-up: progress on the Jobs tab")
 
     def share_copy(self):
         """File > Make a copy to share: pick a folder, then a job copies the app there as Bweh\\ (+ Bweh-<version>.zip)."""
@@ -9887,13 +10393,75 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.jobsp)
         self.jobsp.select(j["id"])
 
-    def deep_analysis(self, mid):
+    # ---- the steps of a match (its card, menus, the Details view and the Jobs tab all come here)
+    def open_quick(self, mid):
         try:
-            self.app.deep_job(mid)
+            d = QuickDialog(self, mid)
+        except Exception as ex:  # noqa: BLE001
+            QMessageBox.warning(self, APP_NAME, f"Cannot open the quick questions for {mid}:\n{ex}")
+            return
+        d.exec()
+
+    def render_match(self, mid):
+        """Before rendering, straight from the card: it lives in the review window, so that opens behind it."""
+        self.open_review(mid)
+        rw = self.reviews.get(mid)
+        if rw:
+            QTimer.singleShot(400, rw.render)
+
+    def finish_match(self, mid):
+        """Step 4. The scored video is up to date: upload. Checked and watched: make it. Before that: ask which."""
+        r = next((x for x in self.app.library() if x["mid"] == mid), None)
+        if r is None:
+            return
+        f = self.app.quick.flow(r)
+        if (r.get("upload") or {}).get("url") or r.get("scored_fresh") or f["texts"][4] == "upload it":
+            UploadDialog(self, mid).exec()
+        elif f["states"][3] == "done":
+            self.render_match(mid)
+        else:
+            q = QMessageBox(self)
+            q.setWindowTitle(APP_NAME)
+            q.setText("What would you like to finish?")
+            n = r.get("to_check")
+            q.setInformativeText((f"{n} point{'s' if n != 1 else ''} are still worth a check before a video with the "
+                                  "score." if isinstance(n, int) and n else ""))
+            a = q.addButton("Video with the score…", QMessageBox.AcceptRole)
+            b = q.addButton("Upload just the points…", QMessageBox.ActionRole)
+            q.addButton("Cancel", QMessageBox.RejectRole)
+            q.exec()
+            if q.clickedButton() is a:
+                self.render_match(mid)
+            elif q.clickedButton() is b:
+                UploadDialog(self, mid).exec()
+
+    def stop_cut(self, jid, title):
+        if QMessageBox.question(self, APP_NAME, f"Stop cutting {title}?\n\nFinished steps are kept: Try again on its "
+                                "card carries on from there.") == QMessageBox.Yes:
+            self.app.JOBS.cancel(jid)
+            self.lib.sig = None
+            self.lib.refresh()
+
+    def retry_job(self, jid):
+        self.app.JOBS.requeue(jid)
+        self.status_msg("Carrying on: finished steps are kept.")
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def recut_match(self, mid):
+        """Cut again with the latest rules, from the start it has."""
+        aj = self.app.read_json(self.app.OUT / mid / "app_job.json", {}) or {}
+        n = len((self.app.read_json(self.app.OUT / mid / "score.json", {}) or {}).get("winners") or {})
+        if QMessageBox.question(self, APP_NAME, "Cut this match again with the latest cutting rules, from the same start?\n\n"
+                                "The who-won guesses are made again too." + (f"\n\nYou marked {n} points: the marks stay "
+                                "in place only if the points don't change." if n else "")) != QMessageBox.Yes:
+            return
+        try:
+            self.app.confirm_start(mid, aj.get("start") or 0.0)
         except ValueError as ex:
             QMessageBox.warning(self, APP_NAME, str(ex))
             return
-        self.status_msg(f"{mid}: deep analysis queued (training only; progress shows on the match's card)")
+        self.status_msg("Queued: progress shows on the match's card")
         self.lib.sig = None
         self.lib.refresh()
 
@@ -9919,21 +10487,20 @@ class MainWindow(QMainWindow):
     def closeEvent(self, e):
         jobs = self.app.JOBS.snapshot()
         run = [j for j in jobs if j["status"] == "running"]
-        rend = [m for m, rw in self.reviews.items() if rw.m.render_status.startswith("rendering")]
+        rend = [self.app.match_title(m) for m in self.app.rendering()]     # also with its review window closed
         if run or rend:
             what = []
             if run:
                 what.append(f"a job is running ({run[0].get('mid') or 'new match'}: {run[0].get('step')}); it stops "
-                            "and can be resumed on the Jobs tab next time")
+                            "here, and next time it carries on from the last finished step")
             if rend:
-                what.append(f"a scored video is rendering (match {', '.join(rend)}); it stops")
+                what.append(f"the video with the score is being made ({', '.join(rend)}); it stops, and "
+                            "you'd have to make it again")
             if QMessageBox.question(self, APP_NAME, "Close Bweh?\n\n" + "\n".join("• " + w for w in what)) \
                     != QMessageBox.Yes:
                 e.ignore()
                 return
-            p = self.app.JOBS.proc
-            if p and p.poll() is None:
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            self.app.JOBS.kill()
         for rw in list(self.reviews.values()):
             rw.timer.stop()
             rw.vp.stop()
@@ -9941,6 +10508,24 @@ class MainWindow(QMainWindow):
         for p in self.starts.values():
             p.close_page()
         e.accept()
+
+
+def own_backup(win=None):
+    """The owner's checkout only: tools/backup_data.py keeps the small files (marks, clips, players) in the private repo.
+    Runs on its own, unseen; a week of failed tries shows in the status bar."""
+    f = ROOT / "tools" / "backup_data.py"
+    if not f.exists() or not (ROOT / ".git").exists():
+        return
+    try:
+        if win is not None:
+            st = ROOT / "output" / "_app" / "backup_state.json"
+            st = json.loads(st.read_text()) if st.exists() else {}
+            if st.get("since") and time.time() - st["since"] > 7 * 86400:
+                win.statusBar().showMessage(f"Your marks haven't been backed up for a week ({st.get('note', '')[:120]})")
+        subprocess.Popen([console_python(), str(f)], cwd=str(ROOT), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:  # noqa: BLE001
+        print(f"backup: {e}", file=sys.stderr)
 
 
 def web_app_running(port):
@@ -9995,12 +10580,16 @@ def main():
     QTimer.singleShot(2500, w.speed_check)          # graphics card: offer the matching speed-up download once
     if backend.SHARED:                              # a friend's copy: quietly look for a newer release (updater.py)
         QTimer.singleShot(6000, w.update_check)
+    else:
+        QTimer.singleShot(60000, lambda: own_backup(w))
     # command-line shortcuts (e.g. tennis.ps1 could call: gui.py --review 3268)
     if "--review" in sys.argv:
         i = sys.argv.index("--review")
         if i + 1 < len(sys.argv):
             QTimer.singleShot(200, lambda: w.open_review(sys.argv[i + 1]))
     rc = qa.exec()
+    if not backend.SHARED:
+        own_backup()
     lock.unlock()
     return rc
 

@@ -19,6 +19,7 @@ its point (replay.py). Stored in score.json under "replays" as raw match seconds
 import argparse
 import csv
 import dataclasses
+import functools
 import json
 import math
 
@@ -79,6 +80,15 @@ CHECK_LOW = 0.55          # unmarked guesses below this go on the check list (wa
 PAIR_HIGH = 0.80          # swapped-pair check: guesses below this can be half of a pair (see to_check)
 
 
+def one_step(f):
+    """A Match action that saves more than once is still one Ctrl+Z (its first undo label names it)."""
+    @functools.wraps(f)
+    def g(self, *a, **k):
+        with self.undo_group(None):
+            return f(self, *a, **k)
+    return g
+
+
 class Match:
     def __init__(self, mid, video):
         self.mid, self.video = mid, Path(video)
@@ -92,6 +102,9 @@ class Match:
         self.store = self.out / "score.json"
         self.data = json.loads(self.store.read_text()) if self.store.exists() else \
             {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
+        # a new match starts with the guesses shown (2026-12-24): the step line, the check list, Enter and the Library
+        # card's count all work with them, and with them off that count was far too low (31 on the card, 75 inside)
+        self._guesses_on()
         self._sets_from_job()
         self.render_status = ""
         self.load_players()
@@ -261,6 +274,10 @@ class Match:
            "first_servers",
            "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end")
 
+    def _guesses_on(self):
+        if "show_guesses" not in self.data and (self.out / "suggested_winners.json").exists():
+            self.data["show_guesses"] = True
+
     def save(self):
         disk = {}
         if self.store.exists():
@@ -391,6 +408,7 @@ class Match:
                 f.write_text(txt, encoding="utf-8")
         self.data = json.loads(self.store.read_text()) if self.store.exists() else \
             {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
+        self._guesses_on()                         # undone back to before anything was saved
         pts = list(csv.DictReader(open(self.out / "points.csv")))
         self.points = [(float(r["start_s"]), float(r["end_s"])) for r in pts]
         self.added = {k for k, r in enumerate(pts) if r.get("confidence") == "added"}
@@ -974,6 +992,7 @@ class Match:
         """Point i is in the finished video: not marked 'not a point', or a kept clip."""
         return self.data.get("winners", {}).get(str(i)) != "x" or self.is_keep_clip(i)
 
+    @one_step
     def toggle_keep(self, i):
         """Shift+X: clip i becomes "keep, not a point" (marked not a point, kept in the video); again: back to a plain
         'not a point'. Returns True when it is now kept."""
@@ -997,6 +1016,7 @@ class Match:
         import match_end
         return match_end.guess([(p[0], p[1]) for p in self.points])
 
+    @one_step
     def set_match_end(self, t):
         """t = raw second the match ended (clips starting after it are not points), or None = keep every clip."""
         import match_end
@@ -1314,6 +1334,13 @@ class Match:
                 return g
         return self._team_suggestion(i)
 
+    def posted(self):
+        """True once the match's YouTube link is saved (Upload -> Mark as uploaded)."""
+        try:
+            return bool((json.loads((self.out / "upload.json").read_text()) or {}).get("url"))
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def to_check(self, scores=None, low=CHECK_LOW):
         """The points worth the user's eyes (moved here from the review window 2026-12-04 so the Library card can count
         them too): unmarked points whose guess is missing or below `low`, points the Check column flags, and the first
@@ -1356,7 +1383,11 @@ class Match:
         # the shakiest unmarked guess (< PAIR_HIGH) for each team: if both teams have one, both join the list.
         # Replayed on five finished matches with the owner's marks as the answer: 253 -> 175 looks, wrong guesses
         # left for the watch-through 27 -> 2 (together with `low` 0.65 -> 0.55). {point: its pair partner}
+        # Not on a posted match (a saved YouTube link; the user 2026-12-24): its score has been watched through, and a pair
+        # is only a "could be", unlike the notes above.
         self.check_pair = {}
+        if self.posted():
+            return sorted(set(out) | set(self.check_why))
         game, cur = {}, 0
         for i in range(len(self.points)):
             sc = scores[i] if i < len(scores) else None
@@ -2629,7 +2660,7 @@ class Match:
             if not (ROOT / "work" / self.mid / "straighten.json").exists():
                 try:
                     import straighten
-                    self.render_status = "measuring camera tilt"
+                    self.render_status = "rendering: measuring the camera tilt"
                     straighten.measure(self.mid, log=lambda m: None)
                 except Exception:  # noqa: BLE001  (never stop a render over this)
                     pass
@@ -2714,7 +2745,7 @@ class Match:
             if speed != 1.0:
                 # one pass over the joined video: picture faster (same frame rate, frames dropped evenly), sound
                 # faster at the same pitch (atempo), encoded like the point segments
-                self.render_status = f"speeding up the video ({speed:g}x)"
+                self.render_status = f"rendering: speeding up the video ({speed:g}x)"
                 speed_up(joined, out, speed)
                 joined.unlink(missing_ok=True)
             named = named_copy(out, self.data.get("title"))

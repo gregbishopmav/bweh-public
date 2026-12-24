@@ -69,10 +69,11 @@ def _counts(f, t, xy, on, t0, t1):
     return c(y < -BASE), c(y > BASE), c(np.abs(y) < NET), c(np.ones(len(y), bool))
 
 
-def find(mid, span_starts, log=None):
-    """-> {"serve": s (the first real serve's candidate span start) or None, "why": str, + diagnostics}."""
+def find(mid, span_starts, log=None, pos=None):
+    """pos: (frame, t, xy, on) to use instead of the match's people.npy (quick_look.py: one look a second).
+    -> {"serve": s (the first real serve's candidate span start) or None, "why": str, + diagnostics}."""
     try:
-        f, t, xy, on = positions(mid)
+        f, t, xy, on = pos if pos is not None else positions(mid)
     except Exception as ex:  # noqa: BLE001
         return {"serve": None, "why": f"no player positions ({ex})"}
     rows = []
