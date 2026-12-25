@@ -51,6 +51,7 @@ DEFAULTS = {
     "video_speed_default": 1.0,   # Final video speed of scored videos
     "watermark_default": "off",   # the Bweh mark on scored videos: off | top_right | bottom_right
     "board_style_default": "classic",   # scoreboard style (scoreboard_overlay.STYLES key, or none)
+    "big_points_default": True,  # the break / set / match point tab under the scoreboard
     "ending_default": "walkoff",  # how the scored video ends (review.Match.ENDINGS key)
     "auto_cut_inbox": True,       # new footage in the inbox starts cutting by itself once the copy has finished
     "library_order": "",          # the Library's order once the user drags a card (match ids, comma-separated)
@@ -63,7 +64,6 @@ DEFAULTS = {
     "start_new_game": "low",       # first point of a game: low = bounces before the serve, high = at the toss
     "start_other": "high",         # every other point
     "end": "medium",               # low = keep more after the last shot, high = shorter
-    "delete_source": False,        # delete the download / remuxed copy after the cut
     "confirm_start": True,         # stop after detection so the match start can be picked before rendering
     "auto_start": True,            # ...unless the warm-up makes the start clear (match_start.py, confident): carry on;
                                    # off: this setting or env BWEH_AUTO_START=0
@@ -143,6 +143,9 @@ def load_settings():
         s.update(json.loads(SETTINGS_F.read_text(encoding="utf-8")))
     except Exception:
         pass
+    # gone 2026-12-24: it deleted the recording before the final video was made (a friend had it on). Dropped from old
+    # settings files too, so nobody keeps it; Free up space does it once a match is finished.
+    s.pop("delete_source", None)
     # taken off the Settings screen 2026-12-23 (turning them off only made the cut worse): always the default now, so
     # nobody stays stuck with an old choice. BWEH_TEST_SWITCHES=1 lets settings.json change them, for testing only.
     if os.environ.get("BWEH_TEST_SWITCHES") != "1":
@@ -351,6 +354,7 @@ def library():
             "names": score.get("names") if wins or score.get("player_names") else None,
             "archived": bool(aj.get("archived")),
             "recording_removed": bool(aj.get("recording_removed")) and not (WORK / mid / f"match_{mid}.mp4").exists(),
+            "no_recording": bool(pts) and not (WORK / mid / f"match_{mid}.mp4").exists(),
             "players": (d / "players.json").exists(), "players_named": bool(score.get("player_names")),
             "roster": aj.get("roster") or ((active[mid].get("opts") or {}).get("roster") if mid in active and
                                            isinstance(active[mid].get("opts"), dict) else None),
@@ -819,7 +823,7 @@ def inspect_input(raw):
 STEPS = [  # (substring of an autocut stdout line, step shown to the user)
     ("prepare.py", "Preparing the video (join chapters / audio / small preview copy)"),
     ("features.py", "Listening for ball strikes + court motion"),
-    ("people.py", "Finding the players (slowest step, ~20-40 min)"),
+    ("people.py", "Finding the players (whole recording)"),
     ("bin_features", "Combining the features"),
     ("features ready", "Detecting the points"),
     ("full-match pose (", "Body pose over the whole match (optional, for cutting)"),
@@ -972,6 +976,8 @@ class Jobs:
             return [sys.executable, "-u", "cam2_analyze.py", j["mid"]]
         if j.get("task") == "deep":                       # deep analysis for training (deep_analysis.py), not a cut
             return [sys.executable, "-u", "deep_analysis.py", j["mid"]]
+        if j.get("task") == "recording":                  # the full recording made again, no cutting (autocut.py)
+            return [sys.executable, "-u", "autocut.py", j["input"], "--id", j["mid"], "--get-recording"]
         if j.get("task") == "speedpack":                  # graphics-card PyTorch for this PC (speed_pack.py)
             return [sys.executable, "-u", "speed_pack.py", "install", j["input"]]
         if j.get("task") == "boost":                      # a speed boost: download, set up, self-test (boosts.py)
@@ -1000,8 +1006,6 @@ class Jobs:
             c.append("--no-pose")
         if s.get("more_points"):
             c.append("--more-points")
-        if s.get("delete_source") and j["render"]:
-            c.append("--delete-source")
         return c
 
     def _run(self, j):
@@ -1305,6 +1309,9 @@ class Jobs:
         if j.get("task") == "cam2":
             self.update(j, status="done", step="Camera 2 analysed", detail="", ended=time.time())
             return
+        if j.get("task") == "recording":
+            self.update(j, status="done", step="The full recording is back", detail="", ended=time.time())
+            return
         if j.get("task") == "speedpack":
             r = j.get("result") or {}
             self.update(j, status="done", step="Speed-up installed: restart Bweh to use it",
@@ -1450,10 +1457,16 @@ PIPE_UNIT = {k: u for k, _, u in PIPE}
 RATE0 = {"prepare": 3.5, "listen": 2.1, "people": 8.4, "detect": 0.5, "serves": 8.0, "ball": 11.5, "recut": 2.3,
          "render": 3.2, "srvpose": 0.25, "calls": 0.1, "pics": 1.8, "track": 40.0, "rally": 6.0, "guess": 0.1,
          "export": 20.0}   # 3275 (job 1, job 2's cut + clips) and 3274's helpers; replaced by this PC's own runs
+# The same on a processor alone, measured (2026-12-24, Ryzen 7 7700, 10 minutes of footage in 98 min; a 2-hour recording
+# works out at about 20 h): the card said "10 min left" for hours.
+RATE0_CPU = dict(RATE0, prepare=5.6, listen=1.0, people=144.0, detect=5.5, serves=109.0, ball=118.0, recut=1.7,
+                 render=12.2, calls=1.3, pics=111.0, guess=0.23)
+AI_STEPS = ("people", "serves", "ball", "pics")   # the steps that wait on the AI models
+ON_CPU = None             # True / False once the start-up check knows if the AI models have a graphics card (gui.speed_check)
 STEP_TIMES_F = APPDIR / "step_times.json"
 _STEP_KEYS = [  # (start of a job's step text, key in job 1 / a one-job cut, key in job 2)
     ("Preparing", "prepare", "recut"), ("Listening for ball", "listen", "recut"),
-    ("Finding the players (slowest", "people", "recut"), ("Combining", "detect", "recut"),
+    ("Finding the players (whole", "people", "recut"), ("Finding the players (slowest", "people", "recut"), ("Combining", "detect", "recut"),
     ("Detecting the points", "detect", "recut"), ("Points detected", "detect", "recut"),
     ("Body pose over", "serves", "recut"), ("Finding serves", "serves", "recut"),
     ("Tracking the ball for point ends", "ball", "recut"), ("Rendering", "render", "render"),
@@ -1550,13 +1563,29 @@ def _units(j, jobs):
     return {"min": fm, "cand": cand, "pt": pts, "fix": 1}
 
 
-def _rates():
+def _learnt():
+    """The step times learnt on this PC; none if they come from before a speed-up was added or taken away."""
     got = read_json(STEP_TIMES_F, {}) or {}
-    out = dict(RATE0)
-    for k, v in got.items():
-        if v and k in out:
-            out[k] = sorted(v)[len(v) // 2]           # median of the last few runs
-    return out
+    return got if ON_CPU is None or got.get("_cpu", ON_CPU) == ON_CPU else {}
+
+
+def _rates():
+    """({key: seconds per unit}, the keys learnt from this PC's own cuts)."""
+    got = _learnt()
+    out = dict(RATE0_CPU if (got.get("_cpu") if ON_CPU is None else ON_CPU) else RATE0)
+    own = {k for k in out if got.get(k)}
+    for k in own:
+        v = got[k]
+        out[k] = sorted(v)[len(v) // 2]               # median of the last few runs
+    return out, own
+
+
+def _pace(est, own, took):
+    """How much slower (or faster) this PC runs the AI steps than the starting times say, from the steps of this cut
+    that are done ({key: seconds}). 1.0 until there's enough to go by, or once the PC has its own times."""
+    ks = [k for k in AI_STEPS if k in took and k not in own and est(k)]
+    e = sum(est(k) for k in ks)
+    return min(max(sum(took[k] for k in ks) / e, 0.3), 20.0) if e > 60 else 1.0
 
 
 def _durations(j):
@@ -1575,7 +1604,9 @@ def _durations(j):
 def learn_step_times(j):
     jobs = JOBS.snapshot() if JOBS else []
     u = _units(j, jobs)
-    got = read_json(STEP_TIMES_F, {}) or {}
+    got = _learnt()
+    if ON_CPU is not None:
+        got["_cpu"] = ON_CPU
     for k, sec in _durations(j).items():
         amt = u.get(PIPE_UNIT.get(k))
         if amt and sec > 2:
@@ -1608,7 +1639,7 @@ def job_progress(j, jobs=None):
     jobs = jobs if jobs is not None else (JOBS.snapshot() if JOBS else [])
     keys = _pipe_keys(j)
     u = _units(j, jobs)
-    rates = _rates()
+    rates, own = _rates()
     part = _job_part(j)
     cur = _step_key(j, j.get("step")) if j.get("status") == "running" else None
     if cur not in keys:
@@ -1616,23 +1647,35 @@ def job_progress(j, jobs=None):
     i = keys.index(cur)
     done_d = _durations(j)
 
-    def est(k):
+    def est0(k):
         amt = u.get(PIPE_UNIT[k])
         return rates[k] * amt if amt else None
     left, lines = 0.0, []
     st = j.get("stages") or []
     t_cur = next((t for s_, t in reversed(st) if _step_key(j, s_) == cur), None)
     el = time.time() - t_cur if t_cur and j.get("status") == "running" else 0.0
+    f = _fraction(j.get("detail"))
+    took = {k: done_d[k] for k in keys[:i] if done_d.get(k)}
+    if part == 2:                                     # the first half of this cut is its own job
+        for x in jobs:
+            if x.get("mid") == j.get("mid") and _job_part(x) == 1 and x.get("status") in ("done", "needs_start"):
+                took.update({k: d for k, d in _durations(x).items() if k in AI_STEPS and d > 30})
+    if f and f > 0.03 and el > 20:
+        took[cur] = el / f
+    pace = _pace(est0, own, took)
+
+    def est(k):
+        e = est0(k)
+        return e * pace if e is not None and k in AI_STEPS and k not in own else e
     for n, k in enumerate(keys):
         e = est(k)
         if n < i:
             lines.append(("done", PIPE_NAME[k], done_d.get(k)))
         elif n == i:
-            f = _fraction(j.get("detail"))
             if f and f > 0.03 and el > 20:
                 r = el * (1 - f) / f
             elif e is not None:
-                r = max(e - el, 0.1 * e)
+                r = max(e - el, 0.1 * e, 0.25 * (el - e))      # well over its time: likely a good while still
             else:
                 r = None
             lines.append(("now", PIPE_NAME[k], r))
@@ -1799,6 +1842,39 @@ def speedpack_job(kind):
             raise ValueError("The speed-up is already being downloaded (see the Jobs tab).")
     import speed_pack
     return JOBS.add(kind, render=False, title=f"Speed-up for the {speed_pack.PACK[kind]['title']}", task="speedpack")
+
+
+def original(mid):
+    """Where the full recording can be made again from, while that is still there: the video link, or the user's own
+    file / GoPro folder. "" = nowhere."""
+    from autocut import read_file_list
+    from fetch_url import is_url
+    src = str(guess_input(mid) or "").strip().strip('"')
+    if not src or is_url(src):
+        return src
+    p = Path(src)
+    if p.is_dir():
+        gopro = re.fullmatch(r"\d{4}", mid)
+        return src if any(p.glob(f"GX??{mid}.MP4" if gopro else "*.*")) else ""
+    if p.suffix.lower() == ".bwehfiles":
+        n = sum(1 for x in p.read_text(encoding="utf-8").splitlines() if x.strip()) if p.exists() else 0
+        return src if n and len(read_file_list(p)) == n else ""
+    return src if p.is_file() else ""
+
+
+def recording_job(mid):
+    """Queue "Get the full recording back": the app's own full-size copy made again from the original."""
+    if (WORK / mid / f"match_{mid}.mp4").exists():
+        raise ValueError("This match's full recording is already there.")
+    for j in JOBS.snapshot():
+        if j.get("mid") == mid and j["status"] in ("queued", "running"):
+            raise ValueError("A job for this match is already waiting or running (see the Jobs tab).")
+    src = original(mid)
+    if not src:
+        raise ValueError("The original video of this match isn't where it was any more"
+                         + (f" ({guess_input(mid)})" if guess_input(mid) else "") + ". Put it back, then try again.")
+    return JOBS.add(src, mid=mid, render=False, title=f"Getting the full recording back · {match_title(mid)}",
+                    task="recording")
 
 
 def cam2_job(mid):
@@ -1970,8 +2046,8 @@ def render_points(mid):
     pts = [(float(r["start_s"]), float(r["end_s"]), 1.0) for r in csv.DictReader(open(d / "points.csv"))]
     stitched = ROOT / "work" / mid / f"match_{mid}.mp4"
     if not stitched.exists():
-        raise ValueError("The full recording (work/<id>/match_<id>.mp4) is not on this PC, so the video can't be "
-                         "made again.")
+        raise ValueError("This match's full recording isn't there any more. Get it back first: More ▾ → Get the "
+                         "full recording back.")
     v = review.newest_video(mid)
     out = v if v is not None else d / f"{mid}_points.mp4"
     # inside the app: no console window per ffmpeg call, no stdin

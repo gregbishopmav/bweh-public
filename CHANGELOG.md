@@ -26,6 +26,18 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 - **Finish without marking every point.** Once nothing is left to check and you've watched it through, you can finish. New matches start with Bweh's guesses showing.
 
+- **See your video's look in Settings.** One picture shows your choices together: straightening, scoreboard and Bweh mark. The page is shorter, too.
+
+- **No more deleting the recording before you're finished.** The setting *Delete the downloaded video after cutting* is gone: the final video needs that recording. Instead, a match you've uploaded or archived has a **Free up space…** button.
+
+- **Get the full recording back.** If a match's recording was deleted, Bweh can make its copy again from your original video or the YouTube link. The match's card offers it when it's needed.
+
+- **Help and tips checked against the app.** Several still pointed at buttons that have moved.
+
+- **Break / set / match point tab: on or off for every new match.** The switch is now in **Settings → How your videos look** too, not only in Before rendering. Matches you've already marked keep theirs.
+
+- **Honest times without a graphics card.** A 2-hour recording takes about 20 hours on the processor alone, not the 10–14 Bweh used to say, and "time left" now says so from the start. On any PC, it corrects itself as the cut goes.
+
 - **↔ check pair** no longer shows on a match you've marked as uploaded.
 
 ---

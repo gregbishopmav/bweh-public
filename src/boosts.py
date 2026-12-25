@@ -39,9 +39,10 @@ STATE = PACKS / "boosts.json"
 ACTIVE = PACKS / "boost.txt"
 _NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+# (cpu: 2026-12-24, worked out from a measured 10-minute cut without a card.)
 # Minutes to cut a 90-minute match on the RTX 4060 PC (scaled from the 105-min 3272 runs, docs/speed_packs.md),
 # and the part of it the YOLO models take (players + serve pose), which most boosts speed up.
-BASE = {"cpu": (509, 420), "cuda": (42, 35), "directx": (75, 49), "amd": (48, 28)}
+BASE = {"cpu": (920, 660), "cuda": (42, 35), "directx": (75, 49), "amd": (48, 28)}
 BASE_TITLE = {"cpu": "the processor", "cuda": "the NVIDIA card", "directx": "the card (DirectX)",
               "amd": "the AMD card"}
 YMODELS = {"yolov8m": SRC / "yolov8m.pt",
@@ -69,12 +70,12 @@ BOOSTS = [
      "pip": ["tensorrt-cu12==10.13.3.9", "tensorrt-cu12-bindings==10.13.3.9", "tensorrt-cu12-libs==10.13.3.9",
              "nvidia-cuda-runtime-cu12==12.9.79", "onnx==1.24.0", "onnxslim==0.1.101", "protobuf==7.37.1",
              "ml_dtypes==0.7.0"], "gb": 2.5, "host": "pypi.org (NVIDIA's packages)"},
-    {"id": "openvino", "title": "OpenVINO (processor)", "base": "cpu", "minutes": 370, "no_card": True,
+    {"id": "openvino", "title": "OpenVINO (processor)", "base": "cpu", "minutes": 700, "no_card": True,
      "setup": "about 0.1 GB download, a few minutes to convert the models", "setup_min": 4, "tested": True,
      "fits": "any", "what": "Intel's engine for processors (Intel and AMD): exactly the same detections, so the same cuts.",
      "pip": ["openvino==2026.5.1", "openvino-telemetry==2025.2.0", "onnx==1.24.0", "onnxslim==0.1.101",
              "protobuf==7.37.1", "ml_dtypes==0.7.0"], "gb": 0.1, "host": "pypi.org"},   # 1.35-1.5x on the YOLO models; 10-min stretch of 3272 identical (2026-12-20)
-    {"id": "ort_cpu", "title": "ONNX Runtime (processor)", "base": "cpu", "minutes": 490, "no_card": True,
+    {"id": "ort_cpu", "title": "ONNX Runtime (processor)", "base": "cpu", "minutes": 885, "no_card": True,
      "setup": "nothing to download, a few minutes to convert the models", "setup_min": 3, "tested": False,
      "fits": "any", "what": "Microsoft's ONNX Runtime on the processor (already part of Bweh).",
      "pip": ["onnx==1.24.0", "onnxslim==0.1.101", "protobuf==7.37.1", "ml_dtypes==0.7.0"], "gb": 0.05,

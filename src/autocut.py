@@ -1,7 +1,7 @@
 """Automatic cut of one match: raw GoPro chapters, one video file, or a YouTube link in; points-only video out.
 
     python autocut.py CHAPTER_DIR [--id 3290] [--start SECONDS] [--t2 0.19] [--out path.mp4] [--no-render]
-    python autocut.py https://www.youtube.com/watch?v=x1xkfmg2Q9w [--delete-source]   -> match id yt_x1xkfmg2Q9w
+    python autocut.py https://www.youtube.com/watch?v=x1xkfmg2Q9w   -> match id yt_x1xkfmg2Q9w
     python autocut.py "D:/videos/some match.mp4"                                     -> match id some_match
 
 Input: a folder of GoPro chapters (stitched by file name), a single video file (.mp4/.mov/...; remuxed, never
@@ -266,9 +266,9 @@ def main():
                     "(e.g. a test cut of a match that is being scored)")
     ap.add_argument("--trim-fault-gap", type=float, default=0.0,
                     help="split off a lone serve followed by a pause >= this many s at a point's start (0 = off)")
-    ap.add_argument("--delete-source", action="store_true",
-                    help="after processing, delete the downloaded video (URL input) or the remuxed copy (file input) "
-                         "to save disk; proxies, wav and outputs are kept. A later render re-downloads it.")
+    ap.add_argument("--get-recording", action="store_true",
+                    help="only make the app's full-size copy of the video (match_<id>.mp4) again from the original, "
+                         "then stop: no cutting (Library: Get the full recording back)")
     ap.add_argument("--allow-playlist", action="store_true", help="URL input: use the first video of a playlist link")
     ap.add_argument("--max-height", type=int, default=1080, help="URL input: download at most this resolution")
     ap.add_argument("--print-id", action="store_true", help="only print the match id this input maps to, then exit")
@@ -300,6 +300,10 @@ def main():
                                                       if k != "info"} | {"info": src.get("info")}, indent=1),
                                           encoding="utf-8")
     print(f"match id {mid} ({src['kind']}: {src.get('title') or src['input']})", flush=True)
+    if a.get_recording:
+        ensure_stitched(a, src, env, work / f"match_{mid}.mp4", work)
+        print("full recording ready", flush=True)
+        return
     t0 = time.time()
     with open(outdir / "autocut.log", "a") as log:
         if not (work / "raw_proxy.mp4").exists():
@@ -647,30 +651,45 @@ def main():
             out = outdir / f"{mid}_cut_{a.tag}.mp4"
         render(stitched, pts, out, outdir / "segments")
         print(f"rendered {out} ({time.time() - t0:.0f}s total)", flush=True)
-    if a.delete_source:
-        delete_source(src, stitched)
 
 
 def ensure_stitched(a, src, env, stitched, work):
-    """The app's own full-size copy of the video (match_<id>.mp4), made again when "Delete the downloaded video after
-    cutting" removed it: re-cutting needs it before cutting (serve pose, court), rendering after (2026-12-18: a friend's
-    re-cut crashed 4 times on "no stitched video")."""
+    """The app's own full-size copy of the video (match_<id>.mp4), made again when it was removed (Free up space, or the
+    old "Delete the downloaded video after cutting" setting, gone since 2026-12-24): re-cutting needs it before cutting
+    (serve pose, court), rendering after (2026-12-18: a friend's re-cut crashed 4 times on "no stitched video")."""
     if stitched.exists():
         return
-    if src["kind"] == "folder":
-        sys.exit(f"{stitched} is missing; delete {work / 'raw_proxy.mp4'} to re-stitch, or restore it")
+    if src["kind"] == "folder" and not list(Path(src["folder"]).glob(f"GX??{a.id or src['mid']}.MP4")):
+        sys.exit(f"ERROR: The GoPro files of this match aren't in {src['folder']} any more, and the app's own joined "
+                 f"copy was deleted. Put them back and try again.")
     if src["kind"] == "url" and not Path(src["file"]).exists():
         src["file"] = Path(fetch(src["url"], a.allow_playlist, a.max_height)["file"])
         env["SOURCE_FILE"] = str(src["file"])
     missing = [f for f in src.get("files") or [] if not Path(f).exists()]
     if missing:
         sys.exit(f"ERROR: {len(missing)} of this match's video files aren't there any more (e.g. {missing[0]}), and "
-                 f"the app's own joined copy was deleted after the last cut. Put them back and cut again.")
+                 f"the app's own joined copy was deleted. Put them back and try again.")
     if src.get("file") and not Path(src["file"]).exists():
-        sys.exit(f"ERROR: The original video {src['file']} isn't there any more, and the app's own copy was deleted after "
-                 f"the last cut. Put the video back (same name and folder) and cut again.")
-    print("the app's copy of the video was deleted after the last cut: making it again", flush=True)
+        sys.exit(f"ERROR: The original video {src['file']} isn't there any more, and the app's own copy was "
+                 f"deleted. Put the video back (same name and folder) and try again.")
+    print("the app's copy of the video was deleted: making it again", flush=True)
     sh([sys.executable, "prepare.py"], env)
+    # the cut's times only fit the same recording: a missing chapter or a swapped file must not pass for it
+    was, now = video_seconds(work / "raw_proxy.mp4"), video_seconds(stitched)
+    if was and now and abs(was - now) > max(3.0, 0.001 * was):
+        stitched.unlink()
+        sys.exit(f"ERROR: The original video is now {now / 60:.1f} min long, but this match was cut from "
+                 f"{was / 60:.1f} min: some of its files are missing or have changed, so the cut wouldn't fit it.")
+
+
+def video_seconds(p):
+    """Length of a video file in seconds (None if it can't be read)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return None
 
 
 def vision_cut(a, mid, src, env, work, outdir, t0):
@@ -715,8 +734,6 @@ def vision_cut(a, mid, src, env, work, outdir, t0):
             out = outdir / f"{mid}_cut_{a.tag}.mp4"
         render(stitched, pts, out, outdir / "segments")
         print(f"rendered {out} ({time.time() - t0:.0f}s total)", flush=True)
-    if a.delete_source:
-        delete_source(src, stitched)
 
 
 def resolve_input(a):
@@ -871,25 +888,6 @@ def file_match_id(p):
     if s in LABELLED or s.lower().startswith("yt") or not s[0].isalnum():
         s = "f_" + s
     return s
-
-
-def delete_source(src, stitched):
-    """--delete-source: free the big video files once the proxies/features exist. Never touches the user's own
-    input file or GoPro chapters, only files this tool made (the download and match_<id>.mp4)."""
-    gone = []
-    if src["kind"] == "folder":
-        print("--delete-source: GoPro chapters are never deleted; removing only the stitched copy", flush=True)
-    for f in [stitched] + ([Path(src["file"])] if src["kind"] == "url" and src["file"] else []):
-        if f.exists():
-            f.unlink(); gone.append(f)
-    if src["kind"] == "url" and src["file"]:
-        sj = Path(src["file"]).parent / "source.json"
-        if sj.exists():
-            j = json.loads(sj.read_text(encoding="utf-8"))
-            j["deleted_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            sj.with_name("source_deleted.json").write_text(json.dumps(j, indent=1), encoding="utf-8")
-            sj.unlink()   # so a later run downloads again instead of trusting a missing file
-    print("deleted: " + (", ".join(map(str, gone)) or "nothing"), flush=True)
 
 
 if __name__ == "__main__":

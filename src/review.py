@@ -2639,9 +2639,9 @@ class Match:
     def render(self):
         try:
             stitched = ROOT / "work" / self.mid / f"match_{self.mid}.mp4"
-            if not stitched.exists():   # e.g. autocut --delete-source removed it
-                self.render_status = (f"render failed: {stitched.name} is missing (deleted to save disk?). Re-run "
-                                      f"autocut.py on the same input (URL, file or folder) to get it back, then render.")
+            if not stitched.exists():   # e.g. Free up space removed it
+                self.render_status = (f"render failed: this match's full recording isn't there any more. Get it "
+                                      f"back first: Library → More ▾ → Get the full recording back.")
                 return
             # the score box is drawn for 1080p; scale it (and its margin) to the source height (720p .. 4K inputs)
             r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",

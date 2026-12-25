@@ -1691,12 +1691,23 @@ def scoreboard_pixmap(style, names=("Name1/Name2", "Name3*/Name4"), big=True):
     return bg
 
 
+BIG_TAB = "Break / set / match point tab"
+BIG_TIP = ("A small tab under the score box on the points that could decide a game against the server, a set or the match")
+
+
 class LookForm(QWidget):
-    """Settings → How your videos look: one dropdown per look option (the defaults new matches start with)."""
-    def __init__(self, s, parent=None):
+    """Settings → How your videos look: one dropdown per look option (the defaults new matches start with), and one
+    sketch of the whole screen beside them that shows the picks together (the owner 2026-12-24)."""
+    PV_W = 330
+
+    def __init__(self, s, note="", parent=None):
         super().__init__(parent)
-        f = QFormLayout(self)
-        f.setContentsMargins(0, 0, 0, 0)
+        across = QHBoxLayout(self)
+        across.setContentsMargins(0, 0, 0, 0)
+        left = QVBoxLayout()
+        f = QFormLayout()
+        f.setVerticalSpacing(6)
+        left.addLayout(f)
         self.boxes = {}
         for skey, _, label, opts in look_options():
             b = QComboBox()
@@ -1704,35 +1715,65 @@ class LookForm(QWidget):
             for v, t in opts:
                 b.addItem(t, v)
             self.boxes[skey] = b
-            if skey == "board_style_default":          # the owner: it must show what it looks like
-                self.pv = QLabel()
-                r = QHBoxLayout()
-                r.addWidget(b)
-                r.addWidget(self.pv)
-                r.addStretch(1)
-                f.addRow(label, r)
+            r = QHBoxLayout()
+            r.addWidget(b)
+            if skey == "board_style_default":
+                self.big = QCheckBox(BIG_TAB)
+                self.big.setToolTip(BIG_TIP)
+                self.big.toggled.connect(lambda _: self._preview())
+                r.addSpacing(10)
+                r.addWidget(self.big)
+            r.addStretch(1)
+            f.addRow(label, r)
+            if skey in ("straighten", "board_style_default", "watermark_default"):       # what a still can show
                 b.currentIndexChanged.connect(lambda _: self._preview())
-            else:
-                r = QHBoxLayout()
-                r.addWidget(b)
-                r.addStretch(1)
-                f.addRow(label, r)
+        if note:
+            n = QLabel(note)
+            n.setWordWrap(True)
+            n.setStyleSheet(th("color:#5a6578"))
+            left.addWidget(n)
+        left.addStretch(1)
+        across.addLayout(left)
+        across.addSpacing(24)
+        right = QVBoxLayout()
+        right.setSpacing(2)
+        self.pv = QLabel()
+        self.pv.setFixedSize(self.PV_W, self.PV_W * 9 // 16)
+        self.pv.setAccessibleName("Sketch of how a video looks with these choices")
+        self.pv.setToolTip("A sketch, not to scale: the scoreboard and the Bweh mark are smaller in the video")
+        right.addWidget(self.pv)
+        right.addStretch(1)
+        across.addLayout(right)
+        across.addStretch(1)
         self.set(s)
-        self._preview()
 
     def _preview(self):
         try:
-            pm = scoreboard_pixmap(self.boxes["board_style_default"].currentData())
-            self.pv.setPixmap(pm) if pm else self.pv.clear()
+            from look_preview import sketch
+            v = self.get()
+            self.big.setEnabled(v["board_style_default"] != "none")
+            k = max(1.0, self.devicePixelRatioF())
+            im = sketch(v["straighten"], v["board_style_default"], v["big_points_default"], v["watermark_default"],
+                        round(self.PV_W * k))
+            pm = QPixmap.fromImage(QImage(im.tobytes("raw", "RGBA"), im.width, im.height, im.width * 4,
+                                          QImage.Format_RGBA8888).copy())
+            pm.setDevicePixelRatio(k)
+            self.pv.setPixmap(pm)
         except Exception as ex:  # noqa: BLE001
-            log_event(f"style preview failed: {ex}")
+            log_event(f"look preview failed: {ex}")
 
     def set(self, s):
+        for w in (*self.boxes.values(), self.big):
+            w.blockSignals(True)
         for skey, b in self.boxes.items():
             b.setCurrentIndex(max(0, b.findData(look_default(s, skey))))
+        self.big.setChecked(s.get("big_points_default", True) is not False)
+        for w in (*self.boxes.values(), self.big):
+            w.blockSignals(False)
+        self._preview()
 
     def get(self):
-        return {k: b.currentData() for k, b in self.boxes.items()}
+        return {**{k: b.currentData() for k, b in self.boxes.items()}, "big_points_default": self.big.isChecked()}
 
 
 CUT_FIELDS = [
@@ -1754,13 +1795,11 @@ CUT_FIELDS = [
         ("auto", "Carry on if I don't answer", "Bweh cuts on with its best guess; answer any time (recommended)"),
         ("ask", "Wait for my answers", "The cut stops after finding the points until you answered")]),
 ]
-FILE_CHECKS = [                                 # shown under Files, beside the inbox folder (2026-12-23)
+FILE_CHECKS = [            # shown under Files, beside the inbox folder: (key, label, grey text beside it, tooltip)
     ("auto_cut_inbox", "Start cutting new footage in the inbox by itself",
-     "As soon as a recording has finished copying into the inbox folder (its size stops changing for 1.5 min), the "
-     "cut starts with these settings and a notification says so. Off = click Cut it on the Library's yellow bar."),
-    ("delete_source", "Delete the downloaded video after cutting",
-     "Saves disk (about 1 GB per hour of 1080p). Only the download or the app's own copy is deleted, never your files "
-     "or GoPro chapters. It is downloaded again if a later render needs it."),
+     "Off: it waits in the Library until you press Cut it.",
+     "Starts about 2 minutes after a recording has finished copying into the inbox folder, with these settings, and a "
+     "notification says so. Off: the inbox bar at the top of the Library shows the recording with a Cut it button."),
 ]
 CHECKS = [
     ("more_points", "Find more missed points (recommended)",
@@ -1806,9 +1845,17 @@ class CutForm(QWidget):
         w = QWidget(self)               # owned by the form until a layout takes it
         l = QVBoxLayout(w)
         l.setContentsMargins(0, 0, 0, 0)
-        for k, q, d in FILE_CHECKS:
-            l.addWidget(self._check(k, q, d))
-        for k, _, _ in FILE_CHECKS:
+        for k, q, d, tip in FILE_CHECKS:            # the text beside the choice, as in How it cuts (2026-12-24)
+            r = QHBoxLayout()
+            cb = self.checks[k] = QCheckBox(q)
+            dl = QLabel(th(f"<span style='color:#5a6578'>{esc(d)}</span>"))
+            for x in (cb, dl):
+                x.setToolTip(th(f"<p>{esc(tip)}</p>"))
+            r.addWidget(cb)
+            r.addSpacing(8)
+            r.addWidget(dl, 1)
+            l.addLayout(r)
+        for k, *_ in FILE_CHECKS:
             self.checks[k].setChecked(bool(s.get(k)))
         return w
 
@@ -2451,6 +2498,14 @@ class MatchCard(QFrame):
             b.setToolTip(th(esc(r["failed"]["error"][:400]) or "Finished steps are kept."))
             b.clicked.connect(lambda: win.retry_job(r["failed"]["id"]))
             lay.addWidget(b)
+        elif (r.get("no_recording") and not r.get("recording_removed") and not job and not r.get("archived")
+              and not (r.get("upload") or {}).get("url") and not r.get("scored_fresh")):
+            # the old "delete after cutting" setting left matches like this (a friend's, 2026-12): the final video needs it
+            b = StepButton("The full recording is missing", "Get it back", "bad")
+            b.setToolTip("The final video is made from the full recording. Bweh can make its copy again from the "
+                         "original video or link.")
+            b.clicked.connect(lambda: win.get_recording(r["mid"]))
+            lay.addWidget(b)
         elif r.get("stale") and not job:
             b = StepButton("The video is older than the points", "Make it again", "bad")
             b.clicked.connect(lambda: win.rerender(r["mid"]))
@@ -2481,6 +2536,15 @@ class MatchCard(QFrame):
                              "The cut videos stay.")
                 b.clicked.connect(lambda: win.cleanup_inbox(r["mid"], r["inbox_files"]))
                 lay.addWidget(b)
+        # done with it (uploaded or archived): the time to give the disk space back (2026-12-24, instead of a setting
+        # that deleted the recording before the final video was made). Not on a PC that keeps matches for training.
+        if ((up or r.get("archived")) and r["points"] and not r.get("no_recording") and not job
+                and r.get("rendering") is None and not win.app.load_settings().get("show_training", True)):
+            b = QPushButton("🗑 Free up space…")
+            b.setToolTip("Finished with this match? Removes its full recording, the biggest file by far. The finished "
+                         "videos and your marks stay.")
+            b.clicked.connect(lambda: win.free_match_space(r["mid"]))
+            lay.addWidget(b)
         if r["videos"]:
             line = QFrame()
             line.setFrameShape(QFrame.HLine)
@@ -2493,7 +2557,7 @@ class MatchCard(QFrame):
             vr = QHBoxLayout()
             size = f"{v['mb'] / 1000:.1f} GB" if v["mb"] >= 1000 else f"{v['mb']} MB"
             tag, tip = {"scored": ("Scored", "the video with the scoreboard"),
-                        "points": ("Points only", "the cut points, no scoreboard (what you post today)")}.get(
+                        "points": ("Points only", "the cut points, no scoreboard")}.get(
                 v["kind"], ("Video", "another video in the match folder"))
             nl = QLabel(th(f"<b>{tag}</b> <span style='color:#5a6578'>· {esc(v['name'])}</span>"))
             nl.setToolTip(th(f"{tag}: {tip}\n{v['name']}"))
@@ -2915,8 +2979,13 @@ class LibraryPage(QWidget):
         a = mn.addAction(("Move back to the Library" if arch else "Archive") + n)
         a.setToolTip("Archived matches are kept (nothing is deleted) but only show in the Library's Archived view")
         a.triggered.connect(lambda: self._archive_many(rows, not arch))
+        if len(rows) == 1 and rows[0].get("no_recording"):
+            a = mn.addAction("Get the full recording back…")
+            a.setToolTip("Makes Bweh's copy of the full recording again from the original video or link")
+            a.setEnabled(not busy)
+            a.triggered.connect(lambda: win.get_recording(rows[0]["mid"]))
         a = mn.addAction("Free up space" + n + "…")
-        a.setEnabled(not busy and any(not r.get("recording_removed") for r in rows))
+        a.setEnabled(not busy and any(not r.get("no_recording") for r in rows))
         a.triggered.connect(lambda: win.free_match_space(rows[0]["mid"]) if len(rows) == 1 else self._free_many(rows))
         if len(rows) == 1:
             mn.addSeparator()
@@ -2937,7 +3006,7 @@ class LibraryPage(QWidget):
     def _free_many(self, rows):
         """Free up space on several matches at once: one question with the total."""
         win = self.win
-        rows = [r for r in rows if not r.get("recording_removed") and not win._match_busy(r["mid"])]
+        rows = [r for r in rows if not r.get("no_recording") and not win._match_busy(r["mid"])]
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             sp = {r["mid"]: win.app.match_space(r["mid"])["full"] for r in rows}
@@ -2950,7 +3019,9 @@ class LibraryPage(QWidget):
         if QMessageBox.question(self, APP_NAME, f"Free up {sum(sp.values()) / 1e9:.1f} GB by removing the full recording "
                                 f"of {len(sp)} matches?\n\nThe finished videos, your marks and fixes, and everything "
                                 "the app worked out stay: you can still watch, review and upload them. Cutting them "
-                                "again or making the scored videos again won't be possible.\n\nThey go to the Recycle "
+                                "again or making the scored videos again needs the full recording: More ▾ → Get the "
+                                "full recording back makes it again, if the original video or link is still there."
+                                "\n\nThey go to the Recycle "
                                 "Bin (Windows asks first if they're too big for it). Your own footage folders are not "
                                 "touched.") != QMessageBox.Yes:
             return
@@ -3489,7 +3560,7 @@ def job_view(app, j):
             j["tool_tail"] = app.tail(al, 8)
             pm = [re.fullmatch(r"(\d+)/(\d+)", x.strip()) for x in j["tool_tail"]]
             pm = [x for x in pm if x]
-            if pm and (j.get("step") or "").startswith("Finding the players (slowest"):   # people.py, not the helpers
+            if pm and (j.get("step") or "").startswith(("Finding the players (whole", "Finding the players (slowest")):   # people.py, not the helpers
                 a, b = map(int, pm[-1].groups())
                 j["detail"] = f"{100 * a / max(b, 1):.0f} %"
     return j
@@ -3792,7 +3863,7 @@ class JobsPage(QWidget):
         what = f"from {hms(j['start'])}" if j.get("start") else "find points" if j.get("start") == 0 else ""
         share = j.get("task") == "share"
         kind = ("copy to share" if share else "graphics-card speed-up" if j.get("task") == "speedpack"
-                else "speed boost" if j.get("task") == "boost"
+                else "speed boost" if j.get("task") == "boost" else "full recording" if j.get("task") == "recording"
                 else "cut + render" if j.get("render") else "find points (no video yet)")
         el = dur((j.get("ended") or time.time()) - j["started"]) if j.get("started") else ""
         meta = " · ".join(x for x in [f"match {j['mid']}" if j.get("mid") else "", kind, what, el,
@@ -3819,8 +3890,7 @@ class JobsPage(QWidget):
         self.d_set.setText(th(" · ".join(x for x in ["faults " + ("shown" if s.get("show_faults") else "cut"),
                                                    "new-game start " + str(s.get("start_new_game")),
                                                    "other starts " + str(s.get("start_other")),
-                                                   "end " + str(s.get("end")),
-                                                   "delete download" if s.get("delete_source") else ""] if x)
+                                                   "end " + str(s.get("end"))])
                            if not share else ""))
         st = j["status"]
         self.b_cancel.setVisible(st in ("running", "queued"))
@@ -5492,7 +5562,8 @@ class Cam2Window(QWidget):
         import cam2
         rw = self.rw
         if not getattr(rw, "raw_mode", False):
-            self.info.setText("Camera 2 follows the Scoring view (full recording). Tick Scoring view.")
+            self.info.setText("Camera 2 needs the full recording, which isn't there any more (Library → More ▾ → "
+                              "Get the full recording back).")
             self.player.pause()
             return
         tb = cam2.to_b(self.cfg, rw.vp.position())
@@ -5641,6 +5712,9 @@ class ReviewWindow(QMainWindow):
                         m.data[k] = v
                 except Exception:  # noqa: BLE001
                     pass
+        if "big_points" not in m.data:             # a match with marks from before the setting (2026-12-24) keeps the tab
+            m.data["big_points"] = (bool(m.data.get("winners"))
+                                    or win.app.load_settings().get("big_points_default", True) is not False)
         self.cur = 0
         self.rp_start = None
         self.rp_k = None
@@ -5666,7 +5740,8 @@ class ReviewWindow(QMainWindow):
         self.titlelbl = QLabel()
         hl1.addWidget(self.titlelbl)
         self.setupbtn = QPushButton("⚙ Match setup")
-        self.setupbtn.setToolTip("Match name, teams and players, who serves, 3rd set, ending, scoreboard style, camera 2")
+        self.setupbtn.setToolTip("Match name, teams and players, what was played, the final score, match start, camera 2. "
+                                 "How the video looks is in Before rendering (Render scored video)")
         self.setupbtn.setFocusPolicy(Qt.NoFocus)
         self.setupbtn.clicked.connect(lambda: self.open_setup())
         hl1.addWidget(self.setupbtn)
@@ -5884,7 +5959,7 @@ class ReviewWindow(QMainWindow):
         self.rawchk.setChecked(self.raw_mode)
         self.rawchk.setEnabled(self.raw_file.exists())
         if not self.raw_file.exists():
-            self.rawchk.setToolTip("Needs the full recording (work/<id>/match_<id>.mp4), which isn't on this PC.")
+            self.rawchk.setToolTip("Needs the full recording, which isn't there any more: Library → More ▾ → Get the full recording back.")
         self.rawchk.toggled.connect(self.set_raw_mode)
         self.prevchk.setEnabled(self.raw_file.exists())
         self.prevchk.toggled.connect(self.set_preview)
@@ -6284,10 +6359,9 @@ class ReviewWindow(QMainWindow):
         sr = QVBoxLayout()
         sr.addWidget(self.stylebox)
         # break / set / match point tab under the scoreboard (the user 2026-12-11): on unless turned off here
-        self.bigchk = QCheckBox("Show break point, set point and match point under the scoreboard")
+        self.bigchk = QCheckBox(BIG_TAB)
         self.bigchk.setChecked(m.data.get("big_points", True) is not False)
-        self.bigchk.setToolTip("A small tab under the score box on the points that could decide a game against the "
-                               "server, a set or the match (on the video here and in the scored video)")
+        self.bigchk.setToolTip(BIG_TIP + " (on the video here and in the scored video)")
         self.bigchk.setFocusPolicy(Qt.ClickFocus)
         self.bigchk.toggled.connect(self._set_big_points)
         sr.addWidget(self.bigchk)
@@ -6822,7 +6896,7 @@ class ReviewWindow(QMainWindow):
             self._update_box(self.scores[self.cur] if self.cur < len(self.scores or []) else None)
             self._update_mark()
             self.status.setText(th(("Scoreboard" if name == "board" else "Bweh mark") + " moved: the scored video puts "
-                                   "it there too (and new matches start with it there). Match setup → Move back to the usual places "
+                                   "it there too (and new matches start with it there). Render scored video → Move back to the usual places "
                                    "puts it back."))
         elif name.startswith("text:"):
             n = int(name.split(":")[1])
@@ -6842,7 +6916,8 @@ class ReviewWindow(QMainWindow):
         """T (the user 2026-12-04): a text box over the video from this moment, 3 s of the video by default (drag
         its end on the text track for longer, across clips too). Drag it on the video to place it."""
         if not self.raw_mode:
-            self.status.setText("Text boxes need the scoring view (tick Scoring view).")
+            self.status.setText("Text boxes need the full recording, which isn't there any more: Library → More ▾ → "
+                                "Get the full recording back.")
             return
         t = self.vp.position()
         kept = self.m.kept_points()
@@ -7412,7 +7487,8 @@ class ReviewWindow(QMainWindow):
         point (or, just before a clip, moves that clip's start back); inside a clip B splits it there (or, in its
         first 3 s, moves its start). D moves the end of the clip it is in, or of the clip just before it."""
         if not self.raw_mode:
-            self.status.setText("B / D work in the scoring view (raw footage): tick it, or click the timeline.")
+            self.status.setText("B / D need the full recording, which isn't there any more: Library → More ▾ → Get the "
+                                "full recording back.")
             return
         t = self.vp.position()
         where, k = self._where(t)
@@ -7829,7 +7905,7 @@ class ReviewWindow(QMainWindow):
                                     f"your marks: added to the list."))
                 self.go(again[0])
             else:
-                self.status.setText("All points to check are done. Untick \"Only points to check\" to see every "
+                self.status.setText("All points to check are done. Untick \"Show only these\" to see every "
                                     "point, or watch through for anything that looks wrong.")
 
     def _rate(self, d):
@@ -8098,7 +8174,7 @@ class ReviewWindow(QMainWindow):
             boxes.append(cb)
         form.addRow(QLabel(th("<span style='color:#5a6578'>Partners take turns on their team's service games, so "
                            "this sets every game of this scoreboard" + (" (from the partner change on)" if k else "")
-                           + ". The scoreboard shows the server with a * (AB*/CD).</span>")))
+                           + ". The scoreboard shows a ball beside the server.</span>")))
         row = QHBoxLayout()
         ok = QPushButton("Save")
         ok.setDefault(True)
@@ -8395,7 +8471,7 @@ class ReviewWindow(QMainWindow):
         """P: a fresh scoreboard from the current point (new pairing, or a tiebreak to wrap up), or remove one."""
         i = self.cur
         if i == 0:
-            self.status.setText("The first scoreboard is set at the top (team names, serves first). P is for a later "
+            self.status.setText("The first scoreboard is set in Match setup → Players. P is for a later "
                                 "point where partners change or a tiebreak starts.")
             return
         cur = next((x for x in self.m.data.get("segments") or [] if int(x.get("from", -1)) == i), None)
@@ -8543,7 +8619,7 @@ class ReviewWindow(QMainWindow):
             pass
         self._mark_key = None
         self._update_mark()
-        self.status.setText(th(f"Bweh mark: {self.wmbox.currentText().lower()} (Render scored video to see it)."))
+        self.status.setText(th(f"Bweh mark: {self.wmbox.currentText().lower()}."))
 
     def _save_remembered(self):
         text = self.memed.text().strip()
@@ -8585,7 +8661,7 @@ class ReviewWindow(QMainWindow):
             same = appl[:len(mem)] == self.m.remembered_fit(mem, appl)
             t += (" <span style='color:#2e7d32'>Matches.</span>" if same else
                   " <span style='color:#b36b00'>Different: the games to look at are in the Check column "
-                  "(and in Only points to check).</span>")
+                  "(and in Show only these).</span>")
         else:
             t += " If you type what you remember, a difference points at the games where the score went wrong."
         self.memnote.setText(th(t + "</span>"))
@@ -8760,6 +8836,8 @@ class ReviewWindow(QMainWindow):
             self.rbtn.setEnabled(not st.startswith("rendering"))
 
     def render(self):
+        if self.win._needs_recording(self.m.mid):
+            return
         ws = self.m.data.get("winners", {})
         play = sum(e - s for i, (s, e) in enumerate(self.m.points) if ws.get(str(i)) != "x") / 60
         info = (f"It will be about {play:.0f} min long. Making it takes roughly "
@@ -8818,8 +8896,27 @@ class ReviewWindow(QMainWindow):
             if mkey == "board_style":
                 col = QVBoxLayout()
                 col.addLayout(row)
-                col.addWidget(self.bigchk)
+                bd = QLabel(th("<a href='#'>Make this my default</a>"))
+                bd.setToolTip("New matches start with this (changes it in Settings → How your videos look)")
+
+                def big_diff(_=None, bd=bd):
+                    bd.setVisible(self.bigchk.isChecked()
+                                  != (self.win.app.load_settings().get("big_points_default", True) is not False))
+
+                def big_default(_, bd=bd):
+                    self.win.app.save_settings({"big_points_default": self.bigchk.isChecked()})
+                    self.status.setText(f"{BIG_TAB}: new matches now start with it {'on' if self.bigchk.isChecked() else 'off'}.")
+                    bd.hide()
+                bd.linkActivated.connect(big_default)
+                self._big_diff = big_diff            # unhooked when the window closes: the checkbox outlives it
+                self.bigchk.toggled.connect(big_diff)
+                br = QHBoxLayout()
+                br.addWidget(self.bigchk)
+                br.addWidget(bd)
+                br.addStretch(1)
+                col.addLayout(br)
                 col.addWidget(self.stylepv)
+                big_diff()
                 self._style_preview()
                 self.bigchk.show()                   # hidden again after the last Before rendering
                 self.stylepv.show()
@@ -8944,6 +9041,7 @@ class ReviewWindow(QMainWindow):
         self._render_dlg = d
         log_event(f"render check: {len(items)} items")
         ok = d.exec() == QDialog.Accepted
+        self.bigchk.toggled.disconnect(self._big_diff)
         for w_ in (self.bigchk, self.stylepv):    # shared with Match setup's hidden widgets: they outlive this window
             w_.setParent(self)
             w_.hide()
@@ -9296,19 +9394,16 @@ class SettingsPage(QWidget):
         lay.addWidget(g)
         g = QGroupBox("How your videos look (new matches start with these)")
         gl = QVBoxLayout(g)
-        self.look = LookForm(s)
+        self.look = LookForm(s, "Change any of them for one match in the Before rendering window; its Make this my "
+                                "default link changes them here. The picture is a sketch, not to scale.")
         gl.addWidget(self.look)
-        n = QLabel("Change any of them for one match in the Before rendering window, which opens when you render; "
-                   "its Make this my default link changes them here.")
-        n.setWordWrap(True)
-        n.setStyleSheet(th("color:#5a6578"))
-        gl.addWidget(n)
         lay.addWidget(g)
         f = QGroupBox("Files")
         fl = QVBoxLayout(f)
-        n = QLabel("Inbox folder (optional): drop raw footage here (GoPro chapters or any video). The Library lists "
-                   "new recordings to cut, and once a match is done, \"Clean up raw files\" sends its footage to the "
-                   "Recycle Bin.")
+        n = QLabel("Inbox folder (optional): drop raw footage here and the Library lists it to cut. Once a match is uploaded, "
+                   "its card offers to clean the footage up.")
+        n.setToolTip("GoPro chapters or any video. Clean up raw files, on the match's card and in More ▾, sends its "
+                     "footage in this folder to the Recycle Bin.")
         n.setWordWrap(True)
         fl.addWidget(n)
         r = QHBoxLayout()
@@ -9319,9 +9414,9 @@ class SettingsPage(QWidget):
         r.addWidget(b)
         fl.addLayout(r)
         fl.addWidget(self.form.file_checks(s))
-        n = QLabel("Export folder (optional): finished videos (points-only and scored) are also copied here, e.g. "
-                   "the folder you upload from. Each match's working files always stay in the app's own folder "
-                   "(output\\<id>), so the app stays self-contained.")
+        n = QLabel("Export folder (optional): finished videos are also copied here, e.g. the folder you upload from.")
+        n.setToolTip("Both the points-only and the scored video. Each match's own files always stay in the app's folder "
+                     "(output\\<id>), so the app stays self-contained.")
         n.setWordWrap(True)
         fl.addWidget(n)
         r = QHBoxLayout()
@@ -9807,12 +9902,15 @@ class MainWindow(QMainWindow):
         if gb < 0.05:
             QMessageBox.information(self, APP_NAME, "This match has no full recording left to remove.")
             return
+        later = ("needs the full recording: More ▾ → Get the full recording back makes it again from "
+                 f"{self.app.original(mid)}, as long as that is still there." if self.app.original(mid) else
+                 "won't be possible: the original video isn't on this PC any more.")
         train = ("\n\nThis PC keeps matches for training the cutter: the full recording is part of that."
                  if self.app.load_settings().get("show_training", True) else "")
         if QMessageBox.question(self, APP_NAME, f"Free up {gb:.1f} GB by removing this match's full recording?\n\n"
                                 "The finished videos, your marks and fixes, and everything the app worked out stay: you "
                                 "can still watch, review and upload it. Cutting it again or making the scored video "
-                                "again won't be possible.\n\nIt goes to the Recycle Bin (Windows asks first if it's too "
+                                f"again {later}\n\nIt goes to the Recycle Bin (Windows asks first if it's too "
                                 f"big for it). Your own footage folders are not touched.{train}") != QMessageBox.Yes:
             return
         try:
@@ -9822,6 +9920,34 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, str(e))
         self.lib.sig = None
         self.lib.refresh()
+
+    def get_recording(self, mid, why=""):
+        """The full recording is gone (Free up space, or the old delete-after-cutting setting): make it again."""
+        src = self.app.original(mid)
+        if not src:
+            QMessageBox.information(self, APP_NAME, f"{why}The original video of this match isn't where it was any more"
+                                    + (f":\n{self.app.guess_input(mid)}" if self.app.guess_input(mid) else "")
+                                    + "\n\nPut it back in that place, then try again.")
+            return
+        if QMessageBox.question(self, APP_NAME, f"{why}Get the full recording back?\n\nBweh makes its own copy again "
+                                f"from:\n{src}\n\nIt takes a few minutes, as a job. Your marks and the cut stay as "
+                                "they are.") != QMessageBox.Yes:
+            return
+        try:
+            self.app.recording_job(mid)
+            self.status_msg("Queued: the full recording is being made again")
+        except ValueError as e:
+            QMessageBox.warning(self, APP_NAME, str(e))
+        self.lib.sig = None
+        self.lib.refresh()
+
+    def _needs_recording(self, mid):
+        """The final video is made from the full recording: when it's gone, offer to get it back. True = stop here."""
+        if (self.app.WORK / mid / f"match_{mid}.mp4").exists():
+            return False
+        self.get_recording(mid, "The video with the score is made from the full recording, and this match's isn't there "
+                                "any more.\n\n")
+        return True
 
     def delete_match(self, mid, title):
         if self._match_busy(mid):
@@ -10209,6 +10335,7 @@ class MainWindow(QMainWindow):
             speed_pack.ensure_hook()
             d = speed_pack.detect()
             d["using"] = gpu.torch_gpu() or gpu.dml()
+            self.app.ON_CPU = not d["using"]              # which starting times "time left" goes by
             d["card_now"] = gpu.card_name() or (d.get("card") if gpu.dml() else "")
             import boosts
             d["boost"] = boosts.default_boost() if d["using"] else ""
@@ -10220,7 +10347,7 @@ class MainWindow(QMainWindow):
         import speed_pack
         s = self.app.load_settings()
         kind, card = d.get("suggest"), d.get("card") or "graphics card"
-        slow = "a 2-hour recording takes roughly 10-14 hours to cut on the processor alone"
+        slow = "a 2-hour recording takes roughly 20 hours to cut on the processor alone"
         if d.get("active") and force:                   # a speed-up is on: offer to switch it off
             b = QMessageBox.question(self, APP_NAME,
                                      f"The speed-up for your {d.get('card_now') or card} is switched on.\n\n"
@@ -10404,6 +10531,8 @@ class MainWindow(QMainWindow):
 
     def render_match(self, mid):
         """Before rendering, straight from the card: it lives in the review window, so that opens behind it."""
+        if self._needs_recording(mid):
+            return
         self.open_review(mid)
         rw = self.reviews.get(mid)
         if rw:

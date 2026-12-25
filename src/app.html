@@ -144,7 +144,6 @@ const CUT_FIELDS = [
 ];
 const CHECKS = [
   { k: 'confirm_start', q: 'Let me confirm the match start before the video is made', d: 'The app stops after finding the points so you can click the first real point (skips the warm-up). Recommended.' },
-  { k: 'delete_source', q: 'Delete the downloaded video after cutting', d: 'Saves disk (about 1 GB per hour of 1080p). Only the download or the app\'s own copy is deleted, never your files or GoPro chapters. It is downloaded again if a later render needs it.' },
 ];
 const ADV = [
   { k: 'use_ball', q: 'Ball tracking for point ends', d: 'Better end-of-point cuts (uses the graphics card, a few minutes per match).' },
@@ -329,7 +328,7 @@ function jobCard(j) {
     <div class="step">${j.status === 'running' ? '<b>' + esc(j.step) + '</b>' : esc(j.step)}${j.detail ? ' <span class="muted">· ' + esc(j.detail) + '</span>' : ''}</div>
     ${res ? `<div class="small">${res}</div>` : ''}
     ${j.error ? `<div class="err">⚠ ${esc(j.error)}</div>` : ''}
-    <div class="small muted">${esc(['faults ' + (s.show_faults ? 'shown' : 'cut'), 'new-game start ' + s.start_new_game, 'other starts ' + s.start_other, 'end ' + s.end, s.delete_source ? 'delete download' : ''].filter(x => x).join(' · '))}</div>
+    <div class="small muted">${esc(['faults ' + (s.show_faults ? 'shown' : 'cut'), 'new-game start ' + s.start_new_game, 'other starts ' + s.start_other, 'end ' + s.end].filter(x => x).join(' · '))}</div>
     <div class="row" style="margin-top:8px">${btn.join('')}</div>
     ${log.length ? `<details data-id="${j.id}" ${openLogs.has(j.id) || (j.status === 'running' && !closedLogs.has(j.id)) ? 'open' : ''}><summary>Log</summary><pre>${esc(log.join('\n'))}</pre></details>` : ''}
   </div>`;
