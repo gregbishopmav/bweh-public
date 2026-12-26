@@ -143,7 +143,7 @@ a.shot { display: block; border: 1px solid var(--line); border-radius: var(--rad
 a.shot img { width: 100%; height: 100%; object-fit: cover; object-position: top left; transition: transform .2s; }
 a.shot:hover img, .gallery a:hover img { transform: scale(1.03); }
 .gallery-title { margin: 44px 0 14px; }
-.gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 24px; }
 .gallery figure { margin: 0; }
 .gallery figcaption { margin-top: 10px; color: var(--muted); font-size: .95rem; }
 .gallery figcaption strong { color: var(--text); }
