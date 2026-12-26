@@ -402,9 +402,16 @@ THIRD_PARTY = ("work/models/", "work/ball/thirdparty/")
 PUBLIC_ADDR = re.compile(r"(?:github\.com|api\.github\.com/repos)/[\w.-]+/bweh-public\b")
 
 
+def public_ok():
+    """local.json "public_ok": exact texts the owner chose to show on the website (the donation link's handle)."""
+    import local_config
+    return [str(x) for x in local_config.load().get("public_ok") or [] if len(str(x)) >= 8]
+
+
 def scan(app_dir, terms=None):
     """Personal-info hits in a copy: ["file:line: term (label)"]. runtime\\ and ffmpeg\\ are third-party and skipped."""
     terms = terms if terms is not None else private_terms()
+    ok_texts = public_ok()
     text_res = [(lab, k, t, _path_re(t) if k == "path" else _word_re(t)) for lab, k, t in terms]
     bin_res = []
     for lab, k, t in terms:
@@ -431,6 +438,9 @@ def scan(app_dir, terms=None):
                 textonly = _py_text_only(txt) if p.suffix.lower() == ".py" else lines
                 for i, line in enumerate(lines, 1):
                     line = PUBLIC_ADDR.sub("", line)     # the public repo's own address is public (release links)
+                    if rel.startswith("website/"):
+                        for x in ok_texts:
+                            line = line.replace(x, "")
                     for lab, k, t, r in text_res:
                         if third and k != "path":
                             continue
