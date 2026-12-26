@@ -471,6 +471,42 @@ def run_bg(fn, *args, done=None, fail=None):
     POOL.start(t)
 
 
+def fit_window(d, area, shrink=False):
+    """Make window d as tall as the contents of its scroll area (or list) need, up to what the screen has room for (the user
+    2026-12-26: Speed boosts opened a little short, with a scroll bar, on a screen with plenty of room). shrink: also
+    make it shorter when there is less to show. Call it after filling the area; runs once the layout has settled."""
+    def go():
+        try:
+            vp = area.viewport()
+            if not d.isVisible():
+                return
+            d.layout().activate()
+            if isinstance(area, QListWidget):
+                need = sum(area.sizeHintForRow(i) for i in range(area.count()))
+            elif area.widget() is None:
+                return
+            else:
+                lay, bar = area.widget().layout(), area.verticalScrollBar()
+                lay.activate()
+                wide = vp.width() + (bar.width() if bar.isVisible() else 0)
+                need = max(lay.totalHeightForWidth(wide) if lay.hasHeightForWidth() else lay.totalSizeHint().height(),
+                           area.widget().minimumSizeHint().height())
+            h = d.height() - vp.height() + need + 2
+            scr = (d.screen() or QApplication.primaryScreen()).availableGeometry()
+            title = max(32, d.frameGeometry().height() - d.height())
+            room = scr.height() - title - 8
+            h = min(h, room)
+            if h > d.height() or (shrink and h < d.height()) or d.height() > room:
+                h = h if shrink or h > d.height() else min(d.height(), room)
+                d.resize(d.width(), h)
+                low = d.frameGeometry().top() + h + title - scr.bottom()
+                if low > 0:                              # it grew past the bottom of the screen: up a little
+                    d.move(d.x(), max(scr.top(), d.y() - low))
+        except RuntimeError:                             # closed meanwhile
+            pass
+    QTimer.singleShot(0, go)
+
+
 def jpeg_pixmap(b):
     img = QImage.fromData(b, "JPG")
     return QPixmap.fromImage(img)
@@ -3588,6 +3624,7 @@ class BoostsDialog(QDialog):
         self.rows = QVBoxLayout(self.box)
         self.rows.addStretch(1)
         sc.setWidget(self.box)
+        self.area, self._sized = sc, False
         lay.addWidget(sc, 1)
         foot = QLabel(th("<span style='color:#5a6578'>Everything here is optional. When you add something, Bweh downloads "
                          "it, sets it up and checks it on this PC: it has to give the same answers and be faster, or it "
@@ -3632,6 +3669,8 @@ class BoostsDialog(QDialog):
                 i += 1
             self.rows.insertWidget(i, self._card(b))
             i += 1
+        fit_window(self, self.area, shrink=not self._sized)
+        self._sized = True
 
     def _card(self, b):
         f = QFrame()
@@ -4134,10 +4173,12 @@ class QuickDialog(QDialog):
             b = QPushButton("Players…")
             b.clicked.connect(self._players)
             self.wl.addWidget(b, 0, Qt.AlignLeft)
+            self._fit()
             return
         if self.start is None or not self.i["look"]:
             self.wl.addWidget(QLabel("Show the first serve above, then name the players here." if self.i["look"] else
                                      "Bweh asks this after the cut, when it has followed the players."))
+            self._fit()
             return
         self.wl.addWidget(QLabel("Looking for the players…"))
 
@@ -4174,6 +4215,7 @@ class QuickDialog(QDialog):
     def _people(self, res, typed=()):
         if not res or res[1] is None:
             self.wl.addWidget(QLabel("No clear picture of the players at that moment. Bweh asks again after the cut."))
+            self._fit()
             return
         p, im = res
         d = getattr(self.win, "_quick_drafts", {}).get(self.mid)
@@ -4269,13 +4311,8 @@ class QuickDialog(QDialog):
         QTimer.singleShot(50, self._fit)
 
     def _fit(self):
-        """As tall as the questions need, never taller than it opened (which fits the screen)."""
-        try:
-            h = self.area.widget().sizeHint().height() + self.height() - self.area.viewport().height() + 4
-            if 300 < h < self.height():
-                self.resize(self.width(), h)
-        except RuntimeError:
-            pass
+        """As tall as the questions need, up to what the screen has room for."""
+        fit_window(self, self.area, shrink=True)
 
     def _players(self):
         self.reject()
@@ -5190,6 +5227,7 @@ class PlayersDialog(QDialog):
         v.addLayout(cl)
         v.addStretch(1)
         self.area.setWidget(w)
+        fit_window(self, self.area)
         tab = [self.edits[str(p)] for p in all_ids if str(p) in self.edits]   # teammate after teammate
         for a_, b_ in zip(tab, tab[1:]):
             QWidget.setTabOrder(a_, b_)
@@ -5251,6 +5289,7 @@ class PlayersDialog(QDialog):
             bl.addStretch(1)
             hl.addWidget(box, 1)
         self.area.setWidget(w)
+        fit_window(self, self.area)
         self.hint.setText("Type initials or a name per player; the team names become e.g. AB/CD or Sam/Alex. "
                           "Click a picture to enlarge it.")
 
@@ -6220,7 +6259,7 @@ class ReviewWindow(QMainWindow):
         # stays at the bottom.
         outer = QVBoxLayout(d)
         outer.setContentsMargins(0, 0, 0, 8)
-        scroll = QScrollArea()
+        scroll = self._setup_scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -6481,11 +6520,11 @@ class ReviewWindow(QMainWindow):
             hint = self._setup_inner.sizeHint()
             scr = self.setup_dlg.screen().availableGeometry() if self.setup_dlg.screen() else None
             w = max(hint.width() + 30, 1300)
-            h = hint.height() + 40
+            h, own = hint.height() + 40, False
             try:                       # the user 2026-12-12: still too tall and skinny: his own size wins from now on
                 sw, sh = (int(x) for x in str(self.win.app.load_settings().get("setup_size") or "").split(","))
                 if sw >= 600 and sh >= 400:
-                    w, h = sw, sh
+                    w, h, own = sw, sh, True
             except (ValueError, AttributeError):
                 pass
             if not getattr(self, "_setup_saves", False):
@@ -6494,6 +6533,8 @@ class ReviewWindow(QMainWindow):
             if scr is not None:
                 w, h = min(w, scr.width() - 40), min(h, scr.height() - 60)
             self.setup_dlg.resize(w, h)
+            if not own:
+                fit_window(self.setup_dlg, self._setup_scroll)
         self._setup_facts()
         self.setup_dlg.show()
         self.setup_dlg.raise_()
@@ -9027,6 +9068,8 @@ class ReviewWindow(QMainWindow):
         lay.addLayout(bb)
         fix.clicked.connect(d.reject)
         go.clicked.connect(d.accept)
+        if items:
+            fit_window(d, lst)
 
         def jump(it):
             d.reject()
