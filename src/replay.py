@@ -21,6 +21,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import gpu  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 FONT = str(Path(__file__).resolve().parent / "fonts" / "DejaVuSans-Bold.ttf").replace("\\", "/").replace(":", r"\:")  # ffmpeg drawtext path; free font
 
@@ -30,8 +32,9 @@ def probe(video):
                         "stream=width,height,r_frame_rate", "-of", "json", str(video)],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     st = json.loads(r.stdout)["streams"][0]
-    num, den = st["r_frame_rate"].split("/")       # nominal rate (60000/1001): same timescale as the point segments
-    return st["width"], st["height"], st["r_frame_rate"], float(num) / float(den)
+    rate = gpu.out_fps(st["r_frame_rate"])[0]      # nominal rate (60000/1001): same timescale as the point segments;
+    num, den = rate.split("/")                     # 60 at most (a 120 fps recording: twice the frames for slow motion)
+    return st["width"], st["height"], rate, float(num) / float(den)
 
 
 def _esc(text):

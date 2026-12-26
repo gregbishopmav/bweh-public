@@ -4,6 +4,24 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.26 — Problem reports work again, and clearer speed boosts
+
+- **Report a problem works again.** Since 2026.12.18 it stopped with "File is not a zip file" instead of making the zip. Sorry if you tried to send one: please try again.
+
+- **The Speed boosts window is clearer.** It starts with what your PC uses now and whether anything is worth adding, then shows what to expect from each option and what that estimate is based on. Buttons only appear when they do something.
+
+- **AMD cards:** in some cases Bweh kept using the processor although the AMD speed-up was installed. Fixed, but not yet tried on a real AMD card.
+
+- **Switching a graphics-card speed-up back on** no longer downloads it again, and a speed boost for the processor steps aside once your graphics card does the work.
+
+- **Ready for DJI action cameras at high frame rates.** A 120 fps recording is now cut the same way as a 60 fps one, and its first step runs faster on NVIDIA cards. Finished videos are 60 fps at most, which is also YouTube's limit. Slow-motion replays use the extra frames.
+
+- **DJI recordings with the wrong date** (the camera's clock starts over without its battery) can't be joined to each other by mistake.
+
+- **Clean up raw files** also takes the small .LRF previews a DJI camera writes next to each video.
+
+---
+
 ## 2026.12.24 — Four steps, and questions while it cuts
 
 - **Four steps instead of seven:** Add, Quick questions, Check and watch, Finish. The colours tell you where a match stands: orange is your turn, blue is Bweh working, green is done, red needs fixing.

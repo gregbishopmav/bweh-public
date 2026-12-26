@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+import gpu  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[1]
 # BALL_SUB=wasb / wasb640 (A/B only, default off): WASB tracks (ball_wasb_cut.py settings) in work/ball/<id>/<sub>/;
 # pair it with BALL_END_MODEL = an end model trained on the same sub (ball_end_auto.py).
@@ -62,7 +64,7 @@ def ball_ends(mid, video, spans, end_setting="medium", log=print, return_curves=
         wfile, scale = wasb
         net = ballnet.load(wfile)
         size = ballnet.net_size(scale)
-        every = 2 if fps > 45 else 1
+        every = gpu.every(fps)
         det = None
     elif student:
         import ball_student as bs
@@ -88,7 +90,7 @@ def ball_ends(mid, video, spans, end_setting="medium", log=print, return_curves=
             np.savez(f, t=t, blobs=blobs, clip=np.array([s, e]))
         else:
             blobs = det(bt.decode(video, t0, t1 - t0, fps))
-            t = t0 + np.arange(len(blobs)) * (2 / fps if fps > 45 else 1 / fps)
+            t = t0 + np.arange(len(blobs)) * gpu.every(fps) / fps
             np.savez(f, t=t, blobs=blobs, clip=np.array([s, e]))
         wins.append((t, blobs))
         if (k + 1) % 20 == 0:

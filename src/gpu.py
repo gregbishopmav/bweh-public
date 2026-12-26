@@ -26,8 +26,43 @@ import subprocess
 _NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
+def every(fps):
+    """The ball models learned on about 30 pictures a second: use every how-many-th frame of a video at `fps`.
+    1 up to 45 fps, 2 at 50-60 (as always), 4 at 120, 8 at 240 (2026-12-25, DJI Osmo Action at 120 fps: every 2nd
+    frame would have made the ball look half as fast as the models know it)."""
+    return max(2, int(round(fps / 30))) if fps > 45 else 1
+
+
+MAX_OUT_FPS = 61.0      # finished videos: YouTube shows 60 at most
+
+
+def video_rate(path):
+    """'60000/1001': a video's frame rate as ffprobe writes it."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return (r.stdout.strip().splitlines() or ["60000/1001"])[0].strip(",") or "60000/1001"
+
+
+def fps_cap(path):
+    """ffmpeg output args for a finished video made from `path`: [] up to 60 fps (nothing changes), else ["-r", ...]."""
+    rate, lowered = out_fps(video_rate(path))
+    return ["-r", rate] if lowered else []
+
+
+def out_fps(rate):
+    """Frame rate for a finished video from a recording at `rate` ('120000/1001'): the same, or a whole fraction of
+    it when it is above 60 (120 -> 60, 240 -> 60). Returns (rate text, True when it was lowered)."""
+    num, den = (int(x) for x in (rate.split("/") + ["1"])[:2])
+    k = 1
+    while den and num / den / k > MAX_OUT_FPS:
+        k += 1
+    return (f"{num}/{den * k}", True) if k > 1 else (rate, False)
+
+
 def has_cuda():
-    v = os.environ.get("BWEH_CUDA")
+    # BWEH_CUDA is a switch (tests, the processor fallback); what was found is kept apart in BWEH_CUDA_SEEN. Until
+    # 2026-12-26 both were BWEH_CUDA, so "no NVIDIA card" on an AMD PC also told torch_gpu() to skip AMD's PyTorch.
+    v = os.environ.get("BWEH_CUDA") or os.environ.get("BWEH_CUDA_SEEN")
     if v in ("0", "1"):
         return v == "1"
     ok = False
@@ -39,7 +74,7 @@ def has_cuda():
             ok = r.returncode == 0 and "GPU" in r.stdout
         except Exception:
             ok = False
-    os.environ["BWEH_CUDA"] = "1" if ok else "0"
+    os.environ["BWEH_CUDA_SEEN"] = "1" if ok else "0"
     return ok
 
 

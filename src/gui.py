@@ -3049,7 +3049,7 @@ class LibraryPage(QWidget):
     def _show(self, rows, free, inbox=()):
         self.free.setText(th(f"{free} GB free on disk" if free is not None else ""))
         self._show_inbox(inbox)
-        files = {it["mid"]: it["files"] for it in inbox}
+        files = {it["mid"]: self.win.app.with_previews(it["files"]) for it in inbox}
         for r in rows:
             r["inbox_files"] = files.get(r["mid"], [])
         if any(r.get("to_check") == "pending" for r in rows):   # counts still being worked out: ask again shortly
@@ -3566,19 +3566,17 @@ def job_view(app, j):
     return j
 
 
-def _mins(m):
-    m = int(round(m))
-    return f"{m} min" if m < 90 else f"{m / 60:.1f} h".replace(".0 h", " h")
-
-
 class BoostsDialog(QDialog):
-    """Explore speed boosts (boosts.py): only what fits this PC; estimated time for a 90-minute match now vs with the
-    boost (measured after a try), the one-time setup (long ones flagged), status, Tested by Bweh / Experimental."""
+    """Speed boosts (boosts.listing works out all the texts): what this PC runs on now, what is worth adding, and what
+    else there is, each with what to expect for a 90-minute match and only the buttons that make sense."""
+    HEADS = {"now": "What you have", "next": "Worth adding", "other": "Other options"}
+    TONE = {"green": "#1f8f5a", "blue": "#1f6fd1", "red": "#c4314b", "amber": "#b36b00", "grey": "#5a6578"}
+
     def __init__(self, win):
         super().__init__(win)
         self.win = win
         self.setWindowTitle("Speed boosts")
-        self.resize(760, 640)
+        self.resize(780, 700)
         lay = QVBoxLayout(self)
         self.head = QLabel("Looking at this PC…")
         self.head.setWordWrap(True)
@@ -3591,11 +3589,11 @@ class BoostsDialog(QDialog):
         self.rows.addStretch(1)
         sc.setWidget(self.box)
         lay.addWidget(sc, 1)
-        foot = QLabel(th("<span style='color:#5a6578'>Every boost is optional. Try it downloads it, sets it up and "
-                         "checks it on a short piece of one of your matches: it must find the same people as the "
-                         "standard way, or it stays off. If a boost ever fails during a cut, that match finishes "
-                         "without it and the boost switches itself off. <b>Tested by Bweh</b> = it passed a cutting "
-                         "test on real matches; <b>Experimental</b> = it passed only its own check.</span>"))
+        foot = QLabel(th("<span style='color:#5a6578'>Everything here is optional. When you add something, Bweh downloads "
+                         "it, sets it up and checks it on this PC: it has to give the same answers and be faster, or it "
+                         "stays off. If it ever fails during a cut, that match finishes without it. <b>Tested by Bweh</b> "
+                         "means it cut real matches just as well on Bweh's own test PC. <b>Experimental</b> means it "
+                         "hasn't been tried on the kind of card it's for.</span>"))
         foot.setWordWrap(True)
         lay.addWidget(foot)
         r = QHBoxLayout()
@@ -3607,9 +3605,14 @@ class BoostsDialog(QDialog):
         self.refresh()
 
     def refresh(self):
+        a = self.win.app
+        busy = {j.get("input") for j in (a.JOBS.snapshot() if a.JOBS else [])
+                if j.get("task") in ("boost", "speedpack") and j["status"] in ("queued", "running")}
+        using = None if a.ON_CPU is None else not a.ON_CPU
+
         def look():
             import boosts
-            return boosts.listing()
+            return boosts.listing(busy, using)
         run_bg(look, done=self._show, fail=lambda m: self.head.setText(f"Couldn't look at this PC: {esc(m)}"))
 
     def _show(self, d):
@@ -3617,16 +3620,18 @@ class BoostsDialog(QDialog):
             w = self.rows.takeAt(0).widget()
             if w:
                 w.deleteLater()
-        p = d["pc"]
-        card = p.get("card") or "no graphics card Bweh can use"
-        self.head.setText(th(f"<b style='font-size:13pt'>Speed boosts for this PC</b><br>"
-                             f"<span style='color:#5a6578'>{esc(card)} · {esc(p.get('cpu') or 'processor')}. Right "
-                             f"now the AI models run on {esc(d['now_title'])}. Times are for cutting a 90-minute "
-                             f"match.</span>"))
-        if not d["boosts"]:
-            self.rows.insertWidget(0, QLabel("No speed boost fits this PC yet."))
-        for i, b in enumerate(d["boosts"]):
+        self.head.setText(th(f"<span style='font-size:12pt'>{esc(d['head'])}</span><br><b style='font-size:12pt'>"
+                             f"{esc(d['todo'])}</b><br><span style='color:#5a6578'>{esc(d['times'])}</span>"))
+        last, i = None, 0
+        for b in d["boosts"]:
+            if b["group"] != last:
+                last = b["group"]
+                t = QLabel(f"<b>{self.HEADS[last]}</b>")
+                t.setContentsMargins(2, 8 if i else 0, 0, 0)
+                self.rows.insertWidget(i, t)
+                i += 1
             self.rows.insertWidget(i, self._card(b))
+            i += 1
 
     def _card(self, b):
         f = QFrame()
@@ -3634,76 +3639,65 @@ class BoostsDialog(QDialog):
         f.setStyleSheet(th("QFrame{border:1px solid #dfe4ea;border-radius:6px;background:#fafbfc}"
                            "QLabel{border:none;background:transparent}"))
         g = QVBoxLayout(f)
-        badge = ("<span style='color:#1f8f5a'>✔ Tested by Bweh</span>" if b["tested"]
-                 else "<span style='color:#b36b00'>Experimental</span>")
-        st = {"working": ("#1f8f5a", "Working" + (" · results checked" if b.get("checked") or b["tested"] else "")),
-              "testing": ("#1f6fd1", "Testing…"), "installed": ("#1f6fd1", "Downloaded, not checked yet"),
-              "off": ("#c4314b", "Didn't work here (off)" if "switched off by you" not in b["note"] else "Off"),
-              }.get(b["status"], ("#5a6578", "Not installed"))
-        if b["status"] == "working" and not b["active"]:
-            st = ("#5a6578", "Works, switched off")
-        t = QLabel(th(f"<b style='font-size:11pt'>{esc(b['title'])}</b> &nbsp; {badge} &nbsp; "
-                      f"<span style='color:{st[0]}'>● {esc(st[1])}</span>"))
-        t.setWordWrap(True)
-        g.addWidget(t)
-        w = QLabel(th(f"<span style='color:#3c4656'>{esc(b['what'])}</span>"))
-        w.setWordWrap(True)
-        g.addWidget(w)
-        est = "measured on your PC" if b["measured"] else ("rough guess" if b["guess"] else "from Bweh's tests")
-        same = b["active"] and b.get("pack")
-        tm = (f"Now: <b>{_mins(b['now_min'])}</b>" if same else
-              f"Now: <b>{_mins(b['now_min'])}</b> &nbsp;→&nbsp; with it: <b>{_mins(b['with_min'])}</b>")
-        g.addWidget(QLabel(th(f"{tm} <span style='color:#5a6578'>({est})</span>")))
-        su = QLabel(th(f"One-time setup: {esc(b['setup'])}" + (
-            "<br><b style='color:#b36b00'>Long setup: runs in the background; Bweh works normally meanwhile "
-            "(cuts go first)</b>" if b["long"] else "")))
-        su.setWordWrap(True)
-        g.addWidget(su)
-        if b["note"]:
-            n = QLabel(th(f"<span style='color:#5a6578'>{esc(b['note'])}</span>"))
-            n.setWordWrap(True)
-            g.addWidget(n)
-        r = QHBoxLayout()
-        if b["why_not"]:
-            r.addWidget(QLabel(th(f"<span style='color:#8a6d00'>{esc(b['why_not'])}</span>")))
-        elif same:
-            pass
-        elif b["status"] == "working" and not b["active"]:
-            r.addWidget(self._btn("Switch on", lambda: self._do("on", b)))
-        elif b["status"] == "working":
-            if not b.get("pack"):
-                r.addWidget(self._btn("Switch off", lambda: self._do("off", b)))
-        elif b["status"] != "testing":
-            r.addWidget(self._btn("Try again" if b["status"] == "off" else "Try it", lambda: self._try(b)))
-        r.addStretch(1)
-        g.addLayout(r)
-        return f
 
-    def _btn(self, text, fn):
-        x = QPushButton(text)
-        x.clicked.connect(fn)
-        return x
+        def line(html):
+            w = QLabel(th(html))
+            w.setWordWrap(True)
+            g.addWidget(w)
+        grey = "<span style='color:#5a6578'>{}</span>".format
+        line(f"<b style='font-size:11pt'>{esc(b['title'])}</b> &nbsp; <span style='color:{self.TONE[b['tone']]}'>● "
+             f"{esc(b['state'])}</span> &nbsp; " + grey("Tested by Bweh" if b["tested"] else "Experimental"))
+        if b["why"]:
+            line(f"<span style='color:{self.TONE['amber']}'>{esc(b['why'][0].upper() + b['why'][1:])}</span>")
+        if b["hint"]:
+            line(f"<b>{esc(b['hint'])}</b>")
+        line(esc(b["what"]))
+        line(f"What to expect: {b['expect']}{'' if b['expect'].endswith('.') else '.'} " + grey(esc(b["basis"])))
+        if b["checked"]:
+            line(grey(esc(b["checked"])))
+        if b["act"] in ("add", "again"):
+            line(grey(f"One-time setup: {esc(b['setup'])}." + (" It runs in the background, and cuts go first."
+                                                               if b["long"] else "")))
+        r = QHBoxLayout()
+        text, fn = {"on": ("Switch on", lambda: self._do("on", b)), "off": ("Switch off", lambda: self._do("off", b)),
+                    "add": ("Add it", lambda: self._try(b)), "again": ("Try again", lambda: self._try(b))
+                    }.get(b["act"], ("", None))
+        if text:
+            x = QPushButton(text)
+            x.clicked.connect(fn)
+            r.addWidget(x)
+            r.addStretch(1)
+            g.addLayout(r)
+        return f
 
     def _do(self, what, b):
         import boosts
+        if b["pack"] and what == "off" and QMessageBox.question(
+                self, APP_NAME, "Switch it off and use the processor instead? Cutting then takes many hours. The download "
+                "stays on this PC, so you can switch it back on here.", QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No) != QMessageBox.Yes:
+            return
         try:
             (boosts.on if what == "on" else boosts.off)(b["id"])
+            if b["pack"]:
+                QMessageBox.information(self, APP_NAME, f"Switched {what}. Restart Bweh to use the "
+                                        + ("graphics card." if what == "on" else "processor."))
         except Exception as ex:  # noqa: BLE001
             QMessageBox.warning(self, APP_NAME, str(ex))
         self.refresh()
 
     def _try(self, b):
-        msg = (f"Try {b['title']}?\n\nBweh downloads it, sets it up ({b['setup']}) and checks it on a short piece "
-               "of one of your matches. It runs as a job on the Jobs tab" +
-               (" and waits for any cut, so Bweh works normally meanwhile" if b["long"] else "") + ".")
+        msg = (f"Add {b['title']}?\n\nSetup: {b['setup']}. Bweh then checks it on this PC before using it. It runs as a "
+               "job on the Jobs tab" + (" and waits for any cut, so Bweh works normally meanwhile" if b["long"] else "")
+               + "." + (" Restart Bweh when it's done." if b["pack"] else ""))
         if QMessageBox.question(self, APP_NAME, msg, QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
             return
-        try:
-            j = self.win.app.boost_job(b["id"])
+        try:                                            # a card's speed-up: the same job as Settings and the first start
+            j = self.win.app.speedpack_job(b["pack"]) if b["pack"] else self.win.app.boost_job(b["id"])
         except ValueError as ex:
             QMessageBox.warning(self, APP_NAME, str(ex))
             return
-        self.win.status_msg("Setting up the speed boost: progress on the Jobs tab")
+        self.win.status_msg("Setting it up: progress on the Jobs tab")
         self.win.jobsp.select(j["id"])
         self.refresh()
 
@@ -10339,6 +10333,8 @@ class MainWindow(QMainWindow):
             d["card_now"] = gpu.card_name() or (d.get("card") if gpu.dml() else "")
             import boosts
             d["boost"] = boosts.default_boost() if d["using"] else ""
+            st = boosts.state().get(d.get("suggest") or "", {})
+            d["failed"] = st.get("status") == "off" and not boosts.NOT_ITS_FAULT.search(st.get("note", ""))
             return d
         run_bg(look, done=lambda d: self._speed_offer(d, force), fail=lambda m: force and QMessageBox.warning(
             self, APP_NAME, f"Couldn't check the graphics card: {m}"))
@@ -10373,10 +10369,10 @@ class MainWindow(QMainWindow):
         if kind in d.get("installed", []):              # downloaded before, switched off: switch it back on
             if force and QMessageBox.question(self, APP_NAME, f"Switch the speed-up for your {card} back on?",
                                               QMessageBox.Yes | QMessageBox.No) == QMessageBox.Yes:
-                speed_pack.ACTIVE.write_text(kind, encoding="utf-8")
+                speed_pack.on(kind)
                 QMessageBox.information(self, APP_NAME, "Switched on. Restart Bweh to use it.")
             return
-        if s.get("speed_pack_skip") == kind and not force:
+        if (s.get("speed_pack_skip") == kind or d.get("failed")) and not force:   # failed here before: don't nag at each start
             return
         rtx = (" Your RTX card then also gets NVIDIA's TensorRT for RTX (0.1 GB from pypi.org, about a minute), checked "
                "the same way." if kind == "nvidia" and "rtx" in card.lower() else "")

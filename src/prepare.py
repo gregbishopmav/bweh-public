@@ -61,6 +61,14 @@ def single_file(src, stitched, link):
     print(f"remuxed {src} -> {stitched.name}", flush=True)
 
 
+def card_format(video):
+    """The picture format the NVIDIA decoder hands back: 10-bit video (DJI Osmo Action) comes as p010le, the rest as
+    nv12. ffmpeg doesn't pick the right one itself: with both offered it chose nv12 and stopped (2026-12-25)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt",
+                        "-of", "csv=p=0", str(video)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return "p010le" if "10" in r.stdout.replace("yuv410", "") else "nv12"
+
+
 def main():
     stitched = WORK / f"match_{MATCH_ID}.mp4"
     source_file = os.environ.get("SOURCE_FILE")
@@ -102,7 +110,7 @@ def main():
             # then the usual way below.
             try:
                 ff_to(RAW_PROXY, "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", stitched,
-                      "-vf", f"fps={PROXY_FPS:g},hwdownload,format=nv12|p010le,scale=640:360", *enc)
+                      "-vf", f"fps={PROXY_FPS:g},hwdownload,format={card_format(stitched)},scale=640:360", *enc)
                 done = True
             except subprocess.CalledProcessError:
                 print("proxy: card-side frame dropping failed, using the usual way", flush=True)

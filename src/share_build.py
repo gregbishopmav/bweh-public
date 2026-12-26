@@ -690,6 +690,7 @@ def _pgit(*args, cwd=PUBLIC_DIR, check=True):
 
 def publish(message, push=False):
     """Refresh the `public` worktree, check it, commit it (if anything changed) and optionally push it."""
+    say("STEP", "Before a release: were the app's texts read (tests/ui_texts.py, CLAUDE.md)?")
     pub = _local().get("public_repo") or {}
     if not all(pub.get(k) for k in ("url", "name", "email")):
         raise BuildError('Set "public_repo": {"url", "name", "email"} in local.json first.')

@@ -196,6 +196,7 @@ def render(stitched, pts, out, tmp):
             straighten.measure(mid, log=lambda m: print(m, flush=True))
         except Exception as ex:  # noqa: BLE001  (never stop a render over this)
             print(f"tilt not measured: {ex}", flush=True)
+    cap = gpu.fps_cap(stitched)                    # a 120 fps recording makes a 60 fps video
     for i, (s, e, _) in enumerate(pts):
         vf = straighten.vf(mid, s)                 # tilted camera stretch: rotated + zoomed (straighten.py), else None
         tag = "" if vf is None else f"_r{straighten.roll_at(mid, s):+.1f}{straighten.style(mid)[0]}"
@@ -204,7 +205,7 @@ def render(stitched, pts, out, tmp):
             # NVENC needs a newer NVIDIA driver (>= 610) than this PC has; libx264 with CUDA decode runs ~4x real time
             sh(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{s:.3f}", "-i", stitched,
                 "-t", f"{e - s:.3f}", "-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else []),
-                "-c:v", "libx264", "-preset", "veryfast",
+                *cap, "-c:v", "libx264", "-preset", "veryfast",
                 "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                 "-ar", "48000", "-avoid_negative_ts", "make_zero", seg.with_suffix(".tmp.mp4")])
             seg.with_suffix(".tmp.mp4").replace(seg)
@@ -815,6 +816,7 @@ def read_file_list(p):
 # a file belongs to the recording before it when it starts where that one ends.
 DJI_RE = re.compile(r"DJI_(?:(\d{14})_)?(\d{4})(?:_[A-Za-z]+)?", re.I)
 DJI_JOIN_GAP = 5.0          # seconds between one part's end and the next part's start
+DJI_SPLIT_BYTES = 3e9       # the camera only splits at a file size limit (4 GB or more)
 _PROBE = {}
 
 
@@ -852,7 +854,10 @@ def dji_recordings(folder):
     for f in fs:
         if groups:
             (s0, d0), (s1, _) = _start_len(groups[-1][-1]), _start_len(f)
-            if s0 is not None and s1 is not None and (abs(s1 - (s0 + d0)) <= DJI_JOIN_GAP or abs(s1 - s0) <= 1):
+            # "same start" = a camera that stamps every part with the recording's start. Only after a file big enough to
+            # have been split: a clock that resets at every power-on gives separate recordings nearly the same time too.
+            same = abs(s1 - s0) <= 1 and groups[-1][-1].stat().st_size >= DJI_SPLIT_BYTES if None not in (s0, s1) else False
+            if s0 is not None and s1 is not None and (abs(s1 - (s0 + d0)) <= DJI_JOIN_GAP or same):
                 groups[-1].append(f)
                 continue
         groups.append([f])

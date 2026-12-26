@@ -388,9 +388,29 @@ def _pip(args, total_gb):
         raise RuntimeError("the download / install failed:\n" + "\n".join(tail[-6:]))
 
 
+def _note(kind, **kw):
+    """Tell the Speed boosts window how it went (boosts.json)."""
+    try:
+        import boosts
+        boosts.set_status(kind, **kw)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def install(kind):
     if kind not in PACK:
         raise RuntimeError(f"unknown pack {kind!r}")
+    try:
+        ok = _install(kind)
+    except Exception as ex:
+        _note(kind, status="off", note=str(ex).splitlines()[0][:300])
+        raise
+    m = re.search(r"about (\d+)x", ok)
+    _note(kind, status="working", note="", checked=time.strftime("%Y-%m-%d"),
+          speed=int(m.group(1)) if m else None)
+
+
+def _install(kind):
     ensure_hook()
     PACKS.mkdir(parents=True, exist_ok=True)
     new, final = PACKS / f"{kind}.new", PACKS / kind
@@ -429,6 +449,15 @@ def install(kind):
     ACTIVE.write_text(kind, encoding="utf-8")
     print("RESULT " + json.dumps({"pack": kind, "check": ok[-1][len("CHECK OK "):]}), flush=True)
     say("STEP", "Done: restart Bweh to use it")
+    return ok[-1]
+
+
+def on(kind):
+    """Switch a pack that is already on the disk back on."""
+    if kind not in PACK or not (PACKS / kind).is_dir():
+        raise RuntimeError("it isn't on this PC any more: download it again")
+    ACTIVE.write_text(kind, encoding="utf-8")
+    _note(kind, status="working", note="")
 
 
 def off():

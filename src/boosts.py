@@ -26,6 +26,7 @@ turns boosts off for one process, BWEH_BOOST=<id> forces one (self-test). Progre
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -43,46 +44,44 @@ _NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Minutes to cut a 90-minute match on the RTX 4060 PC (scaled from the 105-min 3272 runs, docs/speed_packs.md),
 # and the part of it the YOLO models take (players + serve pose), which most boosts speed up.
 BASE = {"cpu": (920, 660), "cuda": (42, 35), "directx": (75, 49), "amd": (48, 28)}
-BASE_TITLE = {"cpu": "the processor", "cuda": "the NVIDIA card", "directx": "the card (DirectX)",
-              "amd": "the AMD card"}
 YMODELS = {"yolov8m": SRC / "yolov8m.pt",
         "yolo11m-pose": ROOT / "work" / "thirdparty" / "artifacts" / "pose" / "yolo11m-pose.pt"}
 
 BOOSTS = [
-    {"id": "nvidia", "title": "NVIDIA graphics card", "base": "cpu", "minutes": 42, "pack": "nvidia",
+    {"id": "nvidia", "title": "NVIDIA card speed-up", "base": "cpu", "minutes": 42, "pack": "nvidia",
      "setup": "about 10 min (2.5 GB download)", "setup_min": 10, "tested": True, "fits": "nvidia",
-     "what": "PyTorch for NVIDIA cards: the AI models run on the card."},
-    {"id": "amd", "title": "AMD Radeon graphics card", "base": "cpu", "minutes": 48, "pack": "amd",
+     "what": "Runs Bweh's AI models on your NVIDIA card instead of the processor. This is the big step."},
+    {"id": "amd", "title": "AMD Radeon card speed-up", "base": "cpu", "minutes": 48, "pack": "amd",
      "setup": "about 15 min (4.5 GB download)", "setup_min": 15, "tested": False, "fits": "amd_list",
-     "what": "AMD's PyTorch for Radeon cards (RX 7000 / 9000 on AMD's list).", "guess": True},
-    {"id": "directx", "title": "Graphics card (DirectX)", "base": "cpu", "minutes": 75, "pack": "directx",
+     "what": "Runs Bweh's AI models on your Radeon card with AMD's own software. Needs AMD driver 26.2.2 or newer.", "guess": True},
+    {"id": "directx", "title": "DirectX speed-up (AMD / Intel)", "base": "cpu", "minutes": 75, "pack": "directx",
      "setup": "about 5 min (small download, then the models are converted)", "setup_min": 5, "tested": True,
-     "fits": "dx", "what": "Microsoft's DirectML: any DirectX 12 card."},
+     "fits": "dx", "what": "Runs Bweh's AI models on your graphics card through DirectX, which works with most AMD and Intel cards."},
     {"id": "trt_rtx", "title": "TensorRT for RTX (NVIDIA)", "base": "cuda", "minutes": 31, "needs_pack": "nvidia",
      "setup": "about 100 MB download, under a minute to set up", "setup_min": 1, "tested": True, "fits": "rtx",
-     "what": "NVIDIA's engine for RTX cards, the standard on them: about a quarter less time per match, same cuts (tested on four matches).",
+     "what": "NVIDIA's own engine for RTX cards, on top of the speed-up above: about a quarter less time per match, and the same cuts.",
      "pip": ["onnxruntime-ep-nv-tensorrt-rtx-cu12==0.5.1", "onnx==1.24.0",
              "onnxslim==0.1.101", "protobuf==7.37.1", "ml_dtypes==0.7.0"], "gb": 0.15, "host": "pypi.org"},
     {"id": "tensorrt", "title": "TensorRT (NVIDIA)", "base": "cuda", "minutes": 31, "needs_pack": "nvidia",
      "setup": "about 2.5 GB download, then about 30 min to tune the models for your card", "setup_min": 35,
      "long": True, "second_run": True, "tested": True, "fits": "nvidia",
-     "what": "NVIDIA's engine tuned to your exact card, instead of TensorRT for RTX (for cards without RTX, or to compare): the player and serve-pose models about 1.8x faster (6-match cutting A/B: 27% less time, same cuts).",
+     "what": "NVIDIA's engine for any of its cards, tuned to yours: about a quarter less time per match, and the same cuts. Mainly for cards without RTX.",
      "pip": ["tensorrt-cu12==10.13.3.9", "tensorrt-cu12-bindings==10.13.3.9", "tensorrt-cu12-libs==10.13.3.9",
              "nvidia-cuda-runtime-cu12==12.9.79", "onnx==1.24.0", "onnxslim==0.1.101", "protobuf==7.37.1",
              "ml_dtypes==0.7.0"], "gb": 2.5, "host": "pypi.org (NVIDIA's packages)"},
     {"id": "openvino", "title": "OpenVINO (processor)", "base": "cpu", "minutes": 700, "no_card": True,
      "setup": "about 0.1 GB download, a few minutes to convert the models", "setup_min": 4, "tested": True,
-     "fits": "any", "what": "Intel's engine for processors (Intel and AMD): exactly the same detections, so the same cuts.",
+     "fits": "any", "what": "Intel's engine for processors, AMD ones too: about a quarter less time per match, and the same cuts.",
      "pip": ["openvino==2026.5.1", "openvino-telemetry==2025.2.0", "onnx==1.24.0", "onnxslim==0.1.101",
              "protobuf==7.37.1", "ml_dtypes==0.7.0"], "gb": 0.1, "host": "pypi.org"},   # 1.35-1.5x on the YOLO models; 10-min stretch of 3272 identical (2026-12-20)
     {"id": "ort_cpu", "title": "ONNX Runtime (processor)", "base": "cpu", "minutes": 885, "no_card": True,
      "setup": "nothing to download, a few minutes to convert the models", "setup_min": 3, "tested": False,
-     "fits": "any", "what": "Microsoft's ONNX Runtime on the processor (already part of Bweh).",
+     "fits": "any", "what": "Microsoft's engine on the processor. OpenVINO is usually faster.",
      "pip": ["onnx==1.24.0", "onnxslim==0.1.101", "protobuf==7.37.1", "ml_dtypes==0.7.0"], "gb": 0.05,
      "host": "pypi.org", "guess": True},
     {"id": "winml", "title": "Windows ML (AMD / Intel)", "base": "directx", "minutes": 70, "needs_pack": "directx",
      "setup": "a small download; Windows may add the card maker's engine", "setup_min": 5, "tested": False,
-     "fits": "dx", "what": "Windows' own AI engine: it picks the card maker's engine (AMD MIGraphX, Intel OpenVINO).",
+     "fits": "dx", "what": "Lets Windows use the card maker's own engine (AMD's or Intel's) in place of plain DirectX.",
      "pip": ["onnxruntime-windowsml==1.30.1.202610302006", "windowsml==2.1.71"], "gb": 0.1, "host": "pypi.org",
      "guess": True},
 ]
@@ -133,7 +132,7 @@ def active():
         v = ACTIVE.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
-    return v if v in BY_ID and state().get(v, {}).get("status") == "working" else ""
+    return v if v in BY_ID and state().get(v, {}).get("status") == "working" and suits(v, _pack_now()) else ""
 
 
 def default_boost():
@@ -212,46 +211,192 @@ def fits(b, p):
     return False
 
 
-def base_now(p):
-    """The standard backend this PC runs on now."""
-    pk = p["pack"]
-    return {"nvidia": "cuda", "amd": "amd", "directx": "directx"}.get(pk, "cpu")
+def _pack_now():
+    """The speed pack this process runs on ('' = the processor), as sitecustomize picks it."""
+    import speed_pack
+    v = os.environ.get("BWEH_PACK", "")
+    if v == "none":
+        return _builtin()
+    return (os.path.basename(v).replace(".new", "") if v else speed_pack.active()) or _builtin()
 
 
-def listing():
-    p = pc()
-    st = state()
-    now = base_now(p)
-    act = active()
-    rows = []
+def suits(bid, pack):
+    """This boost can work on top of this speed pack ('' = the processor). A processor boost left on when a card's
+    speed-up was added would have moved the players step back to the processor (2026-12-26)."""
+    b = BY_ID[bid]
+    return pack == b["needs_pack"] if b.get("needs_pack") else not pack if b.get("no_card") else True
+
+
+def built_in(card):
+    """Graphics built into the processor (Intel UHD / Iris, "AMD Radeon(TM) Graphics", 780M...): often no faster than it."""
+    c = re.sub(r"\((r|tm)\)", "", card or "", flags=re.I)
+    if re.search(r"intel", c, re.I):
+        return not re.search(r"\barc\b.*\b[AB]\d{2,3}", c, re.I)
+    return bool(re.search(r"radeon\s+(rx\s+)?(vega\s+\d+\s+|vega\s+)?graphics|vega\s+\d\b|radeon\s+\d{3}M\b", c, re.I))
+
+
+def _ever_cut(st):
+    return int(st.get("cut_runs", 0)) > 0 or any((ROOT / "output").glob("*/points.csv"))
+
+
+def _when(d):
+    try:
+        t = time.strptime(d, "%Y-%m-%d")
+        return time.strftime("%B ", t) + str(t.tm_mday)
+    except (TypeError, ValueError):
+        return ""
+
+
+def mins(m):
+    m = int(round(m))
+    return f"{m} min" if m < 90 else f"{m / 60:.0f} hours"
+
+
+def _expect(b, p, st):
+    """(what to expect for a 90-minute match, where that comes from)."""
+    before = {"cpu": "on the processor alone", "cuda": "with the NVIDIA speed-up alone",
+              "directx": "with DirectX alone"}[b["base"]]
+    t = f"about {mins(BASE[b['base']][0])} {before}, about <b>{mins(b['minutes'])}</b> with it"
+    i = b["id"]
+    if i == "nvidia":
+        if fits(BY_ID["trt_rtx"], p) and not st.get("trt_rtx", {}).get("status"):
+            t += (f", then about <b>{mins(BY_ID['trt_rtx']['minutes'])}</b> with TensorRT for RTX, which Bweh adds "
+                  "by itself afterwards")
+        return t, "Measured on an RTX 4060. A slower or older card takes longer."
+    if i == "amd":
+        return t, "A rough guess: Bweh hasn't been run on a real AMD card yet."
+    if i == "directx":
+        if built_in(p["card"]):
+            return ("depends on the graphics chip. Yours is built into the processor, and those are often no faster: "
+                    "then Bweh says so and keeps using the processor", "")
+        return t, "Measured on an RTX 4060 running through DirectX. A slower card takes longer."
+    if i == "winml":
+        return "unknown: perhaps a little faster than DirectX alone", "A guess: not tried on a real AMD or Intel card yet."
+    if b["base"] == "cuda":
+        return t, "From full matches on an RTX 4060. Another card has other times, but should gain about the same share."
+    return t, "Measured on a Ryzen 7 7700. An older processor takes longer."
+
+
+NOT_ITS_FAULT = re.compile(r"download .*failed|disk space", re.I)     # no internet, full disk: still worth adding
+
+
+def _row(b, p, st, busy, using):
+    """One card of the window: group (now / next / other), state, texts and its buttons."""
+    s, bid, pack = st.get(b["id"], {}), b["id"], b.get("pack")
+    status, note = s.get("status", ""), s.get("note", "")
+    mine = note == "switched off by you"
+    if pack:
+        ready, inuse = pack in p["installed"], p["pack"] == pack
+    else:
+        ready, inuse = folder(bid).is_dir() and bool(s.get("checked")), active() == bid
+    text, tone, act, why = "Not added yet", "grey", "add", ""
+    if bid in busy:
+        text, tone, act = "Being set up: see the Jobs tab", "blue", ""
+    elif inuse:
+        text, tone, act = "In use", "green", "off"
+        if pack and using is False:
+            text, tone, act = "Ready: restart Bweh to use it", "blue", ""
+        elif pack:
+            import speed_pack
+            act = "off" if speed_pack.active() == pack else ""        # built into this copy: nothing to switch off
+    elif ready and (pack or mine or status == "working"):
+        text, act = "Switched off", "on"
+        why = note if status == "off" and not mine else ""
+    elif status == "off" and NOT_ITS_FAULT.search(note):
+        text, tone, act, why = "The download didn't finish", "amber", "again", note
+    elif status == "off":
+        text, tone, act, why = "Didn't work here, so it's off", "red", "again", note
+    elif status == "testing":
+        text, tone, act, why = "Setup didn't finish", "amber", "again", "Bweh was closed or the setup was stopped."
+    exp, basis = _expect(b, p, st)
+    chk = ""
+    if s.get("speed") and s.get("checked") and tone != "red":
+        than = {"cpu": "on the processor" if pack else "without it", "cuda": "without it", "directx": "without it"}[b["base"]]
+        chk = (f"Quick check on this PC{', ' + _when(s['checked']) if _when(s['checked']) else ''}: same answers, AI "
+               f"models about {s['speed']:.2g}x as fast as {than}.")
+    return {"id": bid, "title": b["title"], "what": b["what"], "setup": b["setup"], "long": bool(b.get("long")),
+            "tested": bool(b["tested"]), "state": text, "tone": tone, "act": act, "why": why, "expect": exp,
+            "basis": basis, "checked": chk, "active": inuse, "pack": pack or "", "hint": "", "group": "other",
+            "failed": status == "off" and not mine and not NOT_ITS_FAULT.search(note)}
+
+
+def listing(busy=(), using=None):
+    """The "Speed boosts" window, all of it worked out here (tests/run_tests.py checks every kind of PC): what this PC
+    has, what is worth adding, what else there is. busy: boosts with a job waiting or running; using: False when
+    the open app still runs on the processor (a speed-up added since it started)."""
+    p, st = pc(), state()
+    pack, act, rows = p["pack"], active(), {}
     for b in BOOSTS:
+        bid = b["id"]
         if not fits(b, p):
             continue
-        if b.get("pack") and p["pack"] and b["pack"] != p["pack"]:
-            continue                                   # another speed pack is already the standard here
-        if b.get("no_card") and p["pack"]:
-            continue                                   # processor boosts: only for PCs without a usable card
-        s = st.get(b["id"], {})
-        status = s.get("status") or ("working" if b.get("pack") and p["pack"] == b["pack"] else "not installed")
-        if b.get("pack") and b["pack"] in p["installed"] and status == "not installed":
-            status = "working" if p["pack"] == b["pack"] else "installed"
-        why = ""
-        if b.get("needs_pack") and p["pack"] != b["needs_pack"]:
-            why = f"needs the {BY_ID[b['needs_pack']]['title']} speed-up first"
-        elif b.get("second_run") and int(st.get("cut_runs", 0)) < 1:
-            why = "offered after your first cut (its setup is long)"
-        base = b["base"] if b.get("pack") is None else "cpu"
-        rows.append({
-            "id": b["id"], "title": b["title"], "what": b["what"], "setup": b["setup"], "long": bool(b.get("long")),
-            "tested": bool(b["tested"]), "status": status, "note": s.get("note", ""), "checked": s.get("checked", ""),
-            "now_min": BASE[now][0] if now in BASE else BASE["cpu"][0],
-            "with_min": s.get("minutes") or b["minutes"], "measured": bool(s.get("minutes")),
-            "guess": bool(b.get("guess")) and not s.get("minutes"), "active": act == b["id"] or (
-                b.get("pack") is not None and p["pack"] == b["pack"]),
-            "base": base, "why_not": why, "pack": b.get("pack") or "",
-        })
-    return {"pc": p, "now": now, "now_title": BASE_TITLE.get(now, "the processor"), "boosts": rows,
-            "cut_runs": int(st.get("cut_runs", 0))}
+        if b.get("pack") and pack and b["pack"] != pack and not (bid == "amd" and pack == "directx"):
+            continue                                   # a better speed-up is in place
+        if not b.get("pack") and not suits(bid, pack):
+            continue                                   # not with what this PC runs on now
+        if bid == "ort_cpu" and not st.get(bid):
+            continue                                   # measured slower than the standard way (0.94x): not offered
+        rows[bid] = _row(b, p, st, busy, using)
+    for r in rows.values():
+        if r["active"]:
+            r["group"] = "now"
+
+    def best(*ids):
+        """The first of these that's there and hasn't failed is the one to add, unless one is in use already."""
+        have = [rows[i] for i in ids if i in rows]
+        if any(r["active"] for r in have):
+            return
+        for r in have:
+            if not r["failed"] and not (r["id"] == "tensorrt" and r["act"] == "add" and not _ever_cut(st)):
+                r["group"] = "next"
+                return
+    if pack == "nvidia":
+        best("trt_rtx", "tensorrt")
+    elif not pack:
+        best("nvidia", "amd", "directx")
+        if not any(r["group"] == "next" for r in rows.values()):
+            best("openvino")
+    t = rows.get("tensorrt")
+    if t and t["act"] == "add":
+        if "trt_rtx" in rows and not rows["trt_rtx"]["failed"]:
+            t["hint"] = "You don't need this one: it's no faster than TensorRT for RTX, and only one of the two runs."
+        elif not _ever_cut(st):
+            t["act"], t["hint"] = "", "You can add it after your first cut, because its setup is long."
+    o = rows.get("openvino")
+    if o and any(r["pack"] and r["group"] == "next" for r in rows.values()):
+        o["hint"] = "Only for cutting without the graphics card. Bweh stops using it once the card's speed-up is on."
+    a = rows.get("amd")
+    if a and pack == "directx":
+        a["hint"] = "Used instead of DirectX. Probably faster, but not tried on a real AMD card yet."
+    out = [r for g in ("now", "next", "other") for r in rows.values() if r["group"] == g]
+
+    card = re.sub(r"\s*\((r|tm)\)", "", p["card"] or "", flags=re.I)
+    now = [r for r in out if r["group"] == "now"]
+    nxt = [r for r in out if r["group"] == "next"]
+    waiting = any(r["state"].startswith("Ready") for r in out)
+    extra = "".join(f" with {r['title'].split(' (')[0]}" for r in now if not r["pack"])
+    if pack and using is not False:
+        head = f"The AI models run on your {card}{extra}."
+    elif card:
+        an = "an" if re.match(r"[aeio]|nvidia|rtx|rx", card, re.I) else "a"
+        head = f"Your PC has {an} {card}, but the AI models run on the processor{extra}."
+    else:
+        head = f"Bweh found no graphics card it can use, so the AI models run on the processor{extra}."
+    if waiting:
+        todo = "Restart Bweh to start using the speed-up."
+    elif any(r["id"] in busy for r in out):
+        todo = "A speed boost is being set up: see the Jobs tab."
+    elif nxt:
+        verb = ("switching on" if nxt[0]["act"] == "on" else "a try" if nxt[0]["id"] == "directx" and built_in(p["card"])
+                else "adding")
+        todo = f"Worth {verb}: {nxt[0]['title']}."
+    elif t and not t["act"] and not t["active"] and not (rows.get("trt_rtx") or {}).get("active"):
+        todo = f"Nothing to do for now. After your first cut you can also add {t['title']}."
+    else:
+        todo = "This is the best setup Bweh has for this PC. Nothing to do."
+    times = ("Times are for finding the points in a 90-minute match. Making the final video comes on top"
+             + (", and so does looking for more missed points (about 15 to 25 min)." if pack else "."))
+    return {"pc": p, "head": head, "todo": todo, "times": times, "boosts": out}
 
 
 # ---------------------------------------------------------------- install
@@ -566,24 +711,27 @@ def cv2_up(f):
 
 # ---------------------------------------------------------------- switch
 def off(bid=None):
-    cur = ACTIVE.read_text(encoding="utf-8").strip() if ACTIVE.exists() else ""
-    if bid and bid != cur:
-        set_status(bid, status="off", note="switched off by you")
+    if BY_ID.get(bid, {}).get("pack"):
+        import speed_pack
+        speed_pack.off()
         return
-    if cur:
-        set_status(cur, status="off", note="switched off by you")
-    try:
-        ACTIVE.unlink()
-    except OSError:
-        pass
+    cur = ACTIVE.read_text(encoding="utf-8").strip() if ACTIVE.exists() else ""
+    if bid or cur:
+        set_status(bid or cur, status="off", note="switched off by you")
+    if not bid or bid == cur:
+        try:
+            ACTIVE.unlink()
+        except OSError:
+            pass
 
 
 def on(bid):
-    s = state().get(bid, {})
-    if BY_ID.get(bid, {}).get("pack") or not folder(bid).is_dir():
-        raise RuntimeError("try it first")
-    if not s.get("checked"):
-        raise RuntimeError("it hasn't passed Bweh's check yet: use Try it")
+    if BY_ID.get(bid, {}).get("pack"):
+        import speed_pack
+        speed_pack.on(BY_ID[bid]["pack"])
+        return
+    if not folder(bid).is_dir() or not state().get(bid, {}).get("checked"):
+        raise RuntimeError("it hasn't passed Bweh's check on this PC yet: add it first")
     set_status(bid, status="working", note="")
     ACTIVE.write_text(bid, encoding="utf-8")
 

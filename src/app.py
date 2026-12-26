@@ -571,7 +571,12 @@ def inbox_add(item):
 
 def inbox_files(mid):
     """The inbox files that belong to match mid (what 'Clean up raw files' would remove)."""
-    return next((it["files"] for it in inbox_scan() if it["mid"] == mid), [])
+    return next((with_previews(it["files"]) for it in inbox_scan() if it["mid"] == mid), [])
+
+
+def with_previews(files):
+    """These raw files plus the small .LRF preview a DJI camera writes next to each video (never used by Bweh)."""
+    return list(files) + [str(q) for q in (Path(f).with_suffix(".LRF") for f in files) if q.is_file()]
 
 
 def recycle(paths):

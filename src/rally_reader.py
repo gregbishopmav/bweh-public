@@ -41,7 +41,7 @@ def track(mid, clips, kind):
     import ext_ball
     out = ROOT / "work" / "ball" / mid / "rr"
     video = ballnet.video_of(mid, "A")
-    every = 2 if ballnet.fps_of(video) > 45 else 1
+    every = gpu.every(ballnet.fps_of(video))
     wins = [(max(0.0, s - 1.0), e + 1.0) for s, e in clips]
     ext_ball.run_windows(video, wins, out, every, 0.5, "ftH1", kind)
 
@@ -102,6 +102,7 @@ def predict(R):
 
 
 import ballstack
+import gpu  # noqa: E402
 _COMBINE = [ballstack.file("combine")]   # load() switches to final_combine_vis.json for a reader run with visual ends
 
 

@@ -1268,8 +1268,8 @@ class Match:
                 vf = straighten.vf(self.mid, s)
                 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{s:.3f}",
                                 "-i", str(stitched), "-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else []),
-                                "-t", f"{e - s:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(f)],
+                                "-t", f"{e - s:.3f}", *gpu.fps_cap(stitched), "-c:v", "libx264", "-preset",
+                                "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(f)],
                                check=True, stdin=subprocess.DEVNULL)
                 parts.append(f)
             s0, e0 = self.points[i]
@@ -2651,6 +2651,7 @@ class Match:
             except Exception:  # noqa: BLE001
                 vw, vh = 1920, 1080
             k = vh / 1080
+            cap = gpu.fps_cap(stitched)                # a 120 fps recording makes a 60 fps video
             tmp = self.out / "segments_scored"; tmp.mkdir(exist_ok=True)
             for f in tmp.glob("*"):
                 f.unlink()
@@ -2718,7 +2719,7 @@ class Match:
                     args += ["-filter_complex", chain, "-map", f"[v{len(ovs)}]", "-map", "0:a:0"]
                 else:
                     args += ["-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else [])]
-                args += ["-t", f"{e - s:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                args += ["-t", f"{e - s:.3f}", *cap, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
                          "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(seg)]
                 subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
                 lst.append(f"file '{seg.as_posix()}'\n")
@@ -2831,7 +2832,7 @@ def _render_ending_impl(m, ending, fin, t_end, stitched, tmp, k, tag=""):
                history=fin.get("history") or ())
     png = tmp / f"box_final{tag}.png"
     box.save(png)
-    fr = _probe(stitched)
+    fr = gpu.out_fps(_probe(stitched))[0]
     out = tmp / f"seg_ending_{ending}{tag}.mp4"
     lay = m.layout("board")                          # starts where the scoreboard sat (dragged or not)
     x0, y0 = round(float(lay["x"]) * 1920 * k), round(float(lay["y"]) * 1080 * k)

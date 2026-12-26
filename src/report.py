@@ -88,10 +88,10 @@ def _system():
     return info
 
 
-def make(note="", job=None):
-    """Write the report zip and return its path. job = the job dict a failure came from (or None)."""
+def make(note="", job=None, out=None):
+    """Write the report zip (to out, if given) and return its path. job = the job dict a failure came from (or None)."""
     REPORTS.mkdir(parents=True, exist_ok=True)
-    z = REPORTS / f"Bweh-report-{time.strftime('%Y-%m-%d-%H%M%S')}.zip"
+    z = out or REPORTS / f"Bweh-report-{time.strftime('%Y-%m-%d-%H%M%S')}.zip"
     logs = sorted((APPDIR / "logs").glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     pick = []
     if job and job.get("log") and Path(job["log"]).exists():
@@ -248,17 +248,12 @@ def make_share(note="", job=None, logs=True, mid=None, picture=False):
     REPORTS.mkdir(parents=True, exist_ok=True)
     kind = "report" if logs and not mid else ("match" if not logs else "report-match")
     z = REPORTS / f"Bweh-{kind}-{time.strftime('%Y-%m-%d-%H%M%S')}.zip"
+    # 2026-12-26: the report part used to be made as its own zip and copied into this one; both got the same name, so
+    # every "Report a problem" since 12-18 failed ("File is not a zip file"). Now it is written straight into this one.
     if logs:
-        make(note, job)                      # the same contents as before, then copied in
-        rz = sorted(REPORTS.glob("Bweh-report-*.zip"), key=lambda p: p.stat().st_mtime)[-1]
-    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
-        if logs:
-            with zipfile.ZipFile(rz) as r:
-                for n in r.namelist():
-                    zf.writestr(n, r.read(n))
-            if rz != z:
-                rz.unlink()
-        else:
+        make(note, job, z)
+    with zipfile.ZipFile(z, "a" if logs else "w", zipfile.ZIP_DEFLATED) as zf:
+        if not logs:
             zf.writestr("note.txt", note or "(no note)")
             zf.writestr("system.json", json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
                                                    "shared_copy": _system().get("shared_copy")}, indent=1, default=str))

@@ -43,7 +43,7 @@ def clips(mid, kind):
 
 def decode(video, t0, dur, fps_in):
     crop = f"crop=iw:ih*{CROP_H}/1080:0:ih*{CROP_Y0}/1080,scale={W}:{H}"      # resolution-independent
-    vf = f"select='not(mod(n\\,2))',{crop}" if fps_in > 45 else crop
+    vf = f"select='not(mod(n\\,{gpu.every(fps_in)}))',{crop}" if fps_in > 45 else crop
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *gpu.hw(), "-ss", f"{t0:.3f}", "-i", str(video),
            "-t", f"{dur:.3f}", "-vf", vf, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
@@ -113,7 +113,7 @@ def main():
             continue
         t0, dur = max(0.0, s - a.pad[0]), (e - s) + a.pad[0] + a.pad[1]
         blobs = run_det(decode(video, t0, dur, fps_in))
-        step = 2 / fps_in if fps_in > 45 else 1 / fps_in
+        step = gpu.every(fps_in) / fps_in
         t = t0 + np.arange(len(blobs)) * step
         np.savez(f, t=t, blobs=blobs, clip=np.array([s, e]))
         print(f"clip {k + 1}/{len(cl)} {s:.1f}-{e:.1f}s: {len(blobs)} frames, ball in "
