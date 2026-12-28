@@ -652,7 +652,7 @@ def selftest(bid):
         raise RuntimeError(f"couldn't read frames of match {mid}" if mid else
                            "no match to test with yet: cut one match first, then try again")
     base = b["base"] if not b.get("pack") else "cpu"
-    ref_kw = ({"device": 0, "half": True} if base in ("cuda", "amd") else {"device": "cpu", "half": False})
+    ref_kw = ({"device": 0, "half": gpu.half()} if base in ("cuda", "amd") else {"device": "cpu", "half": False})
     # the same batch sizes as a cut (people.py 32, serve_pose.py 8): 2026-12-23 a boost passed on 8 and broke on 32
     tests = [("yolov8m", prox, 1280, {"classes": [0], "conf": 0.15}, 32),
              ("yolo11m-pose", big, 1280, {"conf": 0.25}, 8)]

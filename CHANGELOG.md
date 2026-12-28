@@ -4,6 +4,14 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.28.1 — AMD Radeon speed-up fix
+
+- **AMD Radeon speed-up:** on some cards the setup stopped and blamed the graphics driver, even with the newest one. The driver was fine: one fast calculation mode gives wrong answers on those cards. Bweh now uses the exact mode there, which is somewhat slower but still much faster than the processor. If it didn't work for you, open *Speed boosts* and add it again.
+
+- **When a speed-up can't be used**, Bweh now gives the real reason, and only mentions the driver when it can't see your card.
+
+---
+
 ## 2026.12.28 — No more waiting while you score
 
 - **No more waiting when you add, split, join or remove a point.** Carry on scoring right away: the points video is updated once, in the background, when you close the review. The match's card says so instead of calling the video out of date.

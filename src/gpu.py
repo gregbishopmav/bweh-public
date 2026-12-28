@@ -8,8 +8,9 @@
     gpu.torch_gpu()  True when PyTorch can use the card: NVIDIA (CUDA) or AMD (ROCm, also seen as "cuda").
     gpu.dev()        torch device: "cuda" (NVIDIA or AMD), a DirectML device (AMD / Intel, only if the optional torch-directml package
                      is installed in runtime\\), or "cpu".
-    gpu.yolo()       ultralytics predict kwargs: GPU 0 in half precision, or the CPU in full precision.
-    gpu.half()       True when fp16 is worth using (a card PyTorch can use).
+    gpu.yolo()       ultralytics predict kwargs: GPU 0 (half precision when half()), or the CPU in full precision.
+    gpu.half()       True when fp16 is worth using: a card PyTorch can use, unless the speed-up's self-check found that
+                     half precision goes wrong on it (FULL in the pack's folder). BWEH_HALF=0 / 1 forces it (tests).
     gpu.dml()        True when the DirectX speed pack is on (ONNX Runtime with DirectML: any DirectX 12 card) and
                      PyTorch can't use the card itself. BWEH_DML=0 switches it off.
     gpu.yolo_model() the YOLO model to use: its DirectX copy (packs\\directx\\models\\<name>.onnx) with dml(), else the .pt.
@@ -147,13 +148,36 @@ def dev():
     return "cpu"
 
 
+FULL = "full_precision.txt"     # in a pack's folder: its self-check found half precision wrong on this card
+
+
+def _full_only():
+    import sys
+    base = os.path.join(sys.prefix, "packs")
+    v = os.environ.get("BWEH_PACK", "")
+    if v == "none":
+        return False
+    if not v:
+        try:
+            with open(os.path.join(base, "active.txt"), encoding="utf-8") as f:
+                v = f.read().strip()
+        except OSError:
+            return False
+    return bool(v) and os.path.isfile(os.path.join(base, v, FULL))      # an absolute v stays as it is
+
+
 def half():
-    return dev() == "cuda"
+    # 2026-12-28, the first AMD card (RX 9070 XT): full precision matched the processor to 3e-6, half precision was
+    # far off in the pose model (0.52; an NVIDIA card: 1e-3). Such a card runs everything in full precision.
+    if dev() != "cuda":
+        return False
+    v = os.environ.get("BWEH_HALF")
+    return v == "1" if v in ("0", "1") else not _full_only()
 
 
 def yolo():
     # ultralytics has no DirectML device: YOLO runs on the card PyTorch sees (NVIDIA or AMD) or on the processor
-    return {"device": 0, "half": True} if torch_gpu() else {"device": "cpu", "half": False}
+    return {"device": 0, "half": half()} if torch_gpu() else {"device": "cpu", "half": False}
 
 
 def describe():
@@ -186,8 +210,11 @@ def dml():
 def batch(n):
     """Frames per model call. DirectX: 2 (BWEH_DML_BATCH), because Windows resets a card that takes more than ~2 s
     on one call (2026-12-14: 32 frames at 1280 px hung the 4060 under DirectML, error 887A0006), and a weaker card
-    takes longer per frame. Elsewhere n."""
-    return max(1, min(n, int(os.environ.get("BWEH_DML_BATCH", "2")))) if dml() else n
+    takes longer per frame. A card in full precision: half of n (32 player frames
+    took 5.8 GB instead of 2.7 on 2026-12-28, too much for an 8 GB card with Windows on it). Elsewhere n."""
+    if dml():
+        return max(1, min(n, int(os.environ.get("BWEH_DML_BATCH", "2"))))
+    return max(1, n // 2) if torch_gpu() and not half() else n
 
 
 def onnx_dir():

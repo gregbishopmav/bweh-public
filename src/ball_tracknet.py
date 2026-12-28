@@ -29,7 +29,7 @@ def load(weights=None, dev=None):
     m.load_state_dict(sd)
     dev = dev or gpu.dev()
     m = m.to(dev).eval()
-    return m.half() if dev == "cuda" else m
+    return m.half() if dev == "cuda" and gpu.half() else m
 
 
 def frames(video, t0, dur, size):
@@ -57,7 +57,7 @@ def run(model, it, size, dev=None, fps=59.94, t0=0.0):
         buf = buf[-3:]
         x = np.concatenate((buf[2], buf[1], buf[0]), axis=2).astype(np.float32) / 255.0
         x = torch.from_numpy(x).permute(2, 0, 1)[None].to(dev)
-        x = x.half() if dev == "cuda" else x.float()
+        x = x.half() if dev == "cuda" and gpu.half() else x.float()
         o = model(x).float()                       # 1 x 256 x (h*w)
         hm = o.argmax(1).reshape(h, w).float() / 255.0
         score = hm.max().item()

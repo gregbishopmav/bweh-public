@@ -197,7 +197,7 @@ def detect(model, frame_iter, scale=0.75, thr=0.3, keep_maps=False, batch=4):
         if pad:
             x = torch.cat([x, x[-1:].repeat(pad, 1, 1, 1)])
         x = x.reshape(-1, 9, H, W)
-        with torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda"):
+        with torch.autocast(dev.type, dtype=torch.float16, enabled=dev.type == "cuda" and gpu.half()):
             y = model(x)[0]
         y = y.float().sigmoid().reshape(-1, H, W)[:n]
         for j in range(n):

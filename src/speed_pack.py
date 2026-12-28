@@ -187,7 +187,8 @@ def detect():
 # ---------------------------------------------------------------- self-check
 def check():
     """Run the app's own networks on the same input on the graphics card and on the processor: the answers must
-    agree. Prints 'CHECK OK <card> <speed-up>' or raises. Uses whatever PyTorch this Python imports (the pack)."""
+    agree in full precision. If only half precision (faster) is off, prints 'HALF OFF' and the pack runs in full
+    precision (gpu.half). Prints 'CHECK OK <card> <speed-up>' or raises. Uses whatever PyTorch this Python imports (the pack)."""
     import torch
     print(f"PyTorch {torch.__version__} from {Path(torch.__file__).parent.parent}", flush=True)
     if not torch.cuda.is_available():
@@ -215,7 +216,7 @@ def check():
             y = y[0] if not isinstance(y, dict) else next(iter(y.values()))
         return y.float().cpu()
 
-    speed = None
+    speed, half_ok = None, True
     for name, m, x in nets:
         with torch.no_grad():
             ref = first(m(x))
@@ -226,9 +227,11 @@ def check():
             scale = float(ref.abs().max()) or 1.0
             e32, e16 = float((g32 - ref).abs().max()) / scale, float((g16 - ref).abs().max()) / scale
             print(f"  {name}: difference card vs processor {e32:.1e} (full precision), {e16:.1e} (half)", flush=True)
-            if not (e32 < 2e-2 and e16 < 6e-2) or not torch.isfinite(g16).all():
-                raise RuntimeError(f"{name} gives different answers on the graphics card "
-                                   f"({e32:.1e} / {e16:.1e}), so it isn't safe to use")
+            if not e32 < 2e-2 or not torch.isfinite(g32).all():
+                raise RuntimeError(f"{name} gives different answers on the graphics card ({e32:.1e}), so it isn't "
+                                   "safe to use")
+            if not e16 < 6e-2 or not torch.isfinite(g16).all():
+                half_ok = False
             if speed is None:                              # rough speed-up on the first network
                 m.float().cpu()
                 t = time.time(); m(x); m(x); tc = (time.time() - t) / 2
@@ -241,6 +244,9 @@ def check():
                 torch.cuda.synchronize()
                 speed = tc / max((time.time() - t) / 10, 1e-6)
             m.cpu()
+    if not half_ok:
+        print("HALF OFF: half precision gives different answers on this card, so Bweh uses full precision on it "
+              "(right, a little slower)", flush=True)
     print(f"CHECK OK {card} | about {speed:.0f}x faster than the processor", flush=True)
     return card, speed
 
@@ -397,6 +403,16 @@ def _note(kind, **kw):
         pass
 
 
+def why_failed(kind, out, err):
+    """Plain words for a failed self-check: its own reason. The driver is only brought up when the card wasn't seen
+    (2026-12-28: a friend with the newest driver was told it had to be newer)."""
+    why = next((ln[len("ERROR:"):].strip() for ln in reversed(out.splitlines()) if ln.startswith("ERROR:")), "")
+    why = why or (err.strip().splitlines() or ["no answer"])[-1]
+    text = f"the self-check failed, so the app keeps using the processor: {why[:300].rstrip('.')}."
+    seen = "graphics card: " in out or "DirectX card " in out
+    return text if seen else f"{text} {PACK[kind]['help']}"
+
+
 def install(kind):
     if kind not in PACK:
         raise RuntimeError(f"unknown pack {kind!r}")
@@ -440,10 +456,11 @@ def _install(kind):
     print(r.stdout.strip(), flush=True)
     ok = [ln for ln in r.stdout.splitlines() if ln.startswith("CHECK OK")]
     if r.returncode != 0 or not ok:
-        err = (r.stderr.strip().splitlines() or ["no answer"])[-1]
         shutil.rmtree(new, ignore_errors=True)
-        raise RuntimeError(f"the self-check failed, so the app keeps using the processor. {PACK[kind]['help']} "
-                           f"({err[:300]})")
+        raise RuntimeError(why_failed(kind, r.stdout, r.stderr))
+    if any(ln.startswith("HALF OFF") for ln in r.stdout.splitlines()):
+        import gpu
+        (new / gpu.FULL).write_text("half precision failed the self-check on this card\n", encoding="utf-8")
     shutil.rmtree(final, ignore_errors=True)
     new.rename(final)
     ACTIVE.write_text(kind, encoding="utf-8")
