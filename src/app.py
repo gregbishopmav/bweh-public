@@ -79,7 +79,7 @@ DEFAULTS = {
     "speed_pack_skip": "",         # "Don't ask again" for this graphics-card speed-up (speed_pack.py kind)
     "boost_skip": "",              # "Don't ask again" for the standard speed boost of this card (boosts.default_boost)
     "speed_note_seen": False,      # the one-time "no graphics card speed-up for this PC" note was shown
-    "export_dir": "",              # finished videos are also copied here (empty = only output/<id>/)
+    "export_dir": "",              # finished videos go here, named after the match (empty = output/<id>/)
     "inbox_dir": "",               # folder where raw footage is dropped; the Library offers new recordings in it
     "show_howto": True,            # Library: the "How it works" steps panel is open
     "update_skip": "",             # "Skip this version" in the update offer (updater.py): that version isn't offered again
@@ -289,6 +289,12 @@ def video_files(mid):
     for p in sorted(d.glob("*.mp4"), key=os.path.getmtime, reverse=True):
         kind = "scored" if "scored" in p.name else "points" if ("points" in p.name or "_cut" in p.name) else "other"
         res.append({"name": p.name, "mb": round(p.stat().st_size / 1e6), "mtime": p.stat().st_mtime, "kind": kind})
+    import review
+    p = review.final_file(mid, d)               # the finished video, in the folder picked in Settings
+    if p.parent != d and p.is_file():
+        res = [v for v in res if v["kind"] != "scored"]
+        res.insert(0, {"name": p.name, "path": str(p), "mb": round(p.stat().st_size / 1e6), "mtime": p.stat().st_mtime,
+                       "kind": "scored"})
     return res
 
 
@@ -368,6 +374,7 @@ def library():
             "analysed": deep_done(mid),
             "quick": quick.state(mid, live=mid in active),
             "failed": failed.get(mid) if mid not in active else None,
+            "final_missing": (d / "final_video.json").exists() and not review.final_file(mid, d).exists(),
             "scored_fresh": quick.scored_fresh(d, mid), "rendering": rendering(mid),
             "court_warning": court_warning(mid),
             "lens_warning": lens_warning(mid),
@@ -469,7 +476,7 @@ def upload_info(mid):
     scored = [v for v in vids if v["kind"] == "scored"]
     named = None
     if scored:
-        p0 = OUT / mid / scored[0]["name"]
+        p0 = Path(scored[0].get("path") or OUT / mid / scored[0]["name"])
         for v in vids:                                    # the copy named after the match (same file): nicer to drag
             q = OUT / mid / v["name"]
             try:
@@ -1419,16 +1426,6 @@ class Jobs:
             early.join()
         elif j["render"] and not needs_start and d and (d / "points.csv").exists():
             self._scoring_helpers(j, mid)
-        exp = j["settings"].get("export_dir")
-        if j["render"] and exp and res.get("video") and d:
-            try:
-                dst = Path(exp)
-                dst.mkdir(parents=True, exist_ok=True)
-                self.update(j, step="Copying to the export folder", detail=str(dst))
-                shutil.copy2(d / res["video"], dst / res["video"])
-                res["exported"] = str(dst / res["video"])
-            except Exception as ex:
-                res["export_error"] = repr(ex)
         self.update(j, status="needs_start" if needs_start else "done",
                     step="Quick questions are waiting" if needs_start else "Done", detail="", result=res, ended=time.time())
 
@@ -1468,13 +1465,11 @@ PIPE = [  # key, shown name, unit
     ("track", "Tracking the players at full resolution", "pt"),
     ("rally", "Reading the rallies", "pt"),
     ("guess", "Guessing who won each point", "pt"),
-    ("export", "Copying to the export folder", "fix"),
 ]
 PIPE_NAME = {k: n for k, n, _ in PIPE}
 PIPE_UNIT = {k: u for k, _, u in PIPE}
 RATE0 = {"prepare": 3.5, "listen": 2.1, "people": 8.4, "detect": 0.5, "serves": 8.0, "ball": 11.5, "recut": 2.3,
-         "render": 3.2, "srvpose": 0.25, "calls": 0.1, "pics": 1.8, "track": 40.0, "rally": 6.0, "guess": 0.1,
-         "export": 20.0}   # 3275 (job 1, job 2's cut + clips) and 3274's helpers; replaced by this PC's own runs
+         "render": 3.2, "srvpose": 0.25, "calls": 0.1, "pics": 1.8, "track": 40.0, "rally": 6.0, "guess": 0.1}   # 3275 (job 1, job 2's cut + clips) and 3274's helpers; replaced by this PC's own runs
 # The same on a processor alone, measured (2026-12-24, Ryzen 7 7700, 10 minutes of footage in 98 min; a 2-hour recording
 # works out at about 20 h): the card said "10 min left" for hours.
 RATE0_CPU = dict(RATE0, prepare=5.6, listen=1.0, people=144.0, detect=5.5, serves=109.0, ball=118.0, recut=1.7,
@@ -1491,7 +1486,7 @@ _STEP_KEYS = [  # (start of a job's step text, key in job 1 / a one-job cut, key
     ("Joining the clips", "render", "render"), ("Finding the server on each", "srvpose", "srvpose"),
     ("Listening for score calls", "calls", "calls"), ("Finding the players (pictures", "pics", "pics"),
     ("Tracking the players at full", "track", "track"), ("Reading the rallies", "rally", "rally"),
-    ("Guessing who won", "guess", "guess"), ("Copying to the export", "export", "export")]
+    ("Guessing who won", "guess", "guess")]
 
 
 def _job_part(j):
@@ -1516,8 +1511,6 @@ def _pipe_keys(j):
         keys.remove("recut")
     if not s.get("thorough_cut"):
         keys.remove("track")
-    if not s.get("export_dir"):
-        keys.remove("export")
     return keys
 
 
@@ -2054,15 +2047,9 @@ class AppMatch(review.Match):
     def render(self):
         with AWAKE.hold():                  # no idle sleep while the scored video renders
             super().render()
-        exp = load_settings().get("export_dir")
-        out = self.out / f"{self.mid}_scored.mp4"
-        if exp and self.render_status.startswith("done") and out.exists():
-            try:
-                Path(exp).mkdir(parents=True, exist_ok=True)
-                shutil.copy2(out, Path(exp) / out.name)
-                self.render_status += f" (copied to {exp})"
-            except Exception as ex:
-                self.render_status += f" (copy to export folder failed: {ex!r})"
+
+    def final_folder(self):
+        return load_settings().get("export_dir")
 
 
 _MATCHES, _MLOCK = {}, threading.Lock()
@@ -2085,7 +2072,17 @@ def render_points(mid):
         list(map(str, args)), check=True, env=env, cwd=SRC, stdin=subprocess.DEVNULL, capture_output=True,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     with AWAKE.hold():                      # no idle sleep while it renders
-        autocut.render(str(stitched), pts, out, d / "segments")
+        # made beside the old one, then swapped in: closing Bweh halfway leaves the old video, still known as out of date
+        new = d / "segments" / f"new_{out.name}"
+        autocut.render(str(stitched), pts, new, d / "segments")
+        side = Path(str(new) + ".offsets.json")
+        try:
+            new.replace(out)
+        except PermissionError:
+            raise ValueError(f"{out.name} is open in another program. Close it there, then make the points video again from "
+                             "the match's card.") from None
+        if side.exists():
+            side.replace(str(out) + ".offsets.json")
     return out
 
 
@@ -2117,7 +2114,8 @@ def get_match(mid):
             quick.apply_end(m, match_end_on())
         except Exception as ex:  # noqa: BLE001  (the review opens either way)
             print(f"quick answers: match end not set: {ex!r}", flush=True)
-        if mt(d / "points.csv") > mt(v) + 2:
+        # with the full recording the review plays from it, so an older points video (being updated) doesn't matter there
+        if mt(d / "points.csv") > mt(v) + 2 and not (ROOT / "work" / mid / f"match_{mid}.mp4").exists():
             m.warning = (f"the point list is newer than {v.name}: render the points video again (Library) "
                          f"before scoring, or the clips will not line up")
         _MATCHES[mid] = (key, m)

@@ -4,6 +4,24 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.28 — No more waiting while you score
+
+- **No more waiting when you add, split, join or remove a point.** Carry on scoring right away: the points video is updated once, in the background, when you close the review. The match's card says so instead of calling the video out of date.
+
+- **The finished video goes only to the folder you picked in Settings**, named after the match, and every *Show* button takes you to that file. With no folder picked, it stays in Bweh's own folder as before. Videos you already have aren't moved.
+
+- **Making the video again is quicker.** If you only change the speed, or fix a few points, the clips that didn't change are used again.
+
+- **Better who-won guesses.** Bweh now uses which team it sees on each side of the net to keep the score straight. It helps most when the guesses had gone wrong for a stretch of games; on most matches it makes little difference.
+
+- **Straighten a tilted camera** now makes the near baseline level, and catches small tilts it used to skip. The closing shot and slow-motion replays are straightened too, and recordings above 1080p keep their full size.
+
+- **X asks which point you mean** when the video has run on into another clip. A clip marked *not a point* no longer blocks stretching the one next to it.
+
+- **Fixed:** the *Show in folder* link when a video is done, and *Make this my default* not appearing when you changed the final video speed.
+
+---
+
 ## 2026.12.26 — Problem reports work again, and clearer speed boosts
 
 - **Report a problem works again.** Since 2026.12.18 it stopped with "File is not a zip file" instead of making the zip. Sorry if you tried to send one: please try again.

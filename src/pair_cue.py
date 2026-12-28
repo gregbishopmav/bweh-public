@@ -1,6 +1,6 @@
 """Which pair is at the far end, from the video (player_ids.json), as a soft cue for the score decode (2026-12-03).
 
-Research + an opt-in switch (BWEH_PAIR_CUE=1, default off). The player numbering of player_ids.json is not tied to the
+On in review.Match since 2026-12-27 (BWEH_PAIR_CUE=0 switches it off). The player numbering of player_ids.json is not tied to the
 score's teams, so the cue does not need names or team order: the pair split seen most often ({A, B} vs the other two)
 is mapped to the score's teams by the decode itself (both ways are tried, the better whole-match score wins). Points
 whose far pair is not one of the two dominant pairs (a mixed pair = a wrong identity) give no cue.
@@ -23,7 +23,7 @@ import numpy as np
 import scoring
 
 ROOT = Path(__file__).resolve().parents[1]
-ON = os.environ.get("BWEH_PAIR_CUE", "0") == "1"
+ON = os.environ.get("BWEH_PAIR_CUE", "1") == "1"
 MIN_MARGIN = float(os.environ.get("BWEH_PAIR_MIN", "2.0"))
 # P(the video's far pair is right) by margin, a fixed ramp (stated before the test): 0.75 at margin 2, 0.95 from 10 up
 ACC_LO, ACC_HI, M_LO, M_HI = 0.75, 0.95, 2.0, 10.0

@@ -20,12 +20,14 @@ import argparse
 import csv
 import dataclasses
 import functools
+import hashlib
 import json
 import math
 
 import numpy as np
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -424,6 +426,11 @@ class Match:
         if not hs:
             return None
         e = json.loads(hs[-1].read_text(encoding="utf-8"))
+        while e["files"] == self._files_now():     # an edit that changed nothing (the same match end again): not a step
+            hs.pop().unlink()
+            if not hs:
+                return None
+            e = json.loads(hs[-1].read_text(encoding="utf-8"))
         if not hasattr(self, "redo_stack"):
             self.redo_stack = []
         self.redo_stack.append({"label": e["label"], "files": self._files_now()})
@@ -437,6 +444,35 @@ class Match:
         e = rs.pop()
         self.push_undo(e["label"], keep_redo=True)
         return e["label"], self._restore(e["files"])
+
+    def final_file(self):
+        """The finished video of this match (it may not exist)."""
+        return final_file(self.mid, self.out)
+
+    def reload_points(self):
+        """After points were added, split, joined, removed or re-marked: read the match again in place, so the review
+        window can stay open (the user 2026-12-27: no waiting for the points video). Same result as opening it anew;
+        the settings not saved yet and the redo steps stay."""
+        keep = {k: self.__dict__[k] for k in ("redo_stack", "edit_context", "render_status", "warning")
+                if k in self.__dict__}
+        data, out, store = self.data, self.out, self.store
+        for k in list(self.__dict__):
+            if k not in ("mid", "video", "out", "store"):
+                del self.__dict__[k]
+        pts = list(csv.DictReader(open(out / "points.csv")))
+        self.points = [(float(r["start_s"]), float(r["end_s"])) for r in pts]
+        self.added = {k for k, r in enumerate(pts) if r.get("confidence") == "added"}
+        self.offsets = real_offsets(self.video, self.points, out)
+        self.sides = self._sides()
+        self.pose_ends = self._pose_ends()
+        self.data = data
+        self.render_status = ""
+        self.load_players()
+        self.__dict__.update(keep)
+
+    def loose(self, i):
+        """Point i is marked "not a point" and stays out of the video: its clip may give way to the one next to it."""
+        return 0 <= i < len(self.points) and not self.in_video(i)
 
     def reload_foreign(self):
         """Pick up fields another tool added to score.json (suggested winners); our own keys stay as they are."""
@@ -795,6 +831,10 @@ class Match:
         e = e0 if e is None else float(e)
         lo = self.points[i - 1][0] + 1.0 if i > 0 else 0.0
         hi = self.points[i + 1][0] - 0.05 if i + 1 < len(self.points) else e + 1e9
+        if self.loose(i + 1):                # a "not a point" clip gives way (the user 2026-12-27), down to half a second
+            hi = max(hi, self.points[i + 1][1] - 0.55)
+        if self.loose(i - 1):
+            lo = self.points[i - 1][0] + 0.55
         s = max(lo, min(s, e - 1.0))
         e = min(hi, max(e, s + 1.0))
         shutil.copy2(pc, self.out / "points_before_adjust.csv")
@@ -807,6 +847,12 @@ class Match:
             if "dur_s" in rows[i - 1]:
                 rows[i - 1]["dur_s"] = f"{pe - float(rows[i - 1]['start_s']):.2f}"
             self.points[i - 1] = (self.points[i - 1][0], pe)
+        if i + 1 < len(self.points) and self.points[i + 1][0] < e + 0.05:
+            ns, ne = round(e + 0.05, 2), self.points[i + 1][1]
+            rows[i + 1]["start_s"] = f"{ns:.2f}"
+            if "dur_s" in rows[i + 1]:
+                rows[i + 1]["dur_s"] = f"{ne - ns:.2f}"
+            self.points[i + 1] = (ns, ne)
         with open(pc, "w", newline="") as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
             w.writeheader()
@@ -1254,7 +1300,8 @@ class Match:
         d = self.out / "replays"
         d.mkdir(exist_ok=True)
         f = d / f"r{int(k)}.mp4"
-        render_replay(rp, ROOT / "work" / self.mid / f"match_{self.mid}.mp4", f)
+        import straighten
+        render_replay(rp, ROOT / "work" / self.mid / f"match_{self.mid}.mp4", f, straighten.level(self.mid, float(rp["t0"])))
         return f
 
     def preview_replay_context(self, k, before=4.0, after=3.0):
@@ -1286,7 +1333,7 @@ class Match:
                 parts.append(f)
             s0, e0 = self.points[i]
             clip(max(s0, e0 - before), e0, "a.mp4")
-            render_replay(rp, stitched, tmp / "r.mp4")
+            render_replay(rp, stitched, tmp / "r.mp4", straighten.level(self.mid, float(rp["t0"])))
             parts.append(tmp / "r.mp4")
             if nxt is not None:
                 s1, e1 = self.points[nxt]
@@ -1299,6 +1346,10 @@ class Match:
             return out
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def final_folder(self):
+        """The folder picked for finished videos, or None (the app gives its setting)."""
+        return None
 
     def start_render(self):
         """Start the scored render in a background thread (no-op while one runs); progress is in render_status."""
@@ -1793,7 +1844,7 @@ class Match:
                 lp += math.log(self.CALL_ACC if fits else 1 - self.CALL_ACC)
         pm = getattr(self, "_pair_map", None)
         if pm is not None:
-            q = self._pair_obs()[i]
+            q = self._pair_o[1][i]               # filled by _pair_choose; a changed line-up list chooses again
             if q is not None:                    # the pair the video sees at the far end (pair_cue.py), by margin
                 k, side, acc = q
                 lp += math.log(acc if (side ^ pm[k]) == 1 - st.near else 1 - acc)
@@ -1809,8 +1860,10 @@ class Match:
     LONG_GAME_PTS = int(os.environ.get("BWEH_LONG_GAME_PTS", "14"))
     LONG_GAME_LP = math.log(float(os.environ.get("BWEH_LONG_GAME_P", "0.25")))
 
-    # ---- far-pair cue (BWEH_PAIR_CUE=1, default off; pair_cue.py): who is at which end, from player_ids.json
-    PAIR_CUE = os.environ.get("BWEH_PAIR_CUE", "0") == "1"
+    # ---- far-pair cue (pair_cue.py): who is at which end, from player_ids.json. On since 2026-12-27 (BWEH_PAIR_CUE=0 =
+    # off): the first DJI match went from 118 to 128 right of 173, 8 matches with marks together 16 fixed / 7 broken,
+    # none more than 1 worse, and the score's idea of who is at the near end was wrong on 14 points instead of 34
+    PAIR_CUE = os.environ.get("BWEH_PAIR_CUE", "1") == "1"
 
     def _pair_obs(self):
         """Per point (scoreboard k, side of that scoreboard's dominant pair split seen far, P(right)) or None."""
@@ -1829,10 +1882,24 @@ class Match:
             self._pair_o = (key, out)
         return self._pair_o[1]
 
+    def _pair_misfit(self, ws):
+        """The way round chosen when there were fewer marks doesn't fit the score any more: choose again (once per 5
+        more marks; ever more rarely when it comes out the same: a stretch the video reads badly never fits)."""
+        pm, last = getattr(self, "_pair_map", None), getattr(self, "last_states", None) or []
+        if pm is None or sum(1 for w in ws if w in (0, 1)) < getattr(self, "_pair_tried", 0) + getattr(self, "_pair_wait", 5):
+            return False
+        fit = {}
+        for q, st in zip(self._pair_obs(), last):
+            if q is not None and q[0] < len(pm) and st is not None and st.near is not None and not st.done:
+                a = fit.setdefault(q[0], [0, 0])
+                a[0] += (q[1] ^ pm[q[0]]) == 1 - st.near
+                a[1] += 1
+        return any(n >= 6 and a < 0.6 * n for a, n in fit.values())
+
     def _pair_choose(self, ws, fmt):
         """Which side of each scoreboard's pair split is its Team 1: the player numbering is not tied to the score's
         teams, so each scoreboard's way round is the one whose whole-match decode scores higher."""
-        self._pair_map = None
+        was, self._pair_map = getattr(self, "_pair_was", None), None
         obs = self._pair_obs()
         ks = sorted({q[0] for q in obs if q is not None})
         if not ks:
@@ -1851,6 +1918,9 @@ class Match:
             if s > best:
                 best, bits = s, b
         self._pair_map = bits
+        self._pair_wait = 2 * getattr(self, "_pair_wait", 5) if was == bits else 5
+        self._pair_was = bits
+        self._pair_tried = sum(1 for w in ws if w in (0, 1))
         self._cue_cache = {}
 
     CALL_ACC = float(os.environ.get("BWEH_CALL_ACC", "0.95"))   # research knob; a heard score call ("forty fifteen") was right on 4 of 4 checked (3207, 2026-11-22)
@@ -2131,7 +2201,9 @@ class Match:
         fmt = self._seg_plan()
         ws = self._marks()
         self._suggest_file()                     # make sure the suggestions file time is known before the memo key
-        memo = (tuple(ws), json.dumps(self.data.get("segments") or [], sort_keys=True),
+        # with every point marked by the user the score stands on the marks alone, as before the cue
+        cue = self.PAIR_CUE and "g" in ws
+        memo = (tuple(ws), cue, json.dumps(self.data.get("segments") or [], sort_keys=True),
                 tuple(self.data.get("game_starts") or []), self.data.get("first_server", 0),
                 self.data.get("match_tb", True), self._sets_plan(), bool(self.data.get("show_guesses", False)),
                 getattr(self, "_sf", (None,))[0], tuple(sorted((self.data.get("missing_winners") or {}).items())),
@@ -2144,7 +2216,7 @@ class Match:
         # newest point changed), and keep the per-state caches while nothing but the marks changed.
         prev = getattr(self, "_base", None)
         snaps, start = {}, None
-        if prev and prev["memo"][1:] == memo[1:]:
+        if prev and prev["memo"][1:] == memo[1:] and not (cue and self._pair_misfit(ws)):
             old = prev["ws"]
             p = 0
             while p < min(len(old), len(ws)) and old[p] == ws[p]:
@@ -2154,7 +2226,8 @@ class Match:
                 start = (p, snaps[p])
         else:
             self._cue_cache, self._sug_cache = {}, {}
-            if self.PAIR_CUE:
+            self._pair_map = None
+            if cue:
                 self._pair_choose(ws, fmt)
         sc, best = self._best_path(ws, fmt, snaps=snaps, start=start)
         self._base = {"memo": memo, "ws": list(ws), "snaps": snaps}
@@ -2665,11 +2738,13 @@ class Match:
             k = vh / 1080
             cap = gpu.fps_cap(stitched)                # a 120 fps recording makes a 60 fps video
             tmp = self.out / "segments_scored"; tmp.mkdir(exist_ok=True)
-            for f in tmp.glob("*"):
-                f.unlink()
+            made = {f.name for f in tmp.glob("clip_*.mp4")}      # clips of the last render: used again if nothing about
+            for f in tmp.glob("*"):                              # them changed (the user 2026-12-27: another speed took
+                if f.name not in made:                           # the full 12 minutes again)
+                    f.unlink()
             wm = self._watermark_png(vw, vh, tmp_dir=tmp)
             states = self.state_list()
-            lst = []
+            lst, clips = [], []
             if not (ROOT / "work" / self.mid / "straighten.json").exists():
                 try:
                     import straighten
@@ -2702,10 +2777,7 @@ class Match:
                         lst.append(f"file '{seg_card.as_posix()}'\n")
                 if st == "skip":
                     continue
-                self.render_status = f"rendering point {i + 1}/{len(self.points)}"
-                seg = tmp / f"seg_{i:04d}.mp4"
-                args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{s:.3f}",
-                        "-i", str(stitched)]
+                args = ["-ss", f"{s:.3f}", "-i", str(stitched)]
                 import straighten
                 vf = straighten.vf(self.mid, s)    # tilted camera stretch: rotated + zoomed (straighten.py)
                 ovs = []                           # (png, x, y, enable): drawn over the picture in this order
@@ -2732,15 +2804,27 @@ class Match:
                 else:
                     args += ["-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else [])]
                 args += ["-t", f"{e - s:.3f}", *cap, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(seg)]
-                subprocess.run(args, check=True, stdin=subprocess.DEVNULL)
+                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+                seg = tmp / f"clip_{clip_key(args)}.mp4"
+                clips.append((i, seg, args))
                 lst.append(f"file '{seg.as_posix()}'\n")
                 for rk, rp in enumerate(self.data.get("replays", [])):
                     if rp.get("point") == i:            # slo-mo replay right after its point
                         self.render_status = f"rendering replay after point {i + 1}"
                         rseg = tmp / f"seg_{i:04d}_r{rk:02d}.mp4"
-                        render_replay(rp, stitched, rseg)
+                        render_replay(rp, stitched, rseg, straighten.level(self.mid, float(rp["t0"])))
                         lst.append(f"file '{rseg.as_posix()}'\n")
+            want = {seg.name for _, seg, _ in clips}
+            for n in made - want:                     # first, so two sets of clips never fill the disk
+                (tmp / n).unlink(missing_ok=True)
+            for i, seg, args in clips:
+                if seg.exists():
+                    continue
+                self.render_status = f"rendering point {i + 1}/{len(self.points)}"
+                part = seg.with_suffix(".part.mp4")   # a render cut short never leaves half a clip under a good name
+                subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), *args, str(part)],
+                               check=True, stdin=subprocess.DEVNULL)
+                part.replace(seg)
             ending = self.data.get("ending", "walkoff")
             fin = self.final()
             last = max((i for i, w in enumerate(self._marks()) if w in (0, 1, "?", "g")), default=None)
@@ -2748,8 +2832,8 @@ class Match:
                 self.render_status = "rendering the ending"
                 lst.append(f"file '{self._render_ending(ending, fin, self.points[last][1], stitched, tmp, k).as_posix()}'\n")
             (tmp / "concat.txt").write_text("".join(lst))
-            out = self.out / f"{self.mid}_scored.mp4"
-            drop_named(out)
+            local = self.out / f"{self.mid}_scored.mp4"
+            out = tmp / "final.mp4"                  # swapped in when it's whole
             speed = self.video_speed()
             joined = tmp / "joined.mp4" if speed != 1.0 else out
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
@@ -2761,8 +2845,24 @@ class Match:
                 self.render_status = f"rendering: speeding up the video ({speed:g}x)"
                 speed_up(joined, out, speed)
                 joined.unlink(missing_ok=True)
-            named = named_copy(out, self.data.get("title"))
-            self.render_status = f"done: {named or out}"
+            self.render_note, folder, dst = "", self.final_folder(), None
+            if folder:
+                try:
+                    self.render_status = "rendering: moving the video to your folder"
+                    dst, self.render_note = place_final(out, folder, self.mid, self.data.get("title"), self.out)
+                    drop_named(local)                 # made before the folder was picked: this one replaces it
+                    local.unlink(missing_ok=True)
+                except OSError as ex:                 # unplugged drive, no rights, full: keep the video here
+                    print(f"final video not placed in {folder}: {ex!r}", flush=True)
+                    if dst is None:
+                        self.render_note = f"Your folder for finished videos couldn't be used ({folder}), so it's in Bweh's folder."
+            if dst is None:
+                drop_named(local)
+                out.replace(local)
+                (self.out / "final_video.json").unlink(missing_ok=True)
+                named = named_copy(local, self.data.get("title"))
+                dst = named or local
+            self.render_status = f"done: {dst}"
         except Exception as ex:
             self.render_status = f"render failed: {ex!r}"
 
@@ -2794,6 +2894,75 @@ def suggest_title(kind, names, date=""):
 def safe_name(title):
     t = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", str(title or "")).strip(" .")
     return t[:120]
+
+
+def clip_key(args):
+    """A name for one clip of the finished video from everything that decides its picture and sound: the ffmpeg arguments, with
+    the pictures laid over it by their contents and the recording by its size and time."""
+    h = hashlib.sha1(b"1")
+    for a in args:
+        a = str(a)
+        if a.endswith(".png"):
+            h.update(Path(a).read_bytes())
+        elif a.endswith(".mp4"):
+            st = Path(a).stat()
+            h.update(f"{a}|{st.st_size}|{st.st_mtime_ns}".encode())
+        else:
+            h.update(a.encode())
+        h.update(b"\0")
+    return h.hexdigest()[:20]
+
+
+def final_file(mid, out=None):
+    """Where a match's finished video is: the folder picked in Settings (written down in final_video.json when it was
+    made), else output/<id>/<id>_scored.mp4. It may not exist (moved or deleted by the user)."""
+    out = Path(out) if out else ROOT / "output" / str(mid)
+    try:
+        p = json.loads((out / "final_video.json").read_text(encoding="utf-8")).get("path")
+        if p:
+            return Path(p)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out / f"{mid}_scored.mp4"
+
+
+def place_final(src, folder, mid, title, out):
+    """Move the finished video into the folder the user picked, named after the match (the user 2026-12-27: there only,
+    no second copy in the app's folder). It takes the place of the one made before, if that file is still as the app
+    left it; any other file with that name is left alone and this one gets " (2)". -> (path, note for the user)."""
+    folder, out = Path(folder), Path(out)
+    folder.mkdir(parents=True, exist_ok=True)
+    rec = out / "final_video.json"
+    try:
+        old = json.loads(rec.read_text(encoding="utf-8"))
+        st = Path(old["path"]).stat()
+        old = Path(old["path"]) if (st.st_size, round(st.st_mtime)) == (old["size"], old["mtime"]) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        old = None
+    base, note = safe_name(title) or f"{mid}_scored", ""
+    part = folder / f"{base}.mp4.part"
+    try:
+        os.replace(src, part)
+    except OSError:                                  # another drive: copied under this name, src stays until it's in place
+        try:
+            shutil.copy2(src, part)
+        except OSError:
+            part.unlink(missing_ok=True)
+            raise
+    if old is not None:
+        try:
+            old.unlink()
+        except OSError:
+            note = f"The video made before is open in another program, so it's still there: {old.name}"
+    k, dst = 1, folder / f"{base}.mp4"
+    while dst.exists():
+        k += 1
+        dst = folder / f"{base} ({k}).mp4"
+    part.replace(dst)
+    Path(src).unlink(missing_ok=True)
+    st = dst.stat()
+    rec.write_text(json.dumps({"path": str(dst), "size": st.st_size, "mtime": round(st.st_mtime)}, indent=1), encoding="utf-8")
+    return dst, note
 
 
 def drop_named(out):
@@ -2852,18 +3021,21 @@ def _render_ending_impl(m, ending, fin, t_end, stitched, tmp, k, tag=""):
     dur = m.WALKOFF_S / m.WALKOFF_X if ending == "walkoff" else m.CARD_S
     g = f"min(max((t-{m.GROW_AT})/{m.GROW_S}\\,0)\\,1)"                # 0 -> 1 while the box grows
     e = f"({g})*({g})*(3-2*({g}))"                                        # eased
+    import straighten
+    tilt = straighten.vf(m.mid, t_end)               # level like the points before it
+    tilt = tilt + "," if tilt else ""
     grow = (f"[1:v]format=rgba,scale=w='iw*({s0:.4f}+{1 - s0:.4f}*{e})':h=-1:eval=frame[b];"
             f"[v0][b]overlay=x='{x0}+((W-w)/2-{x0})*{e}':y='{y0}+(H*0.28-h/2-{y0})*{e}':eval=frame,"
             f"fade=t=out:st={max(0.0, dur - 1.2):.2f}:d=1.2[v]")
     img = ["-loop", "1", "-framerate", fr, "-t", f"{dur:.3f}", "-i", str(png)]
     if ending == "walkoff":
-        vf = f"[0:v]setpts=PTS/{m.WALKOFF_X},fps={fr}[v0];" + grow
+        vf = f"[0:v]{tilt}setpts=PTS/{m.WALKOFF_X},fps={fr}[v0];" + grow
         args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{t_end:.3f}",
                 "-t", f"{m.WALKOFF_S:.3f}", "-i", str(stitched), *img,
                 "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=48000:cl=stereo",
                 "-filter_complex", vf, "-map", "[v]", "-map", "2:a", "-t", f"{dur:.3f}"]
     else:
-        vf = f"[0:v]null[v0];" + grow
+        vf = f"[0:v]{tilt}null[v0];" + grow
         args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{t_end:.3f}",
                 "-t", f"{dur:.3f}", "-i", str(stitched), *img, "-filter_complex", vf,
                 "-af", f"afade=t=out:st={max(0.0, dur - 1.5):.2f}:d=1.5", "-map", "[v]", "-map", "0:a:0",

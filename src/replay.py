@@ -50,15 +50,18 @@ def _atempo(speed):
     return ",".join(parts)
 
 
-def render_replay(spec, stitched, out):
+def render_replay(spec, stitched, out, level=None):
+    """level: straighten.level(match, t0), so a replay is as level as the clips around it (the user 2026-12-27)."""
     w, h, fr, fps = probe(stitched)
     t0, t1 = float(spec["t0"]), float(spec["t1"])
     speed = float(spec.get("speed", 0.35))
     dur = (t1 - t0) / speed
     sc = h / 1080.0
-    v = []
+    v = [level[0]] if level else []
     if spec.get("zoom"):
         cx, cy, zw = [float(x) * sc for x in spec["zoom"]]
+        if level:                                 # the spot picked on the recording, where it is once straightened
+            cx, cy = level[1](cx, cy)
         zw = min(zw, w); zh = zw * h / w
         x0 = min(max(cx - zw / 2, 0), w - zw); y0 = min(max(cy - zh / 2, 0), h - zh)
         v.append(f"crop={int(zw) // 2 * 2}:{int(zh) // 2 * 2}:{int(x0)}:{int(y0)},scale={w}:{h}:flags=lanczos")

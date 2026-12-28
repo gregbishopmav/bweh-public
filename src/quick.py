@@ -194,7 +194,8 @@ def names_for(mid, sure_only=False):
 def scored_fresh(d, mid):
     """The scored video is newer than the last change to the score."""
     try:
-        return (d / f"{mid}_scored.mp4").stat().st_mtime >= (d / "score.json").stat().st_mtime
+        import review
+        return review.final_file(mid, d).stat().st_mtime >= (d / "score.json").stat().st_mtime
     except OSError:
         return False
 
@@ -243,7 +244,8 @@ def flow(r):
         tx[3] = ""
     st[4] = "done" if up else "now" if c_done and video_ok else "todo"
     tx[4] = ("on YouTube" if up else "upload it" if fresh else "make it again: you changed the score"
-             if rendered and c_done else "make the video" if c_done and video_ok else "")
+             if rendered and c_done else "make it again: the finished one was moved or deleted" if r.get("final_missing")
+             and c_done and video_ok else "make the video" if c_done and video_ok else "")
     now = next((k for k in (2, 3, 4) if st[k] == "now"), None)
     if (r.get("failed") or r.get("stale")) and not job:
         now = None                              # red comes first: that is the thing to do

@@ -9,9 +9,9 @@ else the whole match):
              (GoPro barrel distortion bends lines near the edges), median over 7 frames: their lean = the roll
   baselines  the mean angle of the near and far baselines from the court fit. The near baseline alone counts aiming
              off-centre (perspective) as tilt (3274 1:10: near -2.4 deg, far -1.3 deg), so both are averaged: with a
-             level camera the two lean opposite ways and the mean is ~0
+             level camera the two lean opposite ways and the mean is ~0 (since 2026-12-27 only when the two differ a lot)
 Since 2026-11-24 (the user: "straighten based on baseline position") the BASELINES decide: a stretch is rotated whenever
-|baseline roll| >= MIN_DEG. The verticals are still measured and logged (they used to have to agree within AGREE_DEG,
+|baseline roll| >= MIN_DEG. The verticals are still measured and logged (they used to have to agree within 1 deg,
 which left most of 3274 tilted). Style (settings.json "straighten"): zoom (default: zoom to fill, no black
 corners; 3.6 deg = 11 %), blur (no zoom, blurred corners), off.
 """
@@ -24,7 +24,10 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-MIN_DEG, AGREE_DEG = 0.5, 1.0     # AGREE_DEG: only in the log now
+# 2026-12-27 (the user, first 2.7K match: "straighten the baseline, as I always will"): the NEAR baseline is made level.
+# The mean with the far one hid a tilt that shows (near 0.4 deg, far 0.0 -> 0.2, under the old 0.5 limit). The mean is
+# used when the two differ by more than SPREAD_DEG (a camera aimed far off-centre), where levelling one tips the other.
+MIN_DEG, SPREAD_DEG = 0.15, 1.2
 HW, HL = 10.97 / 2, 23.77 / 2
 
 
@@ -89,7 +92,7 @@ def baseline_roll(court):
     p = c.to_img(np.array([[-HW, -HL], [HW, -HL], [-HW, HL], [HW, HL]]))
     a1 = math.degrees(math.atan2(p[1, 1] - p[0, 1], p[1, 0] - p[0, 0]))
     a2 = math.degrees(math.atan2(p[3, 1] - p[2, 1], p[3, 0] - p[2, 0]))
-    return (a1 + a2) / 2
+    return a1 if abs(a1 - a2) <= SPREAD_DEG else (a1 + a2) / 2
 
 
 def measure(mid, log=print):
@@ -136,19 +139,53 @@ def zoom_for(deg, w=1920, h=1080):
     return max((w * math.cos(a) + h * math.sin(a)) / w, (w * math.sin(a) + h * math.cos(a)) / h)
 
 
-def vf(mid, t, w=1920, h=1080):
-    """ffmpeg filter (no labels) straightening the stretch at recording time t, or None."""
+_SIZE = {}
+
+
+def size(mid):
+    """(width, height) of the match's recording: the straightened picture keeps its size (2.7K, 4K, 720p...)."""
+    f = ROOT / "work" / str(mid) / f"match_{mid}.mp4"
+    if not f.exists():
+        return 1920, 1080
+    k = (str(f), f.stat().st_mtime)
+    if k not in _SIZE:
+        cap = cv2.VideoCapture(str(f))
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+        _SIZE[k] = (w, h) if w and h else (1920, 1080)
+    return _SIZE[k]
+
+
+def vf(mid, t, w=None, h=None):
+    """ffmpeg filter straightening the stretch at recording time t, or None."""
     st = style(mid)
     deg = roll_at(mid, t)
     if st == "off" or not deg:
         return None
+    if not (w and h):
+        w, h = size(mid)
     rad = math.radians(deg)
     if st == "blur":
-        return (f"split[a][b];[b]scale=iw/8:ih/8,boxblur=8:2,scale={w}:{h},eq=brightness=-0.08[bg];"
-                f"[a]rotate={rad:.5f}:ow=iw:oh=ih:c=none[fg];[bg][fg]overlay=0:0")
+        return (f"split[sa][sb];[sb]scale=iw/8:ih/8,boxblur=8:2,scale={w}:{h},eq=brightness=-0.08[bg];"
+                f"[sa]rotate={rad:.5f}:ow=iw:oh=ih:c=none[fg];[bg][fg]overlay=0:0")
     s = zoom_for(deg, w, h)
     W, H = int(math.ceil(w * s / 2) * 2), int(math.ceil(h * s / 2) * 2)
     return f"rotate={rad:.5f}:ow=iw:oh=ih:bilinear=1,scale={W}:{H},crop={w}:{h}"
+
+
+def level(mid, t):
+    """For a clip that is zoomed by itself (slow-motion replays): (filter, where) with where(x, y) = the place of a
+    point of the recording in the straightened picture, or None when that stretch isn't straightened."""
+    f = vf(mid, t)
+    if not f:
+        return None
+    w, h = size(mid)
+    a, s = math.radians(roll_at(mid, t)), (zoom_for(roll_at(mid, t), w, h) if style(mid) == "zoom" else 1.0)
+
+    def where(x, y):
+        dx, dy = x - w / 2, y - h / 2
+        return (w / 2 + s * (dx * math.cos(a) - dy * math.sin(a)), h / 2 + s * (dx * math.sin(a) + dy * math.cos(a)))
+    return f, where
 
 
 def sheet(mid, data):
