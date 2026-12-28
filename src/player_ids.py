@@ -110,6 +110,7 @@ class Data:
         self.far = pp["xy"][ids, 1] > 0
         self.pt = np.array([c["point"][i] for i in ids])
         self.f = pp["f"][ids]
+        self.pp_xy = np.asarray(pp["xy"])[ids]
         # units: a point's frames in pieces of <= UNIT_S (a clip that runs into a change of ends / a break,
         # 3274 point 153: 38 s, people walking past the baseline); ends are decided per unit
         fr_of = {}
@@ -833,6 +834,107 @@ def run_lineups(D, parts, n, log=print, keep=None, rel=None, rows_of_part=None):
     return total, assign_g, info_all, lineups, var, nxt
 
 
+LOOK_BANDS = [(0.0, .14), (.18, .48), (.50, .72), (.88, 1.0)]         # hat, shirt, shorts, shoes
+LOOK_W = np.repeat([.5, 1., 1., .4], 3) * np.tile([.5, 1.5, 1.5], 4)     # the colour counts more than the brightness
+
+
+def _clothes(j):
+    """The middle colour (Lab) of hat, shirt, shorts and shoes of one crop, from the middle of the body."""
+    im = cv2.cvtColor(P.unjpg(j), cv2.COLOR_BGR2LAB).astype(float)
+    h, w = im.shape[:2]
+    return np.concatenate([np.median(im[int(a * h):int(b * h), int(.3 * w):int(.7 * w)].reshape(-1, 3), 0)
+                           for a, b in LOOK_BANDS]) * LOOK_W
+
+
+def partner_signs(d_near, d_far):
+    """d_*: one row per picture with both partners in it, clothes of a minus clothes of b as labelled now. The light
+    and the background are the same for both, so they cancel out. -> (value per near row, per far row, near axis, far
+    axis): positive = the labels are right, negative = the two are swapped."""
+    unit = lambda v: v / (np.linalg.norm(v) + 1e-9)
+
+    def settle(d, v, hold=None):
+        for _ in range(8):
+            s = np.sign(d @ v)
+            s[s == 0] = 1
+            v = unit((d * s[:, None]).mean(0))
+            if hold is not None:
+                v = unit(v + hold)
+        return v
+    vn = settle(d_near, unit(np.median(d_near, 0)))
+    vf = settle(d_far, vn, vn) if len(d_far) else vn
+    return d_near @ vn, d_far @ vf, vn, vf
+
+
+def settle_partners(D, c, assign, info, log=print):
+    """Who of two partners is who, picture by picture, from their clothes against each other (2026-12-27). The colour
+    models above keep each end apart, and far crops are small with a lot of net and fence in them: they came to tell
+    "the one at the net" from "the one at the baseline", so far partners were swapped on up to 9 in 10 points (3268,
+    3274, 3275, 3277, the first DJI match). Teams and ends are not touched. Partners dressed alike stay as they were."""
+    teams_of = [[tuple(sorted(int(x) for x in t)) for t in (u.get("teams") or PAIRS4[u["pairing"]])] for u in info]
+    X, frames = {}, {}
+    for r in np.nonzero(assign >= 0)[0]:
+        p = int(assign[r])
+        tm = next((t for t in teams_of[D.pt[r]] if p in t), None)
+        if tm is None or len(tm) != 2:
+            continue
+        X[r] = _clothes(c["jpg"][int(D.ids[r])])
+        frames.setdefault((tm, 0 if D.far[r] else 1, int(D.pt[r]), int(D.f[r])), {})[p] = r
+    new, changed = assign.copy(), 0
+    for tm in sorted({k[0] for k in frames}):
+        a, b = tm
+        keys = {h: [k for k, g in frames.items() if k[0] == tm and k[1] == h and len(g) == 2] for h in (0, 1)}
+        if len(keys[1]) < 20:
+            continue
+        d = {h: np.array([X[frames[k][a]] - X[frames[k][b]] for k in keys[h]]).reshape(-1, len(LOOK_W)) for h in (0, 1)}
+        z1, z0, vn, vf = partner_signs(d[1], d[0])
+        for h, z, v in ((1, z1, vn), (0, z0, vf)):
+            if len(z) < 10:
+                continue
+            by = {}
+            for k, val in zip(keys[h], z):
+                by.setdefault(k[2], []).append(val > 0)
+            agree = float(np.mean([max(np.mean(x), 1 - np.mean(x)) for x in by.values()]))
+            typical = float(np.median(np.abs(z)))
+            if typical < 12 or agree < (0.8 if typical >= 30 else 0.88):        # dressed too much alike to tell this way
+                log(f"  partners {a} / {b} {'near' if h else 'far'}: too alike to check by clothes "
+                    f"({agree:.2f}, {typical:.0f})")
+                continue
+            mid = float(np.median([(X[frames[k][a]] + X[frames[k][b]]) @ v / 2 for k in keys[h]]))
+            say = {}                                # unit -> [(frame, row, player)] settled by the clothes
+            for k, val in zip(keys[h], z):
+                if abs(val) >= 0.25 * typical:
+                    g = frames[k]
+                    pa, pb = (a, b) if val > 0 else (b, a)
+                    new[g[a]], new[g[b]] = pa, pb
+                    say.setdefault(k[2], []).extend([(k[3], g[a], pa), (k[3], g[b], pb)])
+            for k, g in frames.items():             # the rest: like the settled picture next to it, else alone
+                if k[0] != tm or k[1] != h or (len(g) == 2 and any(k[3] == q[0] for q in say.get(k[2], []))):
+                    continue
+                near_f = sorted(say.get(k[2], []), key=lambda q: abs(q[0] - k[3]))[:2]
+                if len(near_f) == 2 and abs(near_f[0][0] - k[3]) <= 15:
+                    box = {q[2]: D.pp_xy[q[1]] for q in near_f}
+                    if len(box) == 2:
+                        cost = {p: {q: float(np.hypot(*(D.pp_xy[r] - box[q]))) for q in tm} for p, r in g.items()}
+                        if len(g) == 2:
+                            keep = cost[a][a] + cost[b][b] <= cost[a][b] + cost[b][a]
+                            new[g[a]], new[g[b]] = (a, b) if keep else (b, a)
+                        else:
+                            (p, r), = g.items()
+                            new[r] = a if cost[p][a] <= cost[p][b] else b
+                        continue
+                if len(g) == 1:
+                    (p, r), = g.items()
+                    off = float(X[r] @ v) - mid
+                    if abs(off) >= 0.25 * typical:
+                        new[r] = a if off > 0 else b
+    changed = int((new != assign).sum())
+    log(f"  partners by their clothes: {changed} of {len(X)} pictures changed")
+    return new
+
+
+PARTNERS = __import__("os").environ.get("PID_PARTNERS", "1") == "1"
+
+
 def run(mid, n=None, sheet=True):
     crt = courtmod.load(mid)
     pp = P.load_people(mid, crt)
@@ -903,6 +1005,8 @@ def run(mid, n=None, sheet=True):
         assign, info, lk = link(D, n, res[0], res[1], H)
         total = res[0][0] + res[1][0]
         print(f"  link far -> near: {lk}", flush=True)
+    if PARTNERS and MODE == "joint" and n_on == 4:
+        assign = settle_partners(D, c, assign, info)
     # clear-cut samples (naming pictures): the crop looks clearly more like its player than like anyone else
     C = centroids(D, assign, n, SIGMA)
     sure = []

@@ -520,7 +520,8 @@ def _protected(p):
 
 
 def inbox_scan():
-    """Recordings in the inbox folder: [{mid, input, files, gb, state: new | cutting | cut}] (empty if not set)."""
+    """Recordings in the inbox folder: [{mid, input, files, gb, state: new | copying | stopped | cutting | cut}]
+    (empty if not set)."""
     d = load_settings().get("inbox_dir") or ""
     if not d or not Path(d).is_dir():
         return []
@@ -552,12 +553,24 @@ def inbox_scan():
         it["state"] = ("cutting" if it["mid"] in active else
                        "cut" if (OUT / it["mid"] / "points.csv").exists() else
                        "stopped" if it["mid"] in tried else "new")
+        if it["state"] in ("new", "stopped") and any(_being_copied(f) for f in it["files"]):
+            it["state"] = "copying"
         key = (tuple(it["files"]), sz)
-        if key not in _INBOX_MIN:
-            _INBOX_MIN[key] = _media_minutes(it["files"])
+        if _INBOX_MIN.get(key) is None:     # None is asked again: a file still being copied can't be read yet
+            _INBOX_MIN[key] = None if it["state"] == "copying" else _media_minutes(it["files"])
         it["min"] = _INBOX_MIN[key]
         it["short"] = it["min"] is not None and it["min"] < INBOX_MIN_MINUTES
     return sorted(items, key=lambda x: x["mid"])
+
+
+def _being_copied(f):
+    """True while another program holds the file, as Windows does until a copy is complete. The size can't tell: a
+    copied file has its full size from the first second (2026-12-27: 16 GB DJI parts, minutes each)."""
+    try:
+        with open(f, "rb"):
+            return False
+    except OSError:
+        return True
 
 
 INBOX_MIN_MINUTES = 20      # shorter inbox videos (phone clips, highlights) aren't cut by themselves; Cut it still works
@@ -1515,9 +1528,12 @@ def _media_minutes(paths):
             r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(p)],
                                capture_output=True, text=True, timeout=15,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            tot += float(r.stdout.strip() or 0)
+            m = float(r.stdout.strip() or 0)
         except (OSError, ValueError, subprocess.SubprocessError):
             return None
+        if not m:           # one part can't be read (still being copied, damaged): the length isn't known
+            return None
+        tot += m
     return tot / 60 if tot else None
 
 
@@ -1539,7 +1555,8 @@ def _footage_min(j):
     else:
         inp = Path(j.get("input") or "")
         if inp.is_file():
-            paths = [inp]
+            from autocut import camera_parts
+            paths = camera_parts(inp)       # a DJI recording: every part of it, not only the first
         elif inp.is_dir() and mid:
             paths = sorted(x for x in inp.iterdir() if x.suffix.lower() in (".mp4", ".mov") and mid in x.stem)
     m = _media_minutes(paths) if paths else None
@@ -1758,6 +1775,12 @@ def new_match_job(body):
     start = 0.0 if confirm else None
     if inp and Path(inp).exists():
         inp = str(Path(inp).resolve())
+        if Path(inp).is_file():
+            from autocut import camera_parts
+            late = [f.name for f in camera_parts(inp) if _being_copied(f)]
+            if late:
+                raise ValueError(f"{', '.join(late)} is still being copied, or another program has it open. "
+                                 "Try again when that's done.")
         if info.get("kind") == "folder" and Path(inp).is_file():
             inp = str(Path(inp).parent)          # one GoPro chapter picked: use its folder + recording id
     mid = mid or (info.get("mid") if info.get("kind") == "folder" else None)
@@ -1812,6 +1835,8 @@ def _boost_fallback(j, env, attempt, rc, log):
     re-run went through); after a second crash the rest of this match runs on the processor and the pack is off."""
     if j.get("task"):
         return env
+    if str(j.get("step") or "").startswith("Preparing"):
+        return env      # joining the files uses neither: a missing or unfinished file isn't their fault (2026-12-27)
     try:
         import boosts
         import speed_pack

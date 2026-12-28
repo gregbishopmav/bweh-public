@@ -3191,8 +3191,10 @@ class LibraryPage(QWidget):
             self.inbox_b.show()
         else:
             busy = sum(1 for it in inbox if it["state"] == "cutting")
+            coming = [it for it in inbox if it["state"] == "copying"]
             self.inbox_l.setText(th(f"<b>Inbox</b> <span style='color:#5a6578'>({esc(d)}):</span> "
-                                 + (f"{busy} being cut." if busy else "nothing new. Drop the next match's footage here.")))
+                                 + (f"{esc(', '.join(it['mid'] for it in coming))} is still being copied." if coming else
+                                    f"{busy} being cut." if busy else "nothing new. Drop the next match's footage here.")))
             self.inbox_b.hide()
 
     def process_inbox(self):
@@ -4767,6 +4769,13 @@ class PlayersDialog(QDialog):
                 self.names.update({str(k): v for k, v in qn.items()})
                 self.nm_pair, self.by_score = None, False
                 self.quick_ok = bool(all_ and self.at)
+            else:                       # not everybody was found again: keep to the ones that were, fill in the rest
+                qn, qserver, _ = rw.win.app.quick.names_for(m.mid, sure_only=True)
+                if qn:
+                    b2, a2 = m.names_from_lineups(known=qn)
+                    self.names.update(b2 or {k: "" for k in best or {}})
+                    self.names.update({str(k): v for k, v in qn.items()})
+                    self.nm_pair, self.by_score = ([b2, a2] if b2 and a2 else None), False
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(QLabel(th(f"Detected: <b>{esc(P.get('format'))}</b> (confidence "
@@ -9841,14 +9850,15 @@ class MainWindow(QMainWindow):
 
     def _auto_inbox(self, items):
         """New footage in the inbox starts cutting by itself once the copy has finished: its size has not changed for
-        AUTO_STABLE_S seconds (the user 2026-12-02: start while I'm still putting the camera away). Settings can turn
+        AUTO_STABLE_S seconds, no program holds it any more and its length can be read (the user 2026-12-02: start while I'm still putting the camera away). Settings can turn
         it off; the Library's Cut it button stays."""
         if not self.app.load_settings().get("auto_cut_inbox", True):
             return
         seen = getattr(self, "_inbox_seen", {})
         now = time.time()
         for it in items or []:
-            if it.get("state") != "new" or it.get("short"):     # stopped before / a short clip: Cut it only
+            # still being copied / stopped before / a short clip or an unreadable file: Cut it only
+            if it.get("state") != "new" or it.get("short") or it.get("min") is None:
                 seen.pop(it["mid"], None)
                 continue
             try:

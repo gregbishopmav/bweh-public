@@ -1061,12 +1061,12 @@ class Match:
                 self.auto_segments()
         self.save()
 
-    def names_from_lineups(self):
+    def names_from_lineups(self, known=None):
         """Player names from the "Who played" rows, matched to the video's people: every person must play in exactly
         the line-ups the rows say, and each row's two teams should be pairs the video saw in that part. Naming one
         person settles the rest, but the video can't tell e.g. the two people who stayed all evening apart by name, so
-        -> (best {id: name}, the next-best other way round or None), or (None, None) when the rows don't fit."""
-        import itertools
+        -> (best {id: name}, the next-best other way round or None), or (None, None) when the rows don't fit.
+        known: {id: name} that is sure already (the Quick questions): only namings that keep to it."""
         rows = [r for r in self.lineups_told() if any(str(x).strip() for t in r.get("teams") or [] for x in t)]
         P = self.players or {}
         if not rows or not P.get("players"):
@@ -1128,9 +1128,21 @@ class Match:
         sols = [(sc, a) for sc, a in sols if all({a[p] for p in pt} == set(g[0]) for g, pt in zip(groups, parts))]
         if not sols:
             return None, None
+        told = {int(p): key(x) for p, x in (known or {}).items() if str(x).strip()}
+        if told:
+            sols = [(sc, a) for sc, a in sols if all(a.get(p) == x for p, x in told.items())]
+            if not sols:
+                return None, None
         sols.sort(key=lambda z: -z[0])
         best = sols[0]
-        alt = next((s_ for s_ in sols[1:] if s_[0] >= best[0] - 0.5 and s_[1] != best[1]), None)
+        others = [s_ for s_ in sols[1:] if s_[0] >= best[0] - 0.5 and s_[1] != best[1]]
+        alt = others[0] if others else None
+        if len(groups) == 1 and others and not told:
+            # one line-up: "the other way around" = the two teams change places (2026-12-27; the next in line only
+            # swapped two partners). It is also the one the typed score can decide.
+            T = [set(t) for t in (self.players or {}).get("teams") or [] if len(t) == 2]
+            here = lambda a: [{a.get(p) for p in t} for t in T]
+            alt = next((s_ for s_ in others if len(T) == 2 and here(s_[1]) == here(best[1])[::-1]), alt)
         out = lambda a: {str(p): disp[n] for p, n in a.items()}
         return out(best[1]), (out(alt[1]) if alt else None)
 

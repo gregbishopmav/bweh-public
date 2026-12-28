@@ -20,6 +20,9 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 - **Clean up raw files** also takes the small .LRF previews a DJI camera writes next to each video.
 
+
+- **Fixed a bug with accidental partner swaps:** two teammates could trade names on the far side of the net.
+
 ---
 
 ## 2026.12.24 — Four steps, and questions while it cuts

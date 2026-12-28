@@ -115,11 +115,12 @@ def _follow(boxes, rows, known, fps, t, scale):
     return paths
 
 
-def match_people(ans, dets, dp, teams=None, fps=15.0, scale=3.0):
+def match_people(ans, dets, dp, teams=None, fps=15.0, scale=3.0, sure_only=False):
     """The names given in the quick picture -> {player number: name}, server's number. dets: people.npy rows,
     dp: {row: player number} (player_ids.json). Players have numbers only inside the clips, and the picture is often a
     little before the first one: everybody in the picture is followed into it. Anything unclear (two names on one
-    player, somebody lost, two answers about as likely) -> ({}, None): the Players window asks instead."""
+    player, somebody lost, two answers about as likely) -> ({}, None): the Players window asks instead. sure_only: the
+    names that are clear are given anyway, for that window to start from."""
     import numpy as np
     ppl, t = ans.get("people") or [], ans.get("people_t")
     if t is None or not any(str(p.get("name") or "").strip() for p in ppl):
@@ -143,24 +144,31 @@ def match_people(ans, dets, dp, teams=None, fps=15.0, scale=3.0):
             lost.append(i)                      # not followed in that point (cut off by the picture's edge, hidden)
             pid = None
         elif votes[pid] < 0.8 * sum(votes.values()) or pid in pids:
-            return {}, None
+            if not sure_only:
+                return {}, None
+            if pid in pids:                     # two names on one player: neither is sure
+                pids[pids.index(pid)] = None
+            pid = None
         pids.append(pid)
     if len(lost) == 1 and len(ppl) == 4 and len(everyone - set(pids)) == 1:
         pids[lost[0]] = (everyone - set(pids)).pop()      # three are clear: the fourth is who is left
         lost = []
-    if any(str(ppl[i].get("name") or "").strip() for i in lost):
+    if any(str(ppl[i].get("name") or "").strip() for i in lost) and not sure_only:
         return {}, None
     taken = {x for x in pids if x is not None}
     far = {x for x, p in zip(pids, ppl) if x is not None and p.get("far")}
     out = {x: str(p["name"]).strip() for x, p in zip(pids, ppl) if x is not None and str(p.get("name") or "").strip()}
     server = next((x for x, p in zip(pids, ppl) if x in out and p.get("server")), None)
     # the two at one end must be partners in that first point, or somebody was mixed up on the way
-    if teams and len(taken) == 4 and {frozenset(far), frozenset(taken - far)} != {frozenset(map(int, x)) for x in teams}:
+    pairs = {frozenset(map(int, x)) for x in teams or []}
+    if teams and len(taken) == 4 and {frozenset(far), frozenset(taken - far)} != pairs:
         return {}, None
+    if sure_only and any(g & far and g & (taken - far) for g in pairs):
+        return {}, None                         # one pair on both ends: somebody was mixed up
     return out, server
 
 
-def names_for(mid):
+def names_for(mid, sure_only=False):
     """(names {player number: name}, server's number, everybody found) for a finished cut."""
     a = answers(mid)
     n = sum(1 for p in a.get("people") or [] if str(p.get("name") or "").strip())
@@ -176,7 +184,7 @@ def names_for(mid):
         P = P[P[:, 5] > CONF]                 # the numbering player_ids.json uses (first_serve.py)
         dp = {int(k): int(v) for k, v in (ids.get("det_player") or {}).items()}
         q = next((x for x in ids.get("points") or [] if x.get("teams")), None) or (ids.get("pairing_runs") or [{}])[0]
-        names, server = match_people(a, P, dp, q.get("teams"))
+        names, server = match_people(a, P, dp, q.get("teams"), sure_only=sure_only)
     except Exception:  # noqa: BLE001
         return {}, None, False
     return names, server, len(names) == n and n >= int(ids.get("n_players") or 4)
