@@ -4,6 +4,18 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.28.2 — Newer AMD speed-up, for more Radeon cards
+
+- **The AMD Radeon speed-up now uses AMD's newest version** of the AI engine. The download is less than half the size (about 2 GB instead of 4.5). It needs Windows 11 and a recent AMD driver.
+
+- **More Radeon cards can use it:** the RX 9050, 9060, 7600, 7700 XT, 7800 XT, 7900 GRE and 7900 XT join the 9060 XT, 9070, 7700 and 7900 XTX. If it doesn't work on yours, Bweh says why and you can use DirectX.
+
+- **A better check before a graphics card is used:** Bweh now also finds the players in real pictures on your card and compares them with what the processor finds.
+
+- **PCs with two Radeon chips:** Bweh picks the graphics card, not the one built into the processor.
+
+---
+
 ## 2026.12.28.1 — AMD Radeon speed-up fix
 
 - **AMD Radeon speed-up:** on some cards the setup stopped and blamed the graphics driver, even with the newest one. The driver was fine: one fast calculation mode gives wrong answers on those cards. Bweh now uses the exact mode there, which is somewhat slower but still much faster than the processor. If it didn't work for you, open *Speed boosts* and add it again.

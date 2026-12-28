@@ -10463,7 +10463,7 @@ class MainWindow(QMainWindow):
             f"{speed_pack.PACK[kind].get('promise', 'a match takes about as long to cut as it took to play')}."
             f"\n\nWhat gets downloaded: the graphics-card version of the AI "
             f"engine Bweh uses ({speed_pack.PACK[kind]['maker']}), about {d.get('gb', 0):.1f} GB from {d.get('host')}, "
-            f"once. It runs as a job (Jobs tab); then a quick check makes sure your card gives the same answers as the "
+            f"once. It runs as a job (Jobs tab); then a check makes sure your card gives the same answers as the "
             f"processor before Bweh uses it.{rtx}\n\nBefore you download: {speed_pack.PACK[kind]['help'][0].lower() + speed_pack.PACK[kind]['help'][1:]}")
         dl = m.addButton("Download it", QMessageBox.AcceptRole)
         m.addButton("Not now", QMessageBox.RejectRole)

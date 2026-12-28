@@ -52,8 +52,8 @@ BOOSTS = [
      "setup": "about 10 min (2.5 GB download)", "setup_min": 10, "tested": True, "fits": "nvidia",
      "what": "Runs Bweh's AI models on your NVIDIA card instead of the processor. This is the big step."},
     {"id": "amd", "title": "AMD Radeon card speed-up", "base": "cpu", "minutes": 48, "pack": "amd",
-     "setup": "about 15 min (4.5 GB download)", "setup_min": 15, "tested": False, "fits": "amd_list",
-     "what": "Runs Bweh's AI models on your Radeon card with AMD's own software. Needs AMD driver 26.2.2 or newer.", "guess": True},
+     "setup": "about 20 min (2 GB download, then a long first check)", "setup_min": 20, "tested": False, "fits": "amd_list",
+     "what": "Runs Bweh's AI models on your Radeon card with AMD's own software. Needs Windows 11 and a recent AMD driver.", "guess": True},
     {"id": "directx", "title": "DirectX speed-up (AMD / Intel)", "base": "cpu", "minutes": 75, "pack": "directx",
      "setup": "about 5 min (small download, then the models are converted)", "setup_min": 5, "tested": True,
      "fits": "dx", "what": "Runs Bweh's AI models on your graphics card through DirectX, which works with most AMD and Intel cards."},
@@ -264,7 +264,7 @@ def _expect(b, p, st):
                   "by itself afterwards")
         return t, "Measured on an RTX 4060. A slower or older card takes longer."
     if i == "amd":
-        return t, "A rough guess: Bweh hasn't been run on a real AMD card yet."
+        return t, "A rough guess: no full match has been timed on a Radeon card yet."
     if i == "directx":
         if built_in(p["card"]):
             return ("depends on the graphics chip. Yours is built into the processor, and those are often no faster: "
@@ -285,7 +285,12 @@ def _row(b, p, st, busy, using):
     s, bid, pack = st.get(b["id"], {}), b["id"], b.get("pack")
     status, note = s.get("status", ""), s.get("note", "")
     mine = note == "switched off by you"
+    old = False
     if pack:
+        import speed_pack
+        old = speed_pack.outdated(pack)
+        if old and p["pack"] != pack:              # downloaded by an older Bweh, not in use: get the new one
+            status, note, mine = "", "", False
         ready, inuse = pack in p["installed"], p["pack"] == pack
     else:
         ready, inuse = folder(bid).is_dir() and bool(s.get("checked")), active() == bid
@@ -297,7 +302,6 @@ def _row(b, p, st, busy, using):
         if pack and using is False:
             text, tone, act = "Ready: restart Bweh to use it", "blue", ""
         elif pack:
-            import speed_pack
             act = "off" if speed_pack.active() == pack else ""        # built into this copy: nothing to switch off
     elif ready and (pack or mine or status == "working"):
         text, act = "Switched off", "on"
@@ -316,7 +320,9 @@ def _row(b, p, st, busy, using):
                f"models about {s['speed']:.2g}x as fast as {than}.")
     return {"id": bid, "title": b["title"], "what": b["what"], "setup": b["setup"], "long": bool(b.get("long")),
             "tested": bool(b["tested"]), "state": text, "tone": tone, "act": act, "why": why, "expect": exp,
-            "basis": basis, "checked": chk, "active": inuse, "pack": pack or "", "hint": "", "group": "other",
+            "basis": basis, "checked": chk, "active": inuse, "pack": pack or "",
+            "hint": ("AMD has a newer version. To get it: switch this off, restart Bweh, then add it again."
+                     if old and inuse and act == "off" else ""), "group": "other",
             "failed": status == "off" and not mine and not NOT_ITS_FAULT.search(note)}
 
 
@@ -367,7 +373,7 @@ def listing(busy=(), using=None):
         o["hint"] = "Only for cutting without the graphics card. Bweh stops using it once the card's speed-up is on."
     a = rows.get("amd")
     if a and pack == "directx":
-        a["hint"] = "Used instead of DirectX. Probably faster, but not tried on a real AMD card yet."
+        a["hint"] = "Used instead of DirectX. Probably faster, but no full match has been cut on a Radeon card yet."
     out = [r for g in ("now", "next", "other") for r in rows.values() if r["group"] == g]
 
     card = re.sub(r"\s*\((r|tm)\)", "", p["card"] or "", flags=re.I)

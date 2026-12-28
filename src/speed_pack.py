@@ -3,7 +3,8 @@
 A shared copy ships PyTorch for the processor only (small download). The first time it starts, the app looks at the
 PC's graphics card and offers the matching download:
     nvidia   NVIDIA card: PyTorch 2.6.0 + CUDA 12.4 from download.pytorch.org (the version the main PC runs)
-    amd      AMD card on AMD's PyTorch-for-Windows list: PyTorch 2.9.1 + ROCm 7.2.1 from repo.radeon.com
+    amd      AMD card on AMD's PyTorch-for-Windows list: PyTorch 2.15.0 + ROCm 10.2.0 from
+             stable.repo.amd.com, only the parts for that card's chip (amd_pip)
     directx  any other DirectX 12 card (older AMD, Intel): ONNX Runtime with DirectML from pypi.org (~0.1 GB); the
              app then converts its networks to ONNX on this PC (export) into runtime\\packs\\directx\\models
              (2026-12-14; same answers within 0.3 px / 1e-5 on the main PC; gpu.yolo_model, ballnet.OnnxNet).
@@ -41,7 +42,6 @@ PACKS = RUNTIME / "packs"
 ACTIVE = PACKS / "active.txt"
 _NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
-_AMD_REL = "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/"
 PACK = {
     "nvidia": {
         "title": "NVIDIA graphics card",
@@ -54,17 +54,12 @@ PACK = {
     },
     "amd": {
         "title": "AMD Radeon graphics card",
-        "gb": 4.5, "host": "repo.radeon.com",
-        "pip": [_AMD_REL + f for f in (
-            "rocm_sdk_core-7.2.1-py3-none-win_amd64.whl",
-            "rocm_sdk_devel-7.2.1-py3-none-win_amd64.whl",
-            "rocm_sdk_libraries_custom-7.2.1-py3-none-win_amd64.whl",
-            "rocm-7.2.1.tar.gz",
-            "torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
-            "torchvision-0.24.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl")],
+        "gb": 2.0, "host": "stable.repo.amd.com", "ver": "2.15.0+rocm10.2.0",
+        "pip": [],                                             # depends on the card: amd_pip()
         "maker": "PyTorch, built by AMD for Radeon cards",
-        "help": "Your AMD graphics driver must be version 26.2.2 or newer. Bweh doesn't install drivers: if yours "
-                "is older, update it first with AMD Software: Adrenalin Edition (amd.com)."
+        "help": "Your AMD graphics driver should be recent: AMD made this version for Windows 11 and driver 26.11.2 or "
+                "so. Bweh doesn't install drivers: if yours is older, update it first with AMD Software: Adrenalin "
+                "Edition (amd.com).",
     },
     "directx": {
         "title": "graphics card (DirectX)",
@@ -80,8 +75,31 @@ PACK = {
 # DirectX (2026-12-14): the models Bweh converts for ONNX Runtime + DirectML after the download (src-relative)
 DX_MODELS = [SRC / "yolov8m.pt", ROOT / "work" / "thirdparty" / "artifacts" / "pose" / "yolo11m-pose.pt",
              ROOT / "work" / "models" / "yolo11x-pose.pt"]
-# AMD's list for PyTorch on Windows (ROCm 7.2.1): gfx1200/1201 (RX 9000) and gfx1100/1101 as named by AMD.
-AMD_OK = re.compile(r"RX\s*9060\s*XT|RX\s*9070|RX\s*7900\s*XTX|RX\s*7700(?!\s*XT)|AI\s*PRO\s*R9700|PRO\s*W7900", re.I)
+# AMD's list for PyTorch on Windows (ROCm 10.2.0, 2026-12-28), desktop cards: the chip name AMD's downloads go by.
+# Laptop chips (RX 7600M, 7700S, ...) aren't on it. Until 2026-12-28 Bweh used ROCm 7.2.1 from repo.radeon.com, where
+# AMD stopped adding versions in March 2026.
+AMD_GFX = [("gfx1201", r"RX\s*9070|PRO\s*R9700"), ("gfx1200", r"RX\s*90[56]0"),
+           ("gfx1100", r"RX\s*7900\s*(XTX?|GRE)|PRO\s*W7[89]00"), ("gfx1101", r"RX\s*7[78]00|PRO\s*W7700"),
+           ("gfx1102", r"RX\s*7600")]
+
+
+def amd_gfx(name):
+    """The AMD chip ("gfx1201") of a card AMD's PyTorch runs on, or "". BWEH_AMD_GFX: tests on another Radeon."""
+    if os.environ.get("BWEH_AMD_GFX"):
+        return os.environ["BWEH_AMD_GFX"]
+    return next((g for g, pat in AMD_GFX if re.search(rf"(?:{pat})(?![\dMS])", name, re.I)), "")
+
+
+def amd_pip(gfx):
+    """pip's list for one chip. Without the two device packages for torch and torchvision a cut fails on real pictures
+    ("invalid device function") although the networks themselves run."""
+    ver, tv, rocm = PACK["amd"]["ver"], "0.29.2+rocm10.2.0", "10.2.0"
+    fam = "gfx12-0" if gfx.startswith("gfx120") else "gfx110x" if gfx.startswith("gfx110") else ""
+    return ([f"torch=={ver}", f"amd-torch-device-{gfx}=={ver}"] + ([f"amd-torch-device-{fam}=={ver}"] if fam else [])
+            + [f"torchvision=={tv}", f"amd-torchvision-device-{gfx}=={tv}", f"rocm=={rocm}", f"rocm-sdk-core=={rocm}",
+               f"rocm-sdk-libraries=={rocm}", f"rocm-sdk-device-{gfx}=={rocm}", "rocm-bootstrap==0.3.0", "sympy==1.14.0",
+               "--index-url", "https://stable.repo.amd.com/rocm/whl-next/"])
+
 
 SITECUSTOMIZE = '''# Bweh: put the active speed pack (graphics-card PyTorch) and speed boost first on the import path. Written by src/speed_pack.py.
 import os, sys
@@ -99,6 +117,11 @@ def _bweh_pack():
     d = v if os.path.isabs(v) else os.path.join(base, v)
     if v and os.path.isdir(d) and d not in sys.path:
         sys.path.insert(0, d)
+        try:                              # AMD: only the card the pack is for (not the Radeon built into the processor)
+            with open(os.path.join(d, "hip_device.txt"), encoding="utf-8") as f:
+                os.environ.setdefault("HIP_VISIBLE_DEVICES", f.read().strip())
+        except OSError:
+            pass
 def _bweh_boost():
     # a speed boost (boosts.py) goes before the pack: boost.txt names it, BWEH_BOOST=none / <id> overrides
     base = os.path.join(sys.prefix, "packs")
@@ -156,7 +179,7 @@ def suggest(names):
         if "nvidia" in n.lower():
             return "nvidia", n, ""
     for n in names:
-        if AMD_OK.search(n):
+        if amd_gfx(n):
             return "amd", n, ""
     for n in names:
         if re.search(r"\bamd\b|radeon|intel", n, re.I) and not re.search(r"microsoft|basic display|virtual", n, re.I):
@@ -164,8 +187,21 @@ def suggest(names):
     return None, "", "No graphics card found that can speed up the AI models, so the processor does the work."
 
 
+def outdated(kind):
+    """A pack on the disk that an older Bweh downloaded, for which there's a newer version now (AMD, 2026-12-28)."""
+    ver = PACK.get(kind, {}).get("ver")
+    if not ver or not (PACKS / kind).is_dir():
+        return False
+    try:
+        return (PACKS / kind / "version.txt").read_text(encoding="utf-8").strip() != ver
+    except OSError:
+        return True
+
+
 def installed():
-    return sorted(p.name for p in PACKS.iterdir() if p.is_dir() and not p.name.endswith(".new")) if PACKS.is_dir() else []
+    """Packs on the disk; an outdated one counts only while it's in use (else it is downloaded again)."""
+    return sorted(p.name for p in PACKS.iterdir() if p.is_dir() and not p.name.endswith(".new")
+                  and (not outdated(p.name) or p.name == active())) if PACKS.is_dir() else []
 
 
 def active():
@@ -205,7 +241,7 @@ def check():
         sys.path.insert(0, str(SRC))
         import ballnet
         W, H = ballnet.net_size(0.5)
-        nets.append(("ball (WASB)", ballnet.load(dev="cpu").float().eval(), torch.rand(1, 9, H, W)))
+        nets.append(("ball (WASB)", ballnet.load(dev="cpu").float().eval(), torch.rand(4, 9, H, W)))
     except Exception as ex:  # noqa: BLE001
         print(f"  (ball network skipped: {ex})", flush=True)
     if not nets:
@@ -244,11 +280,61 @@ def check():
                 torch.cuda.synchronize()
                 speed = tc / max((time.time() - t) / 10, 1e-6)
             m.cpu()
+    half_ok = _check_pictures(half_ok)
     if not half_ok:
         print("HALF OFF: half precision gives different answers on this card, so Bweh uses full precision on it "
               "(right, a little slower)", flush=True)
     print(f"CHECK OK {card} | about {speed:.0f}x faster than the processor", flush=True)
     return card, speed
+
+
+def _check_pictures(half):
+    """Real pictures through the whole detector, at a cut's image and batch size (2026-12-28: the check above passed on
+    a Radeon while every real picture failed, a part of torchvision was missing). The boxes must match the processor's.
+    -> half precision still fine? Raises when full precision fails too."""
+    import boosts
+    import torch
+    from ultralytics import YOLO
+    pics = boosts._sample_frames(8, (720, 1280))
+    if not pics:
+        raise RuntimeError("no sample pictures to check with")
+    for stem, n, kw in (("yolov8m", 32, {"classes": [0], "conf": 0.15}), ("yolo11m-pose", 8, {"conf": 0.25})):
+        w = boosts.YMODELS[stem]
+        if not w.exists():
+            continue
+
+        def go(**d):
+            m = YOLO(str(w))
+            k = n if d["half"] or d["device"] == "cpu" else n // 2           # as gpu.batch
+            fr = pics if d["device"] == "cpu" else (pics * (n // len(pics)))[:k]
+            return [boosts._boxes([r])[0] for r in m.predict(fr, imgsz=1280, verbose=False, **kw, **d)]
+        ref = go(device="cpu", half=False)
+        if not sum(map(len, ref)):
+            raise RuntimeError(f"{stem} found nobody in the sample pictures")
+        for h in ([True, False] if half else [False]):
+            got = go(device=0, half=h)
+            ok, a, b, px = boosts.compare((ref * (len(got) // len(ref) + 1))[:len(got)], got)
+            print(f"  {stem}, pictures: processor {a}, card {b} found, {px:.2f} px apart ({'half' if h else 'full'})",
+                  flush=True)
+            if ok:
+                break
+            half = False
+        if not ok:
+            raise RuntimeError(f"{stem} finds different players on the graphics card ({b} instead of {a}), so it isn't "
+                               "safe to use")
+        torch.cuda.empty_cache()
+    return half
+
+
+def pick(gfx):
+    """Print which AMD card to use ('DEVICE n'): the one with this chip, else the one with the most memory."""
+    import torch
+    d = [(torch.cuda.get_device_properties(i), i) for i in range(torch.cuda.device_count())]
+    for p, i in d:
+        print(f"  AMD card {i}: {p.name}, {getattr(p, 'gcnArchName', '')}, {p.total_memory / 1e9:.0f} GB", flush=True)
+    if not d:
+        raise RuntimeError("PyTorch can't see the graphics card (is the graphics driver up to date?)")
+    print("DEVICE", max(d, key=lambda x: (str(getattr(x[0], "gcnArchName", "")).startswith(gfx), x[0].total_memory))[1])
 
 
 def export(dest):
@@ -435,8 +521,21 @@ def _install(kind):
     if free < PACK[kind]["gb"] * 3:
         raise RuntimeError(f"not enough free disk space: about {PACK[kind]['gb'] * 3:.0f} GB needed, {free:.0f} GB free")
     say("STEP", f"Downloading the {PACK[kind]['title']} speed-up from {PACK[kind]['host']}")
-    _pip(["--target", str(new)] + PACK[kind]["pip"], PACK[kind]["gb"])
-    env = {k: v for k, v in os.environ.items() if k not in ("BWEH_TGPU", "BWEH_CUDA")} | {"BWEH_PACK": str(new)}
+    gfx = next((g for g in map(amd_gfx, cards()) if g), "") if kind == "amd" else ""
+    if kind == "amd" and not gfx:
+        raise RuntimeError("AMD's PyTorch doesn't support this graphics card")
+    _pip(["--target", str(new)] + (amd_pip(gfx) if gfx else PACK[kind]["pip"]), PACK[kind]["gb"])
+    if PACK[kind].get("ver"):
+        (new / "version.txt").write_text(PACK[kind]["ver"], encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k not in ("BWEH_TGPU", "BWEH_CUDA", "BWEH_HALF", "HIP_VISIBLE_DEVICES")}
+    env |= {"BWEH_PACK": str(new), "BWEH_BOOST": "none"}
+    if gfx:
+        r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "pick", gfx], cwd=str(SRC),
+                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, env=env)
+        print(r.stdout.strip(), flush=True)
+        n = re.search(r"^DEVICE (\d+)", r.stdout, re.M)
+        if n:                                      # none: the self-check below says what's wrong
+            (new / "hip_device.txt").write_text(n.group(1), encoding="utf-8")
     if kind == "directx":
         r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "export", str(new / "models")],
                            cwd=str(SRC), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
@@ -448,7 +547,7 @@ def _install(kind):
             shutil.rmtree(new, ignore_errors=True)
             raise RuntimeError("converting the models failed, so the app keeps using the processor. "
                                f"({(r.stdout.strip().splitlines() or ['no answer'])[-1][:300]})")
-    say("STEP", "Checking that it gives the same answers as the processor")
+    say("STEP", "Checking that it gives the same answers as the processor (can take 15 minutes the first time)")
     r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "check"]
                        + ([str(new / "models")] if kind == "directx" else []), cwd=str(SRC),
                        capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
@@ -471,7 +570,7 @@ def _install(kind):
 
 def on(kind):
     """Switch a pack that is already on the disk back on."""
-    if kind not in PACK or not (PACKS / kind).is_dir():
+    if kind not in PACK or not (PACKS / kind).is_dir() or outdated(kind):
         raise RuntimeError("it isn't on this PC any more: download it again")
     ACTIVE.write_text(kind, encoding="utf-8")
     _note(kind, status="working", note="")
@@ -498,6 +597,8 @@ def main(argv):
             install(argv[1])
         elif argv[0] == "check":
             check_dx(argv[1]) if len(argv) > 1 else check()
+        elif argv[0] == "pick" and len(argv) > 1:
+            pick(argv[1])
         elif argv[0] == "export" and len(argv) > 1:
             export(argv[1])
         elif argv[0] == "off":
