@@ -197,11 +197,15 @@ def render(stitched, pts, out, tmp):
         except Exception as ex:  # noqa: BLE001  (never stop a render over this)
             print(f"tilt not measured: {ex}", flush=True)
     cap = gpu.fps_cap(stitched)                    # a 120 fps recording makes a 60 fps video
-    for i, (s, e, _) in enumerate(pts):
+    names = []
+    for s, e, _ in pts:
         vf = straighten.vf(mid, s)                 # tilted camera stretch: rotated + zoomed (straighten.py), else None
         tag = "" if vf is None else f"_r{straighten.roll_at(mid, s):+.1f}{straighten.style(mid)[0]}"
-        seg = tmp / f"seg_{s:09.2f}_{e:09.2f}{tag}.mp4"   # keyed by time, so re-runs with other points never reuse stale ones
-        if not seg.exists():
+        names.append((vf, tmp / f"seg_{s:09.2f}_{e:09.2f}{tag}.mp4"))   # keyed by time, so re-runs with other points never reuse stale ones
+    from review import whole_clips
+    whole = whole_clips([(seg, e - s) for (_, seg), (s, e, _) in zip(names, pts) if seg.exists()])
+    for (vf, seg), (s, e, _) in zip(names, pts):
+        if seg not in whole:
             # NVENC needs a newer NVIDIA driver (>= 610) than this PC has; libx264 with CUDA decode runs ~4x real time
             sh(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *gpu.hw(), "-ss", f"{s:.3f}", "-i", stitched,
                 "-t", f"{e - s:.3f}", "-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else []),
@@ -584,6 +588,14 @@ def main():
                 print("  " + line, flush=True)
         except Exception as ex:  # noqa: BLE001
             print(f"visual end skipped: {ex!r}", flush=True)
+    import rally_on
+    if rally_on.ON and not a.no_pose and not a.legacy_cut and pts:       # 2026-12-28
+        try:
+            pts, rep = rally_on.extend(mid, pts)
+            for line in rep:
+                print("  " + line, flush=True)
+        except Exception as ex:  # noqa: BLE001  (never lose the cut over this optional step)
+            print(f"rally still on: not checked: {ex!r}", flush=True)
     import vcut as _vc
     if a.more_points and not _vc.ADD_ON and a.no_render and not a.start and not a.tag:
         # first pass (looking for the match start, nothing rendered): the cut from the start picked next re-runs this

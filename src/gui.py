@@ -3071,8 +3071,8 @@ class LibraryPage(QWidget):
             return
         if QMessageBox.question(self, APP_NAME, f"Free up {sum(sp.values()) / 1e9:.1f} GB by removing the full recording "
                                 f"of {len(sp)} matches?\n\nThe finished videos, your marks and fixes, and everything "
-                                "the app worked out stay: you can still watch, review and upload them. Cutting them "
-                                "again or making the scored videos again needs the full recording: More ▾ → Get the "
+                                "the app worked out stay: you can still watch them, change marks and upload them. "
+                                "Changing points or clips, cutting them again or making the scored videos again needs the full recording: More ▾ → Get the "
                                 "full recording back makes it again, if the original video or link is still there."
                                 "\n\nThey go to the Recycle "
                                 "Bin (Windows asks first if they're too big for it). Your own footage folders are not "
@@ -6660,6 +6660,10 @@ class ReviewWindow(QMainWindow):
         self._refresh_undo()
         if getattr(self, "_rescoring", False):   # the new score is on its way: only move the selection for now
             self._select_row()
+            if hasattr(self, "tline"):           # ... and the clip with the handles, or a drag would trim the next point
+                w = self.m.data.get("winners") or {}
+                d = self.vp.player.duration() / 1000.0 if self.raw_mode else None
+                self.tline.set_data(self.m.points, self.m.added, {int(k) for k in w if str(k).isdigit()}, self.cur, d or None)
             return
         self._draw()
 
@@ -6714,6 +6718,7 @@ class ReviewWindow(QMainWindow):
 
     def _draw(self):
         self._won = {}
+        self._row_times()
         if hasattr(self, "rmbtn"):
             self.rmbtn.setVisible(self.cur in self.m.added)
         self._refresh_tl()
@@ -7312,7 +7317,8 @@ class ReviewWindow(QMainWindow):
         watched = int(self.m.data.get("watched", -1))
         mins = max(1, round(sum(self.m.points[k][1] - self.m.points[k][0] for k in kept) / 60))
         vid = self.m.final_file()
-        rendered = vid.exists() and self.m.store.exists() and vid.stat().st_mtime >= self.m.store.stat().st_mtime
+        import review
+        rendered = review.final_fresh(self.m.mid, self.m.out)
         fix = ""
         if n:
             self._step = "check"
@@ -7479,6 +7485,14 @@ class ReviewWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             pass
 
+    def _row_times(self):
+        """The recording times in the list after a clip's start was moved."""
+        for i, ((s, _), off) in enumerate(zip(self.m.points, self.m.offsets)):
+            it = self.tree.topLevelItem(i)
+            tx = f"{hms(off)} · {hms(s, True)}"
+            if it is not None and it.text(1) != tx:
+                it.setText(1, tx)
+
     def _fill_rows(self):
         """One row per point, then the final score."""
         m = self.m
@@ -7496,8 +7510,24 @@ class ReviewWindow(QMainWindow):
         self.final_item.setFlags(Qt.ItemIsEnabled)
         self.tree.addTopLevelItem(self.final_item)
 
+    def _no_recording(self):
+        """Without the full recording the review plays the points video, which can't be made again: a changed point list
+        would play later points at the wrong place, so clips stay as they are (2026-12-28)."""
+        if self.raw_file.exists():
+            return False
+        QMessageBox.information(self, APP_NAME, "Changing points or clips needs the full recording, which isn't there any "
+                                                "more. Get it back first: Library → More ▾ → Get the full recording back. "
+                                                "Your marks can still be changed.")
+        return True
+
     def _points_locked(self):
-        """The finished video is being made from this list of points: adding or joining waits until it's done."""
+        """Points can't be added or joined now: the finished video is being made from this list, or the full recording
+        is gone."""
+        if self._no_recording():
+            return True
+        return self._render_busy()
+
+    def _render_busy(self):
         if not self.m.render_status.startswith("rendering"):
             return False
         QMessageBox.information(self, APP_NAME, "The finished video is being made from these points right now. Add, join, "
@@ -7508,6 +7538,8 @@ class ReviewWindow(QMainWindow):
         """Points were added, split, joined, removed or re-marked: show them at once, on point i. The points video
         follows when this window closes, once for everything (the user 2026-12-27)."""
         self._clips_changed = True
+        if hasattr(self, "toast"):
+            self.toast.hide()                       # its point number may be another point now
         self._finding = self._fcands = self._remark = None
         self.findbtn.setText("Find missing point…")
         self.rmpanel.setVisible(False)
@@ -7697,8 +7729,10 @@ class ReviewWindow(QMainWindow):
         (played or dragged on into it), ask which one is meant (the user 2026-12-27: 146 got the X meant for 147)."""
         i = self.cur
         if self.raw_mode and not self.preview:
-            where, k = self._where(self.vp.position())
-            if where == "in" and k != i:
+            t = self.vp.position()
+            where, k = self._where(t)
+            lead = k == i - 1 and t >= self.m.points[i][0] - 1.0      # the run-up to the picked point (after a split)
+            if where == "in" and k != i and not lead:
                 self.vp.player.pause()
                 q = QMessageBox(self)
                 q.setWindowTitle(APP_NAME)
@@ -7731,11 +7765,22 @@ class ReviewWindow(QMainWindow):
         what = ("cleared" if w is None else "not a point" if w == "x" else "don't know" if w == "?" else
                 f"<b style='color:{DARK.get(pc[w], pc[w])}'>{esc(names[w])}</b> won"
                 if w in (0, 1) else str(w))
-        self._toast_point = i
+        self._toast_point, self._toast_step = i, self._last_step()
         self.toast.pop(f"Point {i + 1}: {what}")
+
+    def _last_step(self):
+        """The newest undo step (its file name), to know whether something was changed since."""
+        try:
+            return max((f.name for f in self.m._hist_dir().glob("*.json")), default=None)
+        except OSError:
+            return None
 
     def _toast_undo(self):
         i = self._toast_point
+        if self._last_step() != self._toast_step:      # joined, trimmed, ... in the meantime: that would be undone instead
+            self.status.setText(f"Something else was changed after that mark. Go to point {i + 1} to mark it again, or "
+                                "undo step by step with Ctrl+Z.")
+            return
         self.undo()
         if hasattr(self, "go") and 0 <= i < len(self.m.points):
             self.go(i, play=False)
@@ -8415,6 +8460,8 @@ class ReviewWindow(QMainWindow):
         """[ / ] (Shift = the other way): this point's clip starts / ends a second earlier or later, from the raw
         footage. Marks stay put; the points video is remade when this window closes."""
         i = self.cur
+        if self._no_recording():
+            return
         s0, e0 = self.m.points[i]
         try:
             s, e = self.m.adjust_point(i, s0 + ds, e0 + de)
@@ -8422,6 +8469,7 @@ class ReviewWindow(QMainWindow):
             self.status.setText(th(f"Could not change the clip: {esc(str(ex))}"))
             return
         self._clips_changed = True
+        self._row_times()
         log_event(f"adjust point {i + 1}: {s0:.1f}-{e0:.1f} -> {s:.1f}-{e:.1f}")
         hit = (ds and abs((s - s0) - ds) > 0.01) or (de and abs((e - e0) - de) > 0.01)
         self.status.setText(
@@ -8455,11 +8503,13 @@ class ReviewWindow(QMainWindow):
             # 59, then ← past 58 and 57). Use the gap the video is actually in.
             j = next((k for k, pt in enumerate(self.m.points) if pt[0] > t), len(self.m.points))
             lo_j = self.m.points[j - 1][0] + 1.0 if j else 0.0
-            if j >= len(self.m.points) or t < lo_j:
+            last = j == len(self.m.points)
+            if t < lo_j:
                 self.status.setText("The video is inside a point's serve, not in a gap. ← / → move 5 s.")
                 return
             if QMessageBox.question(
-                    self, APP_NAME, f"The video is now before point {j + 1}, not point {i + 1} (you went past "
+                    self, APP_NAME, "The video is now after the last point. Add the missing point there?" if last else
+                    f"The video is now before point {j + 1}, not point {i + 1} (you went past "
                     f"point{'s' if abs(j - i) > 1 else ''} {', '.join(str(k + 1) for k in range(min(i, j), max(i, j)))}"
                     f"). Add the missing point before point {j + 1}?") != QMessageBox.Yes:
                 return
@@ -8469,7 +8519,7 @@ class ReviewWindow(QMainWindow):
         s = max(lo, t - 0.5)
         e = self.m.suggest_end(i, t)
         self.vp.player.pause()
-        if g1 - t < 4.0:
+        if g1 - t < 4.0 and i < len(self.m.points):
             # the next clip starts right after this serve: it is this point, started late (3274 points 57/58). Move
             # its start back instead of adding a 1-second point.
             if QMessageBox.question(
@@ -8769,7 +8819,7 @@ class ReviewWindow(QMainWindow):
         self.redobtn.setToolTip(th(f"Redo: {r} (Ctrl+Y)" if r else "Nothing to redo"))
 
     def undo(self, redo=False):
-        if self._points_locked():
+        if self._render_busy():
             return
         was = len(self.m.points), set(self.m.added)
         res = self.m.redo() if redo else self.m.undo()
@@ -8777,6 +8827,10 @@ class ReviewWindow(QMainWindow):
             self.status.setText(th("Nothing to redo." if redo else "Nothing to undo."))
             return
         label, pts_changed = res
+        if pts_changed and not self.raw_file.exists():      # a step that changed clips: put it back as it was
+            self.m.undo() if redo else self.m.redo()
+            self._no_recording()
+            return
         word = "Redid" if redo else "Undid"
         log_event(f"{word.lower()}: {label}")
         if pts_changed and was == (len(self.m.points), set(self.m.added)):
@@ -9436,6 +9490,7 @@ class ReviewWindow(QMainWindow):
         self.timer.stop()
         self.vp.stop()
         self.win.reviews.pop(self.m.mid, None)
+        self.win.app.OPEN_REVIEWS.discard(self.m.mid)
         super().closeEvent(e)
         if getattr(self, "_clips_changed", False):       # [ / ] changed clip starts / ends: remake the points video
             win, mid = self.win, self.m.mid
@@ -9981,7 +10036,8 @@ class MainWindow(QMainWindow):
                  if self.app.load_settings().get("show_training", True) else "")
         if QMessageBox.question(self, APP_NAME, f"Free up {gb:.1f} GB by removing this match's full recording?\n\n"
                                 "The finished videos, your marks and fixes, and everything the app worked out stay: you "
-                                "can still watch, review and upload it. Cutting it again or making the scored video "
+                                "can still watch it, change marks and upload it. Changing points or clips, cutting it "
+                                "again or making the scored video "
                                 f"again {later}\n\nIt goes to the Recycle Bin (Windows asks first if it's too "
                                 f"big for it). Your own footage folders are not touched.{train}") != QMessageBox.Yes:
             return
@@ -10086,6 +10142,7 @@ class MainWindow(QMainWindow):
             return
         rw = ReviewWindow(self, m, players=players)
         self.reviews[mid] = rw
+        self.app.OPEN_REVIEWS.add(mid)
         if not rw.restore_layout():
             rw.show()
         if end:
@@ -10412,7 +10469,8 @@ class MainWindow(QMainWindow):
             import boosts
             d["boost"] = boosts.default_boost() if d["using"] else ""
             st = boosts.state().get(d.get("suggest") or "", {})
-            d["failed"] = st.get("status") == "off" and not boosts.NOT_ITS_FAULT.search(st.get("note", ""))
+            d["failed"] = (st.get("status") == "off" and not boosts.NOT_ITS_FAULT.search(st.get("note", ""))
+                           and not speed_pack.old_result(d.get("suggest"), st))
             return d
         run_bg(look, done=lambda d: self._speed_offer(d, force), fail=lambda m: force and QMessageBox.warning(
             self, APP_NAME, f"Couldn't check the graphics card: {m}"))
@@ -10669,15 +10727,14 @@ class MainWindow(QMainWindow):
         self.lib.refresh()
 
     def rerender(self, mid):
-        pc = self.app.OUT / mid / "points.csv"
-        if pc.exists() and ",added" in pc.read_text():
-            # points added by hand (F / A in the review): re-detecting would drop them, so render the list as it is
-            self.status_msg(f"{mid}: making the points video again from the current point list…")
-            run_bg(self.app.render_points, mid,
-                   done=lambda _: (self.status_msg(f"{mid}: points video updated."), self.lib.refresh()),
-                   fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Could not make the video again: {m}"))
-            return
         aj = self.app.read_json(self.app.OUT / mid / "app_job.json", {}) or {}
+        if (self.app.OUT / mid / "points.csv").exists() and not aj.get("needs_start"):
+            # always from the point list as it is: cutting again would undo joins and trims, and marks (kept by point
+            # number) would land on other points. "Cut again" is there for that (2026-12-28)
+            self.status_msg(f"{mid}: making the points video again from the current point list…")
+            remake_video(self, mid, done=lambda _: self.status_msg(f"{mid}: points video updated."),
+                         fail=lambda m: QMessageBox.warning(self, APP_NAME, f"Could not make the video again: {m}"))
+            return
         try:
             j = self.app.confirm_start(mid, aj.get("start"), render=True)
         except ValueError as ex:

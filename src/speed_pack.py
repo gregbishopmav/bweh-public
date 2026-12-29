@@ -198,9 +198,16 @@ def outdated(kind):
         return True
 
 
+def old_result(kind, st):
+    """This boosts.json note is about an older version of the pack than the one offered now, so a failure then says nothing
+    about the new one (2026-12-28: a Radeon owner whose first try failed was never offered the fixed pack)."""
+    ver = PACK.get(kind or "", {}).get("ver")
+    return bool(ver) and st.get("ver") != ver
+
+
 def installed():
     """Packs on the disk; an outdated one counts only while it's in use (else it is downloaded again)."""
-    return sorted(p.name for p in PACKS.iterdir() if p.is_dir() and not p.name.endswith(".new")
+    return sorted(p.name for p in PACKS.iterdir() if p.is_dir() and not p.name.endswith((".new", ".old"))
                   and (not outdated(p.name) or p.name == active())) if PACKS.is_dir() else []
 
 
@@ -484,7 +491,7 @@ def _note(kind, **kw):
     """Tell the Speed boosts window how it went (boosts.json)."""
     try:
         import boosts
-        boosts.set_status(kind, **kw)
+        boosts.set_status(kind, **kw, ver=PACK.get(kind, {}).get("ver", ""))
     except Exception:  # noqa: BLE001
         pass
 
@@ -515,8 +522,28 @@ def install(kind):
 def _install(kind):
     ensure_hook()
     PACKS.mkdir(parents=True, exist_ok=True)
-    new, final = PACKS / f"{kind}.new", PACKS / kind
+    new, final, old = PACKS / f"{kind}.new", PACKS / kind, PACKS / f"{kind}.old"
     shutil.rmtree(new, ignore_errors=True)
+    if final.exists():
+        # set aside before the download: an open Bweh still using it holds its files, and finding that out after 2 GB
+        # wasted the download and left half a pack (2026-12-28)
+        shutil.rmtree(old, ignore_errors=True)
+        try:
+            final.rename(old)
+        except OSError:
+            raise RuntimeError("the old version is still in use. Restart Bweh, then add it again") from None
+    try:
+        return _install_new(kind, new, final)
+    except BaseException:
+        if old.exists() and not final.exists():
+            old.rename(final)
+        raise
+    finally:
+        if final.exists():
+            shutil.rmtree(old, ignore_errors=True)
+
+
+def _install_new(kind, new, final):
     free = shutil.disk_usage(PACKS).free / 1e9
     if free < PACK[kind]["gb"] * 3:
         raise RuntimeError(f"not enough free disk space: about {PACK[kind]['gb'] * 3:.0f} GB needed, {free:.0f} GB free")
@@ -560,7 +587,6 @@ def _install(kind):
     if any(ln.startswith("HALF OFF") for ln in r.stdout.splitlines()):
         import gpu
         (new / gpu.FULL).write_text("half precision failed the self-check on this card\n", encoding="utf-8")
-    shutil.rmtree(final, ignore_errors=True)
     new.rename(final)
     ACTIVE.write_text(kind, encoding="utf-8")
     print("RESULT " + json.dumps({"pack": kind, "check": ok[-1][len("CHECK OK "):]}), flush=True)

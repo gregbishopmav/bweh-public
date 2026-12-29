@@ -491,7 +491,35 @@ class Match:
     def gap(self, i):
         """(start, end) of the raw footage between point i-1 and point i (i = 0: the minute before the first point)."""
         s = self.points[i - 1][1] if i > 0 else max(0.0, self.points[0][0] - 60.0)
+        if i >= len(self.points):            # after the last point: up to the end of the recording (2026-12-28)
+            return s, max(s, self.recording_end(s + 600.0))
         return s, self.points[i][0]
+
+    def recording_end(self, default):
+        """Length of the full recording in seconds (default when it can't be read)."""
+        if not hasattr(self, "_rec_end"):
+            f = ROOT / "work" / self.mid / f"match_{self.mid}.mp4"
+            d = seg_durations([f])[0] if f.exists() else float("nan")
+            self._rec_end = float(d) if d == d and d > 0 else None
+        return self._rec_end or default
+
+    @staticmethod
+    def _move_extras(d, rows, fn):
+        """Slow-motion replays and text boxes stay on their point when the numbering changes (2026-12-28): fn = old
+        number -> new one, or None (that point is gone). Both hold a time in the recording, which wins when it lies in
+        another clip than the numbering says (a split). On a point that is gone, with no clip there now: dropped."""
+        pts = [(float(r["start_s"]), float(r["end_s"])) for r in rows]
+        for key, tk in (("replays", "t0"), ("texts", "at")):
+            if not d.get(key):
+                continue
+            out = []
+            for x in d[key]:
+                k, t = fn(int(x.get("point", 0))), float(x.get(tk, -1.0))
+                if k is None or not (0 <= k < len(pts)) or not (pts[k][0] - 0.01 <= t <= pts[k][1] + 0.01):
+                    k = next((n for n, (a, b) in enumerate(pts) if a - 0.01 <= t <= b + 0.01), k)
+                if k is not None:
+                    out.append(dict(x, point=k))
+            d[key] = out
 
     def gap_rallies(self, i):
         """Audio rallies heard in the gap before point i: [(first strike, last strike)], 3+ strikes < 3 s apart."""
@@ -584,6 +612,7 @@ class Match:
         mw = shift_keys(d.get("missing_winners"))
         mw.pop(str(i + 1), None)               # the gap before the old point i is now the new point itself
         d["missing_winners"] = mw
+        self._move_extras(d, rows, lambda k: k + 1 if k >= i else k)
         d["game_starts"] = sorted(g + 1 if g >= i else g for g in d.get("game_starts") or [])
         d["segments"] = [dict(x, **{"from": int(x["from"]) + 1}) if int(x["from"]) >= i else x
                          for x in d.get("segments") or []]
@@ -622,6 +651,10 @@ class Match:
         hi = self.points[j + 1][0] if j + 1 < len(self.points) else 1e12
         if any(not (lo <= s < e <= hi + 0.5) for s, e, _ in new):
             raise ValueError("A marked point falls outside the stretch.")
+        for k in range(len(new) - 1):        # a clip stops before the next marked serve (2026-12-28)
+            if new[k + 1][0] - new[k][0] < 0.7:
+                raise ValueError("Two of the marked serves are less than a second apart. Mark them again.")
+            new[k] = (new[k][0], min(new[k][1], new[k + 1][0] - 0.1), new[k][2])
         self.push_undo(f"re-mark points {i + 1}-{j + 1}")
         pc = self.out / "points.csv"
         shutil.copy2(pc, self.out / "points_before_remark.csv")
@@ -666,7 +699,9 @@ class Match:
             if w in (0, 1):
                 win[str(i + k)] = int(w)
         d["winners"] = win
+        d["mark_times"] = move(d.get("mark_times"))
         d["keep_clips"] = move(d.get("keep_clips"))
+        self._move_extras(d, rows, lambda k: None if i <= k <= j else k + delta if k > j else k)
         d["cleared"] = move(d.get("cleared"))
         d["missing_winners"] = move(d.get("missing_winners"), i, j + 1)
         d["game_starts"] = sorted({g + delta if g > j else g for g in d.get("game_starts") or [] if not (i <= g <= j)})
@@ -835,8 +870,14 @@ class Match:
             hi = max(hi, self.points[i + 1][1] - 0.55)
         if self.loose(i - 1):
             lo = self.points[i - 1][0] + 0.55
-        s = max(lo, min(s, e - 1.0))
-        e = min(hi, max(e, s + 1.0))
+        least = min(1.0, e0 - s0)            # only the side that was moved gives way (2026-12-28): a short clip's end
+        if abs(s - s0) < 0.005:              # used to push its start into the point before
+            s, e = s0, min(max(hi, e0) if e <= e0 else hi, max(e, s0 + least))
+        elif abs(e - e0) < 0.005:
+            s, e = max(lo, min(s, e0 - least)), e0
+        else:
+            s = max(lo, min(s, e - 1.0))
+            e = min(hi, max(e, s + 1.0))
         shutil.copy2(pc, self.out / "points_before_adjust.csv")
         rows[i]["start_s"], rows[i]["end_s"] = f"{s:.2f}", f"{e:.2f}"
         if "dur_s" in rows[i]:
@@ -899,6 +940,7 @@ class Match:
         d["keep_clips"] = back(d.get("keep_clips"))
         d["cleared"] = back(d.get("cleared"))
         d["missing_winners"] = back(d.get("missing_winners"))
+        self._move_extras(d, rows, lambda k: None if k == i else k - 1 if k > i else k)
         d["game_starts"] = sorted({g - 1 if g > i else g for g in d.get("game_starts") or [] if g != i or i == 0})
         d["segments"] = [dict(x, **{"from": int(x["from"]) - 1}) if int(x["from"]) > i else x
                          for x in d.get("segments") or [] if int(x["from"]) != i]
@@ -971,6 +1013,7 @@ class Match:
         d["keep_clips"] = back(d.get("keep_clips"))
         d["cleared"] = back(d.get("cleared"))
         d["missing_winners"] = back(d.get("missing_winners"))      # a "missing point" between the two parts: gone
+        self._move_extras(d, rows, lambda k: k - 1 if k > i else k)
         d["game_starts"] = sorted({g - 1 if g > j else g for g in d.get("game_starts") or [] if g != j})
         d["segments"] = [dict(x, **{"from": int(x["from"]) - 1}) if int(x["from"]) > j
                          else dict(x, **{"from": i}) if int(x["from"]) == j else x
@@ -2721,6 +2764,14 @@ class Match:
         im.resize((w, h), Image.LANCZOS).save(out)
         return out, f"{x}:{y}"
 
+    NOT_IN_VIDEO = {"watched", "mark_times", "layout", "scoring_view", "remembered", "auto_segments_made", "title_auto"}
+
+    def render_of(self):
+        """What a finished video is made from: the point list and everything of the score that shows in it."""
+        return {"points": [[round(a, 2), round(b, 2)] for a, b in self.points],
+                "data": json.loads(json.dumps({k: v for k, v in self.data.items()
+                                               if k in self.OWN and k not in self.NOT_IN_VIDEO}))}
+
     def render(self):
         try:
             stitched = ROOT / "work" / self.mid / f"match_{self.mid}.mp4"
@@ -2728,6 +2779,7 @@ class Match:
                 self.render_status = (f"render failed: this match's full recording isn't there any more. Get it "
                                       f"back first: Library → More ▾ → Get the full recording back.")
                 return
+            made_of = self.render_of()       # as it is now: anything changed from here on is not in this video
             # the score box is drawn for 1080p; scale it (and its margin) to the source height (720p .. 4K inputs)
             r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
                                 "-of", "csv=p=0", str(stitched)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -2817,8 +2869,9 @@ class Match:
             want = {seg.name for _, seg, _ in clips}
             for n in made - want:                     # first, so two sets of clips never fill the disk
                 (tmp / n).unlink(missing_ok=True)
+            whole = whole_clips([(seg, float(args[args.index("-t") + 1])) for _, seg, args in clips if seg.exists()])
             for i, seg, args in clips:
-                if seg.exists():
+                if seg in whole:
                     continue
                 self.render_status = f"rendering point {i + 1}/{len(self.points)}"
                 part = seg.with_suffix(".part.mp4")   # a render cut short never leaves half a clip under a good name
@@ -2839,6 +2892,9 @@ class Match:
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
                             str(tmp / "concat.txt"), "-c", "copy", "-movflags", "+faststart", str(joined)], check=True,
                            stdin=subprocess.DEVNULL)
+            missing = sum(clip_seconds([Path(x.split("'")[1]) for x in lst])) - clip_seconds([joined])[0]
+            if not missing < 2.0:                     # ffmpeg leaves out a clip it can't read, without an error
+                raise RuntimeError(f"the joined video is {missing:.0f} s too short; make it again")
             if speed != 1.0:
                 # one pass over the joined video: picture faster (same frame rate, frames dropped evenly), sound
                 # faster at the same pitch (atempo), encoded like the point segments
@@ -2862,9 +2918,38 @@ class Match:
                 (self.out / "final_video.json").unlink(missing_ok=True)
                 named = named_copy(local, self.data.get("title"))
                 dst = named or local
+            try:
+                (self.out / "render_of.json").write_text(json.dumps(made_of), encoding="utf-8")
+            except OSError as ex:
+                print(f"render_of.json not written: {ex!r}", flush=True)
             self.render_status = f"done: {dst}"
         except Exception as ex:
             self.render_status = f"render failed: {ex!r}"
+
+
+def clip_seconds(paths):
+    """Lengths of video files (seg_durations), eight at a time. A damaged file: nan."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(8) as ex:
+        return [d[0] for d in ex.map(lambda p: seg_durations([p]), paths)]
+
+
+def whole_clips(want):
+    """want = [(clip, seconds it should last)] -> the clips that are really there whole. A power cut can leave a file with a
+    good name and nothing in it, and joining skips it without a word: that point was missing (2026-12-28)."""
+    return {p for (p, s), d in zip(want, clip_seconds([p for p, _ in want])) if abs(d - s) < 0.5}
+
+
+def move_file(src, dst, tries=12):
+    """os.replace, trying again for ~3 s: a virus scanner or a synced folder often holds a new file for a moment."""
+    for k in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if k == tries - 1:
+                raise
+            time.sleep(0.25)
 
 
 def speed_up(src, out, speed):
@@ -2926,6 +3011,26 @@ def final_file(mid, out=None):
     return out / f"{mid}_scored.mp4"
 
 
+def final_fresh(mid, out):
+    """The finished video still shows the points and the score as they are now. Compared with what it was made from
+    (2026-12-28: a mark or trim during the render went unnoticed by the file times); videos from before that: by time."""
+    out = Path(out)
+    try:
+        made = final_file(mid, out).stat().st_mtime
+        sc, pc = out / "score.json", out / "points.csv"
+        try:
+            of = json.loads((out / "render_of.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return made >= sc.stat().st_mtime and (not pc.exists() or made >= pc.stat().st_mtime)
+        with open(pc) as fh:
+            pts = [[round(float(r["start_s"]), 2), round(float(r["end_s"]), 2)] for r in csv.DictReader(fh)]
+        now, was = json.loads(sc.read_text(encoding="utf-8")), of["data"]
+        return pts == of["points"] and all(was[k] == v if k in was else v in (None, "", [], {}, False)
+                                           for k, v in now.items() if k in Match.OWN and k not in Match.NOT_IN_VIDEO)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def place_final(src, folder, mid, title, out):
     """Move the finished video into the folder the user picked, named after the match (the user 2026-12-27: there only,
     no second copy in the app's folder). It takes the place of the one made before, if that file is still as the app
@@ -2940,7 +3045,7 @@ def place_final(src, folder, mid, title, out):
     except (OSError, ValueError, KeyError, TypeError):
         old = None
     base, note = safe_name(title) or f"{mid}_scored", ""
-    part = folder / f"{base}.mp4.part"
+    part = folder / f"{base} {mid}.mp4.part"         # with the id: two matches of one name can be made at the same time
     try:
         os.replace(src, part)
     except OSError:                                  # another drive: copied under this name, src stays until it's in place
@@ -2949,19 +3054,44 @@ def place_final(src, folder, mid, title, out):
         except OSError:
             part.unlink(missing_ok=True)
             raise
-    if old is not None:
+    def free(k=1):
+        p = folder / f"{base}.mp4"
+        while p.exists():
+            k += 1
+            p = folder / f"{base} ({k}).mp4"
+        return p
+    # the old video goes only once the new one is in place (2026-12-28: a virus scanner holding the new file for a
+    # moment left neither)
+    same = old is not None and old.parent == folder and re.fullmatch(re.escape(base) + r"( \(\d+\))?", old.stem)
+    dst = old if same else free()
+    try:
+        try:
+            move_file(part, dst)
+        except OSError:
+            if old is None or not dst.exists():
+                raise
+            dst = free()                                   # the old one is open in another program: beside it
+            move_file(part, dst)
+    except OSError:
+        if not Path(src).exists():
+            shutil.copy2(part, src)                        # back where it was made, so it's kept there instead
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+    if old is not None and old != dst and old.exists() and not os.path.samefile(old, dst):
         try:
             old.unlink()
         except OSError:
             note = f"The video made before is open in another program, so it's still there: {old.name}"
-    k, dst = 1, folder / f"{base}.mp4"
-    while dst.exists():
-        k += 1
-        dst = folder / f"{base} ({k}).mp4"
-    part.replace(dst)
-    Path(src).unlink(missing_ok=True)
-    st = dst.stat()
-    rec.write_text(json.dumps({"path": str(dst), "size": st.st_size, "mtime": round(st.st_mtime)}, indent=1), encoding="utf-8")
+    try:
+        Path(src).unlink(missing_ok=True)
+        st = dst.stat()
+        rec.write_text(json.dumps({"path": str(dst), "size": st.st_size, "mtime": round(st.st_mtime)}, indent=1),
+                       encoding="utf-8")
+    except OSError as ex:                                  # the video is in place: that's what counts
+        print(f"final video: where it went could not be written down: {ex!r}", flush=True)
     return dst, note
 
 

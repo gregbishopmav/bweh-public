@@ -437,6 +437,41 @@ def _cut_spans(mid, P, spans, log=print):
     return sorted(out)
 
 
+# ---------------------------------------------------------------- is the rally still on? (2026-12-28)
+STILL_ON = os.environ.get("CUTFIX_INPLAY", "1") == "1"      # on since 2026-12-28; 0 = as before
+STILL_P = 0.6
+_STILL = {}
+
+
+def still_playing(mid, t, e):
+    """The dead-ball rules (cutfix, cutfix2) want to end a clip at t instead of e: do the players still move like a rally
+    just after t? The rules lose the ball on lobs and long rallies (8 matches: 21 of 30 such ends right, 8 chopped a live
+    rally by 2-9 s); the in-play network told them apart: over 0.6 on 6 of the 8, 0.26 at most on the right ones.
+    Needs pose from 8 s before t to 6 s after e only (~10 s on a graphics card, ~3 clips a match); not done without one."""
+    if not STILL_ON:
+        return False
+    key = (mid, round(t, 1), round(e, 1))
+    if key not in _STILL:
+        _STILL[key] = False
+        try:
+            import gpu
+            import serve_pose as sp
+            if gpu.torch_gpu() or gpu.dml() or os.environ.get("POSE_CACHE_ONLY") == "1":
+                a, b = max(0.0, t - 8.0), e + 6.0
+                sp.ensure(mid, [(a, b)], log=False)
+                k0, k1 = int(a * FPS), int(b * FPS)
+                F = frame_features(sp.Pose(mid), k0, k1)
+                single = is_singles(F)
+                if single:
+                    F = frame_features(sp.Pose(mid), k0, k1, singles=True)
+                p = inplay_curve(prep(F), load_model(SMODEL if single else MODEL))
+                i, j = int((t + 0.5) * FPS) - k0, int(min(t + 3.0, e) * FPS) - k0
+                _STILL[key] = bool(np.mean(p[i:max(i + 1, j)]) > STILL_P)
+        except Exception as ex:  # noqa: BLE001  (never lose the cut over this)
+            print(f"  still playing? not checked: {ex!r}", flush=True)
+    return _STILL[key]
+
+
 # ---------------------------------------------------------------- "Find more points" (2026-12-22): gaps only
 # The points the sound misses leave an odd gap between its clips: longer than the time between two points, shorter
 # than a change of ends. Held out on 8 matches, 22 of the 23 points vision added back sat in a 40-200 s gap, and those

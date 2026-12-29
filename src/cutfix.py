@@ -125,7 +125,9 @@ def refine(mid, pts, curves=(), end_setting="medium", log=print):
                         d = None
                 if d is not None:
                     ne = d + OFFSET[end_setting]
-                    if s + 1.0 < ne < e - 0.5:
+                    if s + 1.0 < ne < e - 0.5 and __import__("vcut").still_playing(mid, ne, e):
+                        rep.append(f"point {k + 1}: ball lost at {ne:.2f}, but the players are still rallying: end stays {e:.2f}")
+                    elif s + 1.0 < ne < e - 0.5:
                         rep.append(f"point {k + 1}: ball dead before the end, end {e:.2f} -> {ne:.2f}")
                         e = ne
         out.append([float(s), float(e), float(p)])

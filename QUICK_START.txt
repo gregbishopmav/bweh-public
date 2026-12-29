@@ -32,7 +32,7 @@ If a cut stops, the card says so in red: **Try again** picks up where it stopped
 - **Clean up raw files…**: sends the match's footage in your inbox folder to the Recycle Bin (also on the card once it's uploaded).
 - **Move a match**: drag its card by the **⠿** handle next to its name to where you want it. New matches still show up at the top.
 - **Archive**: the card moves to the Library's **Archived** view (button at the top); nothing is deleted. **Move back to the Library** undoes it.
-- **Free up space…**: removes the match's full recording (the biggest file by far). The finished videos, your marks and the app's work stay, so you can still watch, review and upload it, but cutting it again or making the scored video again needs the recording. On a match you uploaded or archived, the card has this button too.
+- **Free up space…**: removes the match's full recording (the biggest file by far). The finished videos, your marks and the app's work stay, so you can still watch it, change marks and upload it, but changing points or clips, cutting it again or making the scored video again needs the recording. On a match you uploaded or archived, the card has this button too.
 - **Get the full recording back…** (shows when it's gone): makes Bweh's copy again from your original video files or the YouTube link, as long as those are still there. Your marks and the cut stay as they are.
 - **Delete this match…**: everything the app keeps for it. Both go to the Recycle Bin (Windows asks first if something is too big for it); your own footage folders are never touched.
 
@@ -117,7 +117,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 | **Shift+[ / Shift+]** | starts 1 s later / ends 1 s earlier |
 | **click a clip on the timeline** | it becomes the current point (with its handles to drag); while finding (F), that stops finding |
 | **drag the orange clip's edges** | trim it on the timeline. Pause the video on the moment first: while you drag, where you paused stays as a dashed red line and the edge snaps to it |
-| **B / D** | a point starts / ends here (on the timeline) |
+| **B / D** | a point starts / ends here (on the timeline), also after the last point |
 | **F**, then **A** | find a point the cut missed, then add it. On a point with a missing-point note (or a **↳ check guess**), F goes straight to the longest gap in that game (a missed point makes its gap long); **F** again tries the next longest |
 | **J** | **join** this point with the next one: the cut split one rally in two (marking one half X would tell the cutter it wasn't a point) |
 | **M** | re-mark a stretch from the raw footage |

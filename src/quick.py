@@ -192,12 +192,9 @@ def names_for(mid, sure_only=False):
 
 # ------------------------------------------------------------------ the four steps on a match
 def scored_fresh(d, mid):
-    """The scored video is newer than the last change to the score."""
-    try:
-        import review
-        return review.final_file(mid, d).stat().st_mtime >= (d / "score.json").stat().st_mtime
-    except OSError:
-        return False
+    """The scored video shows the points and the score as they are now."""
+    import review
+    return review.final_fresh(mid, d)
 
 
 def state(mid, live=False):

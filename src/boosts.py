@@ -277,7 +277,7 @@ def _expect(b, p, st):
     return t, "Measured on a Ryzen 7 7700. An older processor takes longer."
 
 
-NOT_ITS_FAULT = re.compile(r"download .*failed|disk space", re.I)     # no internet, full disk: still worth adding
+NOT_ITS_FAULT = re.compile(r"download .*failed|disk space|still in use", re.I)     # no internet, full disk: still worth adding
 
 
 def _row(b, p, st, busy, using):
@@ -289,6 +289,8 @@ def _row(b, p, st, busy, using):
     if pack:
         import speed_pack
         old = speed_pack.outdated(pack)
+        if status == "off" and not mine and speed_pack.old_result(pack, s):     # an older version failed here: the new
+            status, note = "", ""                                               # one is worth a try
         if old and p["pack"] != pack:              # downloaded by an older Bweh, not in use: get the new one
             status, note, mine = "", "", False
         ready, inuse = pack in p["installed"], p["pack"] == pack

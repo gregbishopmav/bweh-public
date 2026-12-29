@@ -4,6 +4,20 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.28.3 — Fewer rallies cut short
+
+- **Long and quiet rallies end where they should more often.** Before ending a clip, Bweh now also checks whether the players are still in the rally. This takes a few extra minutes per match and needs a graphics card.
+
+- **Safer editing in Review:** joining, splitting, trimming and adding points is more reliable, and a missed point after the last one can be added like any other.
+
+- **The finished video:** Bweh now always knows whether it still matches your points and score, and a clip damaged by a power cut is made again.
+
+- **Without the full recording** (after *Free up space*), you can still change marks, but points and clips stay as they are. Bweh says how to get the recording back.
+
+- **Radeon speed-up:** if an older version of it didn't work on your card, Bweh now offers the new one again.
+
+---
+
 ## 2026.12.28.2 — Newer AMD speed-up, for more Radeon cards
 
 - **The AMD Radeon speed-up now uses AMD's newest version** of the AI engine. The download is less than half the size (about 2 GB instead of 4.5). It needs Windows 11 and a recent AMD driver.

@@ -139,7 +139,9 @@ def refine(mid, pts, curves=(), groups=None, end_setting="medium", log=print):
                 ne = None if d is None else d + OFFSET[end_setting]
                 if ne is not None and s + 1.0 < ne < e - 0.5 and not cutfix.serve_after(mid, d, e) \
                         and not __import__("cutfix3").rally_resumes(mid, s, d, e):   # 2026-12-03, off by default
-                    if True:
+                    if __import__("vcut").still_playing(mid, ne, e):
+                        rep.append(f"point {k + 1}: ball lost at {ne:.2f}, but the players are still rallying: end stays {e:.2f}")
+                    else:
                         rep.append(f"point {k + 1}: ball dead for good, end {e:.2f} -> {ne:.2f}")
                         e = ne
         out.append([float(s), float(e), float(p)])

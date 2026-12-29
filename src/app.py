@@ -2053,6 +2053,17 @@ class AppMatch(review.Match):
 
 
 _MATCHES, _MLOCK = {}, threading.Lock()
+OPEN_REVIEWS = set()            # matches whose review window is open: everything works on that window's copy
+
+
+def _same_as_disk(m):
+    """The kept copy still has what score.json holds. An older copy would write its old marks back (2026-12-28)."""
+    try:
+        disk = json.loads(m.store.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return not m.store.exists()
+    mine = json.loads(json.dumps(m.data))
+    return all(mine.get(k) == v for k, v in disk.items() if k in m.OWN)
 
 
 def render_points(mid):
@@ -2060,6 +2071,7 @@ def render_points(mid):
     re-detection can drop the added point. Segments already made are reused, so only new points are encoded."""
     import autocut
     d = OUT / mid
+    read = time.time()
     pts = [(float(r["start_s"]), float(r["end_s"]), 1.0) for r in csv.DictReader(open(d / "points.csv"))]
     stitched = ROOT / "work" / mid / f"match_{mid}.mp4"
     if not stitched.exists():
@@ -2083,6 +2095,7 @@ def render_points(mid):
                              "the match's card.") from None
         if side.exists():
             side.replace(str(out) + ".offsets.json")
+        os.utime(out, (read, read))         # as old as the list it was made from: points changed since then show as out of date
     return out
 
 
@@ -2106,7 +2119,8 @@ def get_match(mid):
     key = (mt(d / "points.csv"), str(v), mt(v), mt(d / "players.json"))
     with _MLOCK:
         old = _MATCHES.get(mid)
-        if old and (old[0] == key or old[1].render_status.startswith("rendering")):
+        if old and (old[1].render_status.startswith("rendering") or mid in OPEN_REVIEWS
+                    or (old[0] == key and _same_as_disk(old[1]))):
             return old[1]
         m = AppMatch(mid, v)
         m.warning = ""
