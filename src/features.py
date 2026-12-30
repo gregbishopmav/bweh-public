@@ -8,6 +8,7 @@ import numpy as np
 from scipy import signal
 from scipy.ndimage import maximum_filter1d, median_filter
 from common import *
+from safe_write import save_np  # noqa: E402
 
 # Court region in proxy (640x360) coords: where on-court player pixels can be. Excludes sky/lights,
 # the neighbouring court on the left, and the bench.
@@ -32,8 +33,8 @@ def audio_hits():
     attack = maximum_filter1d(flux, 3)
     cand = np.where(pk & (prom > 8) & (attack > 6))[0]
     hits = np.stack([cand * hop / SR, prom[cand]], 1).astype(np.float32)
-    np.save(WORK / "hits.npy", hits)
-    np.save(WORK / "audio_level.npy", np.stack([le, bg], 1).astype(np.float32))
+    save_np(WORK / "hits.npy", hits)
+    save_np(WORK / "audio_level.npy", np.stack([le, bg], 1).astype(np.float32))
     print("hits:", len(hits), f"({len(hits) / (len(x) / SR / 60):.1f}/min)")
 
 
@@ -54,7 +55,7 @@ def motion():
             d = cv2.absdiff(g, prev) > 18
             out.append(((d & (m_near > 0)).sum() / nn, (d & (m_far > 0)).sum() / nf))
         prev = g
-    np.save(WORK / "motion.npy", np.array(out, np.float32))
+    save_np(WORK / "motion.npy", np.array(out, np.float32))
     print("motion frames:", len(out))
 
 

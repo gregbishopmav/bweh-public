@@ -119,17 +119,19 @@ def step(st: State, winner: int, fmt=Fmt()):
     return replace(st, points=tuple(pts)), False
 
 
-def _row_start(st: State, row):
+def _row_start(st: State, row, fmt=None):
     kind, a, b = row[0], int(row[1]), int(row[2])
     if kind in ("tb10", "tb7"):
         return replace(st, games=(0, 0), points=(0, 0), tb=10 if kind == "tb10" else 7, tb_first=st.server)
+    if fmt and a == b == (fmt.tb_at or fmt.games):        # typed as starting at 6-6 (Fast4 3-3): the tiebreak
+        return replace(st, games=(a, b), points=(0, 0), tb=fmt.set_tb_to, tb_first=st.server)
     return replace(st, games=(a, b), points=(0, 0), tb=0)
 
 
 def start_state(fmt, server, near=0):
     """The state before the first point (the first row of the plan may be a tiebreak or start at 2-2)."""
     st = State(server=server, near=near)
-    return _row_start(st, fmt.plan[0]) if fmt.plan else st
+    return _row_start(st, fmt.plan[0], fmt) if fmt.plan else st
 
 
 def match_winner(sets, to_win=2):
@@ -148,7 +150,7 @@ def _after_set(st: State, fmt):
         n = len(st.sets)
         if n >= len(fmt.plan) or (fmt.plan[n][3] and max(won) >= fmt.sets_to_win):
             return replace(st, done=True)                # all played, or "only if 1 set all" and the match is won
-        return _row_start(st, fmt.plan[n])
+        return _row_start(st, fmt.plan[n], fmt)
     if max(won) >= fmt.sets_to_win:
         return replace(st, done=True)
     if fmt.final_set_match_tb and len(st.sets) == 2 * fmt.sets_to_win - 2:

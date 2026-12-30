@@ -16,6 +16,7 @@ import numpy as np
 from matplotlib.path import Path as MPath
 from sklearn.ensemble import HistGradientBoostingClassifier
 from common import *
+from safe_write import save_np  # noqa: E402
 from evaluate import evaluate
 
 BIN = 0.5
@@ -39,7 +40,7 @@ def roll(x, n, mode="c"):
 
 
 def player_bins():
-    P = np.load(WORK / "people.npy")
+    P = np.load(WORK / "people.npy").reshape(-1, 6)
     P = P[P[:, 5] > 0.3]
     fx, fy, h = (P[:, 1] + P[:, 3]) / 2, P[:, 4], P[:, 4] - P[:, 2]
     keep = PLAY_POLY.contains_points(np.stack([fx, fy], 1)) & ~((fx < 175) & (fy < 255)) & (h > 8)
@@ -103,7 +104,7 @@ def bin_features():
     feats["serve_form_recent"] = np.array([sf[max(0, i - 40):i + 1].max() for i in range(NB)])
     names = list(feats)
     X = np.stack([feats[k] for k in names], 1).astype(np.float32)
-    np.savez(cache, X=X, names=np.array(names), hits=hits)
+    save_np(cache, X=X, names=np.array(names), hits=hits)
     return X, names, hits
 
 

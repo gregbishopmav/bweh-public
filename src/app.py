@@ -43,6 +43,7 @@ sys.path.insert(0, str(SRC))
 import review                                           # noqa: E402  (review page routes + Match)
 import match_end                                       # noqa: E402  (clips after the match: guess)
 import quick                                           # noqa: E402  (Quick questions: the answers, step states)
+from safe_write import concat_paths, write_whole                       # noqa: E402
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
 DEFAULTS = {
@@ -59,6 +60,7 @@ DEFAULTS = {
     "review_layout": "",          # review window: "max" or "x,y,w,h", then ";" + the score list's divider sizes
     "preview_edges": "whole",     # Preview cuts: "whole" clips, "fast" (edges at 1x, middle at 4x) or "edges" only
     "review_cols": "",            # the point list's column widths, once the user drags one (review window)
+    "speed_dead_note": "",        # the day the "can't use your card right now" box was last shown (once a day)
     "theme": "system",             # system (follow Windows) / light / dark: the ☀/☾ button at the top right
     "show_faults": False,          # --keep-faults
     "start_new_game": "low",       # first point of a game: low = bounces before the serve, high = at the toss
@@ -82,6 +84,8 @@ DEFAULTS = {
     "export_dir": "",              # finished videos go here, named after the match (empty = output/<id>/)
     "inbox_dir": "",               # folder where raw footage is dropped; the Library offers new recordings in it
     "show_howto": True,            # Library: the "How it works" steps panel is open
+    "library_view": "", "library_view_archived": "",      # Tiles or Details, each view its own
+    "layout_default": {},          # where new matches put the scoreboard and the Bweh mark (dragged in Match setup)
     "update_skip": "",             # "Skip this version" in the update offer (updater.py): that version isn't offered again
     "port": 8765,
     "open_browser": True,
@@ -129,8 +133,8 @@ SHARED = shared_copy()
 
 
 def match_end_on():
-    """Match end (match_end.py, 2026-12-22) waits for the owner's OK before friends get it: off in a shared copy."""
-    return not SHARED or os.environ.get("BWEH_MATCH_END") == "1"
+    """Match end (match_end.py, 2026-12-22): for everyone since 2026-12-29. BWEH_MATCH_END=0 turns it off."""
+    return os.environ.get("BWEH_MATCH_END") != "0"
 
 
 HIDDEN_SETTINGS = ("use_ball", "use_pose", "thorough_cut")
@@ -141,6 +145,11 @@ def load_settings():
     s.update({k: v for k, v in (SHARED.get("defaults") or {}).items() if k in DEFAULTS})
     try:
         s.update(json.loads(SETTINGS_F.read_text(encoding="utf-8")))
+    except ValueError:                 # damaged: the defaults, and the old file is kept for a look (2026-12-29)
+        try:
+            SETTINGS_F.replace(SETTINGS_F.with_name("settings_damaged.json"))
+        except OSError:
+            pass
     except Exception:
         pass
     # gone 2026-12-24: it deleted the recording before the final video was made (a friend had it on). Dropped from old
@@ -159,13 +168,13 @@ def save_settings(new):
     for k, v in new.items():
         if k in DEFAULTS:
             t = type(DEFAULTS[k])
-            s[k] = int(v) if t is int else bool(v) if t is bool else str(v)
+            s[k] = int(v) if t is int else bool(v) if t is bool else dict(v or {}) if t is dict else str(v)
     for k, ok in (("start_new_game", ("low", "high")), ("start_other", ("low", "high")),
                   ("end", ("low", "medium", "high"))):
         if s[k] not in ok:
             s[k] = DEFAULTS[k]
     APPDIR.mkdir(parents=True, exist_ok=True)
-    SETTINGS_F.write_text(json.dumps(s, indent=1), encoding="utf-8")
+    write_whole(SETTINGS_F, json.dumps(s, indent=1))      # never half a file: that read as "all settings gone"
     return s
 
 
@@ -192,6 +201,14 @@ def read_json(f, default=None):
         return json.loads(Path(f).read_text(encoding="utf-8"))
     except Exception:
         return default
+
+
+def write_job(d, aj):
+    """output/<id>/app_job.json. A damaged one read as empty and was then written over (2026-12-29): kept beside it."""
+    f = Path(d) / "app_job.json"
+    if f.exists() and read_json(f) is None:
+        f.replace(f.with_name("app_job_damaged.json"))
+    write_whole(f, json.dumps(aj, indent=1))
 
 
 def match_title(mid):
@@ -277,9 +294,9 @@ def guess_input(mid):
         return src.get("url") or src.get("input")
     cc = WORK / mid / f"concat_{mid}.txt"
     if cc.exists():
-        m = re.search(r"file '([^']+)'", cc.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            return str(Path(m.group(1)).parent)
+        fs = concat_paths(cc.read_text(encoding="utf-8", errors="replace"))
+        if fs:
+            return str(fs[0].parent)
     return ""
 
 
@@ -380,7 +397,9 @@ def library():
             "lens_warning": lens_warning(mid),
             # clips after a very long break late in the match, end not yet checked (match_end.py, 2026-12-22)
             "end_check": (match_end_on() and not score.get("match_end") and bool(pts)
+                          and not (read_json(d / "upload.json", None) or {}).get("url")
                           and match_end.guess([(p["s"], p["e"]) for p in pts]) is not None),
+            "left_out": sum(1 for k, w in wins.items() if w == "x" and k not in (score.get("keep_clips") or {})),
             "to_check": (check_count(mid, rv) if rv and not stale and not (read_json(d / "upload.json", None) or {}).get("url")
                          and not active.get(mid) else None),
             # step 2 of scoring (the user 2026-12-04): the video watched through in Preview cuts?
@@ -451,13 +470,13 @@ def set_title(mid, title):
     aj = read_json(d / "app_job.json", {}) or {}
     aj.update(title=title, title_fixed=True)
     d.mkdir(parents=True, exist_ok=True)
-    (d / "app_job.json").write_text(json.dumps(aj, indent=1))
+    write_job(d, aj)
     sf = d / "score.json"
     if sf.exists():
         sc = read_json(sf, None)
         if isinstance(sc, dict):
             sc.update(title=title, title_auto=False)
-            sf.write_text(json.dumps(sc, indent=1))
+            write_whole(sf, json.dumps(sc, indent=1))
 
 
 def workflow_step(r):
@@ -526,6 +545,20 @@ def _protected(p):
         return False
 
 
+def _known_mid(f, mid):
+    """The match this recording was cut as before 2026-12-29, when names without Latin letters were all "video" and a
+    name like ball.mp4 kept that id: else an update would cut the same recording a second time."""
+    if (OUT / mid).exists():
+        return mid
+    s = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(f).stem).strip("_-")[:60] or "video"
+    if s == mid or not (OUT / s / "points.csv").exists():
+        return mid
+    try:
+        return s if os.path.normcase(os.path.abspath(guess_input(s) or "")) == os.path.normcase(os.path.abspath(f)) else mid
+    except (OSError, ValueError, TypeError):
+        return mid
+
+
 def inbox_scan():
     """Recordings in the inbox folder: [{mid, input, files, gb, state: new | copying | stopped | cutting | cut}]
     (empty if not set)."""
@@ -546,13 +579,14 @@ def inbox_scan():
         if m:
             gopro.setdefault(m.group(1), []).append(q)
         else:
-            info = inspect_input(str(q))
+            info = inspect_input(str(q), same=False)
             if info.get("ok") and info.get("mid"):
                 items.append({"mid": info["mid"], "input": str(q), "files": [str(q)]})
     for rid, fs in gopro.items():
         items.append({"mid": rid, "input": str(fs[0]), "files": [str(f) for f in fs]})
     tried = {j.get("mid") for j in jobs if j["status"] in ("cancelled", "failed", "done", "needs_start")}
     for it in items:
+        it["mid"] = _known_mid(it["input"], it["mid"])
         sz = sum(Path(f).stat().st_size for f in it["files"])
         it["gb"] = round(sz / 1e9, 1)
         # "stopped": cut before but cancelled / failed / no points. Only the Cut it button starts it again: auto-cut
@@ -635,7 +669,7 @@ def set_archived(mid, on=True):
     aj = read_json(d / "app_job.json", {}) or {}
     aj["archived"] = bool(on)
     d.mkdir(parents=True, exist_ok=True)
-    (d / "app_job.json").write_text(json.dumps(aj, indent=1))
+    write_job(d, aj)
 
 
 def _size(paths):
@@ -676,7 +710,8 @@ def full_recordings(mid):
 def match_folders(mid):
     """Everything the app keeps for a match: its output and work folders, its download, and its caches in the shared
     work folders (pose, ball, clips ...). What Delete removes."""
-    out = [OUT / mid, WORK / mid, WORK / f"{mid}B"]
+    out = [OUT / mid, WORK / mid] + ([] if (OUT / f"{mid}B").exists() else [WORK / f"{mid}B"])   # B = camera 2, unless
+    # a match of its own is called that
     src = read_json(WORK / mid / "source.json", {}) or {}
     f = Path(src.get("folder") or "")
     if src.get("kind") == "url" and f.name and (WORK / "url") in f.parents:
@@ -749,7 +784,7 @@ def free_space(mid):
     d = OUT / mid
     aj = read_json(d / "app_job.json", {}) or {}
     aj["recording_removed"] = True
-    (d / "app_job.json").write_text(json.dumps(aj, indent=1))
+    write_job(d, aj)
     return n
 
 
@@ -759,12 +794,17 @@ def delete_match(mid):
     ps = match_folders(mid)
     n = _size(ps)
     _shell_recycle([str(p.resolve()) for p in ps])
+    if JOBS:                                # "1 match waiting for your quick answers" stayed for a deleted match
+        for j in JOBS.snapshot():
+            if j.get("mid") == mid and j["status"] == "needs_start":
+                JOBS.remove(j["id"])
     return n
 
 
 # ---------------------------------------------------------------- input inspection
-def inspect_input(raw):
-    """What a pasted link / path is, without downloading anything: kind, match id, recordings in a folder."""
+def inspect_input(raw, same=True):
+    """What a pasted link / path is, without downloading anything: kind, match id, recordings in a folder. same: when the
+    match exists already, check that this is its recording (reads the video's length)."""
     raw = (raw or "").strip().strip('"')
     if not raw:
         return {"ok": False, "message": ""}
@@ -796,6 +836,7 @@ def inspect_input(raw):
                 if m:
                     e = ids.setdefault(m.group(1), {"id": m.group(1), "chapters": 0, "gb": 0.0})
                     e["chapters"] += 1
+                    e.setdefault("nums", set()).add(int(q.name[2:4]) if q.name[2:4].isdigit() else 0)
                     e["gb"] += q.stat().st_size / 1e9
             dji = False
             if not ids:                 # DJI camera: recordings found by time (a long one is split into parts)
@@ -807,6 +848,8 @@ def inspect_input(raw):
             res.update(kind="folder", recordings=sorted(ids.values(), key=lambda x: x["id"]))
             for r in res["recordings"]:
                 r["gb"] = round(r["gb"], 1)
+                nums = r.pop("nums", None) or {1}
+                r["hole"] = next((n for n in range(1, max(nums)) if n not in nums), 0)
             if not ids:
                 return {"ok": False, "kind": "folder",
                         "message": "No GoPro chapters (GX01xxxx.MP4 ...) or DJI videos (DJI_….MP4) in this folder. "
@@ -817,6 +860,8 @@ def inspect_input(raw):
                 return res
             res["message"] = ("DJI recording: {chapters} part(s), {gb} GB." if dji else
                               "GoPro folder: {chapters} chapter(s), {gb} GB.").format(**res["recordings"][0])
+            if res["recordings"][0].get("hole"):
+                res["message"] += f" Chapter {res['recordings'][0]['hole']} isn't there: that part of the match will be missing."
         elif p.is_file():
             if p.suffix.lower() not in VIDEO_EXT:
                 return {"ok": False, "message": f"Not a video file ({', '.join(sorted(VIDEO_EXT))})."}
@@ -839,6 +884,13 @@ def inspect_input(raw):
         else:
             return {"ok": False, "message": str(e)}
     if res.get("mid") and (OUT / res["mid"] / "points.csv").exists():
+        have = WORK / res["mid"] / f"match_{res['mid']}.mp4"
+        if same and res.get("kind") == "file" and have.exists():
+            fs = [Path(f) for f in r.get("files") or [r.get("file") or raw]]
+            a, b = _media_minutes(fs), _media_minutes([have])
+            if a and b and abs(a - b) > 0.1:            # "video.mp4" twice: the first match was cut again, renamed
+                return {"ok": False, "message": "Another recording with this file name is already in Bweh ("
+                                                f"{match_title(res['mid'])}). Rename the file, then add it."}
         res["exists"] = True
         res["message"] += f" Match {res['mid']} was cut before: finished steps are reused."
     return res
@@ -903,14 +955,20 @@ class Jobs:
         self.proc = None
         for j in self.jobs:
             if j["status"] == "running":
-                j["status"], j["step"] = "interrupted", "The app was closed while this job ran. Resume continues it."
+                j["status"], j["step"] = "interrupted", "The app was closed while this job ran. Carry on continues it."
+                j["paused"] = True                      # its step times hold the hours Bweh was closed: not learnt from
         self._save()
 
     def _save(self):
-        APPDIR.mkdir(parents=True, exist_ok=True)
-        tmp = JOBS_F.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.jobs[-200:], indent=1), encoding="utf-8")
-        tmp.replace(JOBS_F)
+        """A full disk or a held file must not end the worker (every later job then sat at "Starting" until Bweh was
+        opened again, 2026-12-29): the list stays in memory and the next change writes it."""
+        try:
+            APPDIR.mkdir(parents=True, exist_ok=True)
+            tmp = JOBS_F.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.jobs[-200:], indent=1), encoding="utf-8")
+            tmp.replace(JOBS_F)
+        except OSError as ex:
+            print(f"jobs.json not written: {ex!r}", file=sys.stderr, flush=True)
 
     def snapshot(self):
         with self.lock:
@@ -943,7 +1001,7 @@ class Jobs:
             if kw.get("step") and kw["step"] != j.get("step"):
                 j.setdefault("stages", []).append([kw["step"], time.time()])     # when each step began (progress, ETA)
             j.update(kw)
-            if kw.get("status") == "done" and not j.get("task"):
+            if kw.get("status") == "done" and not j.get("task") and not j.get("paused"):
                 try:
                     learn_step_times(j)
                 except Exception:
@@ -965,7 +1023,7 @@ class Jobs:
     def requeue(self, jid):
         j = self.get(jid)
         if j and j["status"] in ("failed", "cancelled", "interrupted"):
-            self.update(j, status="queued", step="Starting", error="", attempt=0, cancel=False, ended=None)
+            self.update(j, status="queued", step="Starting", error="", attempt=0, cancel=False, ended=None, stages=[])
             self.wake.set()
 
     def remove(self, jid):
@@ -976,7 +1034,7 @@ class Jobs:
     # -- worker
     def run_forever(self):
         awake = False                       # Windows idle sleep is held off while the queue has work (awake.py)
-        while True:
+        while not getattr(self, "closing", False):
             nxt = None
             with self.lock:
                 q = [j for j in self.jobs if j["status"] == "queued"]   # speed-boost setups wait for other jobs
@@ -994,7 +1052,11 @@ class Jobs:
             try:
                 self._run(nxt)
             except Exception as ex:
-                self.update(nxt, status="failed", step="Failed", error=f"app error: {ex!r}", ended=time.time())
+                try:
+                    self.update(nxt, status="failed", step="Failed", error=f"app error: {ex!r}", ended=time.time())
+                except Exception as ex2:  # noqa: BLE001  (the worker must live on: the next jobs need it)
+                    print(f"job {nxt.get('id')} not marked as failed: {ex2!r}", file=sys.stderr, flush=True)
+                    nxt["status"] = "failed"
 
     def _cmd(self, j):
         if j.get("task") == "cam2":                       # camera B analysis (cam2_analyze.py), not a cut
@@ -1035,6 +1097,11 @@ class Jobs:
 
     def _run(self, j):
         LOGS.mkdir(parents=True, exist_ok=True)
+        early, self._early = getattr(self, "_early", None), None
+        if early is not None:           # left by a cut that was stopped or failed: this one took it for its own helpers
+            early.join(60)              # and got no guesses, players or server (2026-12-29)
+            if j["status"] != "queued" or self.get(j["id"]) is None:       # cancelled or removed meanwhile
+                return
         self.update(j, status="running", started=time.time(), step="Starting", detail="")
         cmd = self._cmd(j)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
@@ -1071,14 +1138,15 @@ class Jobs:
                     self._parse(j, buf.decode("utf-8", "replace"), st)
                 rc = p.wait()
                 self.proc = None
+                if getattr(self, "closing", False):     # Bweh closes: not a crash. It stays "running", so the next start
+                    return                              # finds it interrupted and carries on
                 if rc == 0 or j.get("cancel") or j.get("fatal") or j.get("task") in ("share", "speedpack", "boost"):
                     break
+                j["error"] = st["tb"][-1] if st["tb"] else ""
                 env = _boost_fallback(j, env, attempt, rc, log)
-                if st["tb"]:
-                    j["error"] = st["tb"][-1]
                 if attempt < MAX_TRIES:
-                    msg = f"autocut stopped (attempt {attempt} of {MAX_TRIES}, code {rc}); resuming in 10 s"
-                    log.write(msg + "\n"); log.flush()
+                    msg = f"The cut stopped with an error (try {attempt} of {MAX_TRIES}); trying again in 10 s"
+                    log.write(f"{msg} (code {rc})\n"); log.flush()
                     self.update(j, step="Crashed, resuming (finished steps are kept)", detail=msg)
                     for _ in range(10):
                         if j.get("cancel"):
@@ -1086,12 +1154,13 @@ class Jobs:
                         time.sleep(1)
                     if j.get("cancel"):
                         break
+            if rc != 0 and not j.get("cancel") and j.get("blamed"):
+                _boost_restore(j, log)
         if j.get("cancel"):
             self.update(j, status="cancelled", step="Cancelled", ended=time.time())
             return
         if rc != 0:
-            self.update(j, status="failed", step="Failed", ended=time.time(),
-                        error=j.get("error") or f"autocut exited with code {rc}; see the log")
+            self.update(j, status="failed", step="Failed", ended=time.time(), error=_plain_error(j, rc))
             return
         self._finish(j)
 
@@ -1101,7 +1170,12 @@ class Jobs:
         return bool(mid) and quick.look(mid) is None and not (OUT / mid / "score.json").exists()
 
     def kill(self):
-        """Closing Bweh: stop the cut and everything running beside it."""
+        """Closing Bweh: stop the cut and everything running beside it, and start nothing any more."""
+        self.closing = True
+        for j in self.jobs:
+            if j["status"] == "running":
+                j.pop("carried", None)          # closed on purpose, not a crash: it may carry on every time
+        self._save()
         for p in [self.proc] + list(getattr(self, "hprocs", ())):
             if p and p.poll() is None:
                 subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
@@ -1117,13 +1191,17 @@ class Jobs:
         """Bweh opens again after it was closed (or crashed) during a cut: the cut goes on by itself. Once per cut:
         one that stops Bweh every time then waits for Carry on. -> the matches it goes on with"""
         out = []
-        for mid in {j.get("mid") for j in self.snapshot() if j["status"] == "interrupted" and j.get("mid")}:
-            j = self.get(self.interrupted(mid) or "")
+        js = [j for j in self.snapshot() if j["status"] == "interrupted"]
+        ids = [self.interrupted(mid) for mid in sorted({j["mid"] for j in js if j.get("mid") and not j.get("task")})]
+        # a link still downloading has no match number yet; Get the full recording back is no cut
+        ids += [j["id"] for j in js if j.get("task") == "recording" or not (j.get("mid") or j.get("task"))]
+        for jid in ids:
+            j = self.get(jid or "")
             # a recent one only: an old cut given up on must not start months later
             if j and not j.get("carried") and time.time() - (j.get("started") or j.get("created") or 0) < 3 * 86400:
                 j["carried"] = True
                 self.requeue(j["id"])
-                out.append(mid)
+                out.append(j.get("mid") or "")
         return out
 
     def _quick_look(self, j, cut, env):
@@ -1202,7 +1280,7 @@ class Jobs:
             self.update(j, error="The app's copy of the video is missing. Cut it again from the original video.",
                         fatal=True)
             return
-        if t.startswith("Traceback") or re.match(r"^\w+(Error|Exception)\b", t):
+        if t.startswith("Traceback") or re.match(r"^[\w.]+(Error|Exception|BadZipFile)\b", t):
             st["tb"].append(t[:400])
         if t.startswith("[download]"):
             pm = re.search(r"(\d+(?:\.\d+)?)%", t)
@@ -1393,6 +1471,8 @@ class Jobs:
             if j.get("start") not in (None, 0, 0.0):
                 aj["start"] = j["start"]
                 aj["start_auto"] = bool(j.get("auto"))
+            elif j["render"] and j.get("start") is not None:       # every point kept: an earlier start is no longer it
+                aj["start"], aj["start_auto"] = 0.0, bool(j.get("auto"))
             if j["render"]:
                 aj["start_unsure"] = bool(j.get("auto") and j.get("unsure"))   # carried on with a guess: check it
             auto = res.get("auto_start")
@@ -1413,7 +1493,7 @@ class Jobs:
                      and os.environ.get("BWEH_AUTO_START", "1") != "0")))
             if go_on:
                 aj["needs_start"] = False
-            (d / "app_job.json").write_text(json.dumps(aj, indent=1), encoding="utf-8")
+            write_job(d, aj)
             if go_on:
                 # the warm-up made the start clear: carry on as if it was picked (Match start tab can still change it)
                 self.update(j, status="done", step=(f"Match start {'guessed' if unsure else 'found'}: "
@@ -1426,6 +1506,11 @@ class Jobs:
             early.join()
         elif j["render"] and not needs_start and d and (d / "points.csv").exists():
             self._scoring_helpers(j, mid)
+        if getattr(self, "closing", False):
+            return
+        if j.get("cancel"):                     # stopped during the last steps: not Done, Try again carries on
+            self.update(j, status="cancelled", step="Cancelled", detail="", ended=time.time())
+            return
         self.update(j, status="needs_start" if needs_start else "done",
                     step="Quick questions are waiting" if needs_start else "Done", detail="", result=res, ended=time.time())
 
@@ -1553,7 +1638,8 @@ def _footage_min(j):
         elif inp.is_dir() and mid:
             paths = sorted(x for x in inp.iterdir() if x.suffix.lower() in (".mp4", ".mov") and mid in x.stem)
     m = _media_minutes(paths) if paths else None
-    _FOOTAGE[(j["id"], mid)] = m                   # asked once per job (ffprobe), not on every refresh
+    if m:                                          # not known yet (still downloading): asked again
+        _FOOTAGE[(j["id"], mid)] = m               # asked once per job (ffprobe), not on every refresh
     if m and JOBS:
         live = JOBS.get(j["id"])
         if live is not None:
@@ -1822,6 +1908,36 @@ def share_job(dest, make_zip=False, release=False):
                     opts={"zip": bool(make_zip), "release": bool(release)})
 
 
+def _plain_error(j, rc):
+    """What a failed job says on its card: what to do first, the program's own words last."""
+    e = str(j.get("error") or "").strip()
+    if j.get("fatal") or j.get("task") in ("share", "speedpack", "boost"):
+        return e or f"It stopped with an error (code {rc}). Use Help → Report a problem."
+    if re.search(r"No space left|WinError 112", e):
+        return "The disk is full. Free some space, then press Try again: finished steps are kept."
+    return ("It stopped with an error. Press Try again: finished steps are kept. If it stops again, use Help → Report a "
+            f"problem. (Details: {e or f'code {rc}'})")
+
+
+# reasons that have nothing to do with the graphics card (2026-12-29: a full disk switched the card off for good)
+NOT_THE_CARD = re.compile(r"No space left|WinError 112|disk full|FileNotFoundError|PermissionError|IsADirectory|"
+                          r"UnicodeDecodeError|JSONDecodeError|the app's copy of the video", re.I)
+
+
+def _boost_restore(j, log):
+    """The cut failed on the processor too, so the card or the boost wasn't the reason: back on."""
+    was, j["blamed"] = j.get("blamed") or [], []
+    try:
+        import boosts
+        import speed_pack
+        for kind, i in was:
+            boosts.set_status(i, status="working", note="")
+            (speed_pack.ACTIVE if kind == "pack" else boosts.ACTIVE).write_text(i, encoding="utf-8")
+            log.write(f"{i} back on: the cut fails without it too\n")
+    except Exception as ex:  # noqa: BLE001
+        log.write(f"(speed boost back on: {ex!r})\n")
+
+
 def _boost_fallback(j, env, attempt, rc, log):
     """A cut crashed. With a speed boost on (boosts.py), it is switched off and the match resumes on the standard
     backend. A speed pack (the card itself) gets a second chance (the DirectX pack crashed once on 2026-12-19 and the
@@ -1830,18 +1946,24 @@ def _boost_fallback(j, env, attempt, rc, log):
         return env
     if str(j.get("step") or "").startswith("Preparing"):
         return env      # joining the files uses neither: a missing or unfinished file isn't their fault (2026-12-27)
+    err = str(j.get("error") or "")          # a missing file of the speed-up itself (removed by a virus scanner) is its fault
+    if NOT_THE_CARD.search(err) and not re.search(r"Could not find module|DLL load failed|[\\/]packs[\\/]", err, re.I):
+        return env
     try:
         import boosts
         import speed_pack
         bid = boosts.active()
         if bid and env.get("BWEH_BOOST") != "none":
             boosts.fail(bid, f"the cut stopped (code {rc})")
+            j.setdefault("blamed", []).append(["boost", bid])
             log.write(f"speed boost {bid} switched off after the crash; resuming without it\n")
             return dict(env, BWEH_BOOST="none", BWEH_TRT="none")
         pk = speed_pack.active()
         if pk and attempt >= 2 and env.get("BWEH_PACK") != "none":
             speed_pack.off()
-            boosts.set_status(pk, status="off", note=f"switched off after two crashes during a cut (code {rc})")
+            j.setdefault("blamed", []).append(["pack", pk])
+            boosts.set_status(pk, status="off", told=False,
+                              note=f"switched off after two crashes during a cut (code {rc})")
             log.write(f"speed pack {pk} switched off after two crashes; resuming on the processor\n")
             return dict(env, BWEH_PACK="none", BWEH_BOOST="none", BWEH_TRT="none", BWEH_CUDA="0", BWEH_TGPU="0")
     except Exception as ex:  # noqa: BLE001
@@ -1916,6 +2038,7 @@ def confirm_start(mid, start, render=True, auto=False, unsure=False):
     for old in JOBS.snapshot():                  # the earlier "pick the start" job is answered now
         if old.get("mid") == mid and old["status"] == "needs_start":
             JOBS.update(JOBS.get(old["id"]), status="done", step="Match start picked")
+    review.park_match_end(OUT / mid)
     j = JOBS.add(inp, mid=mid, start=float(start) if start is not None else None, render=render, settings=s,
                  title=match_title(mid))
     if auto:
@@ -1933,6 +2056,8 @@ def quick_plan(mid, start):
     if any(not j.get("render") for j in live):
         return "later"
     cut2 = next((j for j in live if j.get("render")), None)
+    if aj.get("needs_start") and not cut2:
+        return "recut"                               # the cut waits for this answer: nothing was made from an older one
     used = cut2.get("start") if cut2 else aj.get("start")
     pts = read_points(mid)
     # after the cut the first clip says it best; before it, the start it cuts from
@@ -1942,7 +2067,8 @@ def quick_plan(mid, start):
 
 def quick_save(mid, ans, new_end=False):
     """The Quick questions' answers are in: keep them, and cut again from the picked start when the cut used another one
-    (finished steps are reused). new_end: the last serve was changed on a match that has its end already. -> the plan"""
+    (finished steps are reused). new_end: the last serve was changed on a match that has its end already. -> the plan,
+    "kept:5" when the last serve left out 5 clips"""
     plan = quick_plan(mid, ans.get("start"))
     quick.save(mid, ans)
     f = OUT / mid / "app_job.json"
@@ -1952,9 +2078,11 @@ def quick_save(mid, ans, new_end=False):
     if plan == "kept" and ans.get("start") is not None:
         if aj.get("start_unsure"):
             aj["start_unsure"] = False
-            f.write_text(json.dumps(aj, indent=1), encoding="utf-8")
+            write_job(f.parent, aj)
         if cut2:
             JOBS.update(JOBS.get(cut2["id"]), unsure=False)
+    if new_end and plan != "kept":                   # the new answer counts once the match is cut again
+        review.park_match_end(OUT / mid, forget=True)
     if plan == "recut":
         if cut2:                                     # cutting from another start: stop it, finished steps are kept
             JOBS.cancel(cut2["id"])
@@ -1962,8 +2090,15 @@ def quick_save(mid, ans, new_end=False):
     elif plan == "kept" and not cut2 and match_end_on() and ans.get("end") is not None:
         m = get_match(mid)                           # already cut: the end counts right away
         if m is not None:
-            quick.apply_end(m, force=new_end)
+            n = quick.apply_end(m, force=new_end) or getattr(m, "end_note", None)      # opening it may have set it already
+            if n:
+                return f"kept:{n}"                   # so the window can say how many clips are left out
     return plan
+
+
+def _own_marks(score):
+    """How many points the user marked: the match end's own "not a point" marks don't count."""
+    return max(0, len(score.get("winners") or {}) - len((score.get("match_end") or {}).get("marked") or []))
 
 
 def quick_info(mid):
@@ -1972,13 +2107,18 @@ def quick_info(mid):
     score = read_json(OUT / mid / "score.json", {}) or {}
     a, q = quick.answers(mid), quick.look(mid) or {}
     waiting = bool(aj.get("needs_start"))
-    live = [j for j in JOBS.snapshot() if j.get("mid") == mid and j["status"] in ("queued", "running")]
+    live = [j for j in JOBS.snapshot() if j.get("mid") == mid and not j.get("task") and j["status"] in ("queued", "running")]
     pts = [] if waiting or live else read_points(mid)      # while it cuts, the list still holds the warm-up
     start, end, set_end = a.get("start"), a.get("end"), (score.get("match_end") or {}).get("t")
+    if score.get("match_end") and pts:               # set (or cleared) in the app since: that one counts
+        end = None
+    cut2 = next((j for j in live if j.get("render") and j.get("start") is not None), None)
+    if start is None and cut2:                             # being cut from this start: picked, or found before
+        start = cut2["start"] + quick.LEAD if cut2["start"] else 0.0
     if start is None:
         start = pts[0]["s"] + quick.LEAD if pts else q.get("start") if q.get("start") is not None else aj.get("guess")
     if end is None and pts:
-        cut = set_end if set_end is not None else (match_end.guess([(p["s"], p["e"]) for p in pts]) or (None,))[0]
+        cut = set_end if score.get("match_end") else (match_end.guess([(p["s"], p["e"]) for p in pts]) or (None,))[0]
         before = [p for p in pts if cut is None or p["s"] < cut] or pts
         end = before[-1]["s"] + quick.LEAD
     if end is None:
@@ -1989,7 +2129,7 @@ def quick_info(mid):
             "cutting": bool(live), "sure": bool(q.get("sure")) or a.get("start") is not None, "end_on": match_end_on(),
             "look": bool(q) and not q.get("failed"), "roster": [str(x) for x in roster if str(x).strip()],
             "names": score.get("player_names") or {}, "players": (OUT / mid / "players.json").exists() and bool(pts),
-            "has_end": bool(score.get("match_end")), "scored": len(score.get("winners") or {}),
+            "has_end": bool(score.get("match_end")), "scored": _own_marks(score), "clips": [p["s"] for p in pts],
             "video": str(quick.video(mid)) if quick.video(mid).exists() else str(WORK / mid / "raw_proxy.mp4")}
 
 
@@ -2004,7 +2144,7 @@ def start_check(mid):
             "start_unsure": bool(aj.get("start_unsure")),
             "first_now": cur[0]["s"] if cur else None,
             "proxy": (WORK / mid / "raw_proxy.mp4").exists(), "sheet": (d / "start_check.jpg").exists(),
-            "scored": len([w for w in (score.get("winners") or {}).values()]),
+            "scored": _own_marks(score),
             "input": guess_input(mid), "needs_start": bool(aj.get("needs_start")),
             # Match end sits beside the start (the owner 2026-12-22): set end / the app's guess (match_end.py)
             "end_on": match_end_on() and bool(cur) and not aj.get("needs_start"),
@@ -2108,6 +2248,22 @@ def rendering(mid=None):
     return r if mid is None else r.get(mid)
 
 
+def _end_again(m):
+    """A match end taken off before the match was cut again (review.park_match_end): set it on the new list, once no cut
+    is waiting or running (a cancelled one too: then it goes back on the old list)."""
+    e = m.data.get("match_end") or {}
+    if not e.get("redo") or not match_end_on():
+        return
+    if any(j.get("mid") == m.mid and not j.get("task") and j["status"] in ("queued", "running") for j in JOBS.snapshot()):
+        return
+    m.data["match_end"] = {"t": None, "marked": []}      # so Ctrl+Z on it means "keep every clip", for good
+    try:
+        m.save()
+        m.set_match_end(e.get("t"), scored=e["redo"] == 2)
+    except Exception as ex:  # noqa: BLE001  (the review opens either way)
+        print(f"match end not set again: {ex!r}", flush=True)
+
+
 def get_match(mid):
     d = OUT / mid
     v = review.newest_video(mid)
@@ -2119,13 +2275,16 @@ def get_match(mid):
     key = (mt(d / "points.csv"), str(v), mt(v), mt(d / "players.json"))
     with _MLOCK:
         old = _MATCHES.get(mid)
+        if old and old[0] == key and mid not in OPEN_REVIEWS and not old[1].render_status.startswith("rendering"):
+            _end_again(old[1])
         if old and (old[1].render_status.startswith("rendering") or mid in OPEN_REVIEWS
                     or (old[0] == key and _same_as_disk(old[1]))):
             return old[1]
         m = AppMatch(mid, v)
         m.warning = ""
+        _end_again(m)
         try:
-            quick.apply_end(m, match_end_on())
+            m.end_note = quick.apply_end(m, match_end_on())
         except Exception as ex:  # noqa: BLE001  (the review opens either way)
             print(f"quick answers: match end not set: {ex!r}", flush=True)
         # with the full recording the review plays from it, so an older points video (being updated) doesn't matter there

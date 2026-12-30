@@ -1,7 +1,7 @@
 # Bweh quick start
 
 Bweh turns a recording of a match into a short video of just the points, with a live scoreboard.
-Press **F1** (or **?**) in any window for this help. The list on the left picks a topic; the box above it searches.
+Press **F1** in the Library or in the review window for this help (or **?** in the review window). The list on the left picks a topic; the box above it searches.
 
 ## 1 · The four steps
 
@@ -10,13 +10,14 @@ Every match in the **Library** shows its steps as buttons, one of them lit: **or
 | Step | What happens |
 |---|---|
 | 1 Add | **+ New match** on the Library: a YouTube link (one video, not a playlist), a GoPro folder, a DJI camera's video (a long recording the camera split into several files is joined by itself: pick any one part, or the folder; 1080p or 2.7K at 60 fps is plenty, more only makes bigger files and slower cuts; choose the *Standard (Dewarp)* or *Linear* lens setting so the court lines stay straight) or a video file (or several: Ctrl+click in **Choose video file(s)…**, then join them into one match or make one match each with the same settings), the match's name and (optional) the players' names. Or copy the footage into your **inbox folder**: the cut starts by itself about 2 minutes after the copy has finished (the inbox bar says when a file is still being copied; not for videos under 20 minutes, or one whose cut was cancelled or failed before: those wait for **Cut it**) (or, with that turned off in Settings, click **Cut it** in the inbox bar at the top of the Library: it opens the same New match window, filled in with that recording, so you can add the name, who played and the scores first; with several recordings, tick **Use these settings for the other recordings too** to set them all up at once). |
-| 2 Quick questions | A few minutes after you add footage: is this the first serve, and who is who? See below. Bweh doesn't wait for you: it cuts on with its best guess. |
+| 2 Quick questions | A few minutes after you add footage: are these the first and last serves, and who is who? See below. Bweh doesn't wait for you: it cuts on with its best guess. |
 | 3 Check and watch | When the cut is done: mark the points Bweh isn't sure of, then watch it through. The blue line at the top of the window leads you (see *Checking the score*). Everything saves as you go; close and carry on later. |
-| 4 Finish | Makes the video with the score (**Before rendering** lets you choose the look first), then uploads it: YouTube Studio opens with the title and description ready. Before step 3 is done it asks whether you want the video with the score or **just the points**. |
+| 4 Finish | Makes the video with the score (**Before rendering** lets you choose the look first), then uploads it: YouTube Studio opens with the title and description ready. Before step 3 is done it asks whether you want the video with the score or **just the points** (every clip, also those marked not a point or played after the match). |
 
 **Quick questions** is one window; **Looks right** saves it all, **Not now** leaves it for later.
 
-- **The first serve**: Bweh looks for the moment the players stand in their places. **Watch it, or pick another moment…** plays the recording there; stop at the first serve and click **Use this moment**. **There's no warm-up** keeps everything from the start. In singles a warm-up looks just like a match, so there it asks you to show the moment.
+- **The first serve**: Bweh looks for the moment the players stand in their places. **Watch it, or pick another moment…** plays the recording there; stop at the first serve and click **Use this moment**. Once the match is cut, you pick it from the clips instead. **There's no warm-up** keeps everything from the start. In singles a warm-up looks just like a match, so there it asks you to show the moment.
+- **The last serve** works the same way: whatever comes after that point is left out of the video, nothing is deleted.
 - **Who is who**: a name box for each player (pick from the names you typed in New match, or type them) and the ball beside whoever serves. Bweh finds the same people again after the cut; if it isn't sure, or partners change later on, the **Players** window asks when you open step 3.
 - A different first serve than Bweh used makes only the last part of the cut again. Rather have the cut wait for you? **Settings → Quick questions → Wait for my answers**.
 
@@ -26,10 +27,11 @@ If a cut stops, the card says so in red: **Try again** picks up where it stopped
 
 **More ▾** (beside the match name; right-click a match for the same menu) has everything else:
 
-- **Players…**: names, line-ups and who serves first. **Match start…**: every point found, to pick the first one from, type a time, or keep every point.
+- **Players…**: names, line-ups and who serves first. **Match start…**: every point found, to pick the first one from, type a time, or keep every point. **Cancel** or Esc goes back.
 - **Cut again with the latest rules…**: after an update, cuts the match again from the same start. Your marks stay in place only if the points don't change.
 - **Make the video with the score…**, **Upload…**, **Watch on YouTube**, **Open folder**, **Rename…**.
 - **Clean up raw files…**: sends the match's footage in your inbox folder to the Recycle Bin (also on the card once it's uploaded).
+- In Review, **⚙ Match setup → Change end…** and **More ▾ → Match end…** pick the last real point from the clips: what was played after the match stays out of the video. Nothing is cut again or deleted.
 - **Move a match**: drag its card by the **⠿** handle next to its name to where you want it. New matches still show up at the top.
 - **Archive**: the card moves to the Library's **Archived** view (button at the top); nothing is deleted. **Move back to the Library** undoes it.
 - **Free up space…**: removes the match's full recording (the biggest file by far). The finished videos, your marks and the app's work stay, so you can still watch it, change marks and upload it, but changing points or clips, cutting it again or making the scored video again needs the recording. On a match you uploaded or archived, the card has this button too.
@@ -49,7 +51,7 @@ If a cut stops, the card says so in red: **Try again** picks up where it stopped
   - **Who played** (optional): the teams' names, one row per line-up, and the scores you remember for each. Partners changed, or someone left and someone else came in? Click **+ Partners or players changed** and add a row per line-up in the order played (the team order inside a row doesn't matter). The app then finds where each line-up starts, works out who is who in each part, and starts a fresh scoreboard there. The scores you type steer the app's guesses for points you haven't marked, but never add points to make them fit: if your marks end somewhere else, the line-up's last point says so ("the score typed doesn't match the marks") and the marks win. Changing the rows after the cut finds the players again (a few minutes in the background), then the Players window opens. The same rows are in New match,
   - **Final score you remember** (optional; type it the way you'd say it: *6-4 6-2*, *7-6 (5) 3-6 1-0 (9)*, *7-6 (7-5) 3-6 11-9*; tiebreak points in brackets are skipped, and a match tiebreak can be *1-0* or its points): the scoreboard keeps to the scores you type (here or per line-up in Who played) unless your marks leave no other way, and any game that still doesn't fit is flagged (the Who played scores fill it in),
   - **Guesses → Guess winners again** (rarely needed): works out the app's guesses afresh, about 5-10 seconds. Use it after naming the players or fixing Team 1 / Team 2 or who serves, after adding, removing or re-marking points, or when the guesses look wrong in a whole stretch. Your marks never change, but many guesses can, so the points to check may change too.
-  - **From the video**: **Who's who** (who is on which team and who served first; **Players…** changes it), **Match start** (and end) with **Change…** to pick it again, and **Camera 2**. A match without the court picture types the teams and who serves first here instead.
+  - **From the video**: **Who's who** (who is on which team and who served first; **Players…** changes it), **Match start** (and end) with buttons to change it (a new start cuts the match again; a new end only leaves clips out), and **Camera 2**. A match without the court picture types the teams and who serves first here instead.
 
 ## 3 · Scoring keys
 
@@ -62,12 +64,12 @@ The keys strip under the video lists the everyday keys by kind; hover over it to
 | **1 / 2** | Team 1 / Team 2 won |
 | **Enter** | accept the app's guess (*Show the app's guesses* is on for a new match) |
 | **U** | don't know who won (the rest of the game settles it: "? → name") |
-| **X** | not a point (warm-up rally, a let, a fault whose replay is the next clip). If the video has run on into another clip, it asks which one you mean. The clip next to it can then be stretched over it |
+| **X** or **Delete** | not a point (warm-up rally, a let, a fault whose replay is the next clip); the **Not a point** button does the same. It stays in the list, crossed out, but is out of the score and the video. **Put back** beside it undoes that. If the video has run on into another clip, it asks which one you mean. The clip next to it can then be stretched over it |
 | **N** | a new game starts here (you can see the other team serving) |
-| **Shift+1 / 2** | a point missing from the video just before this one: Team 1 / 2 won it |
+| **Shift+1 / 2** | rarely needed: a point was played while the camera was off (battery, paused), just before this one, and Team 1 / 2 won it. Works where the list shows **+ Missing point?** |
 | **Backspace** | clear this point's mark |
 | **P** | new scoreboard from here (new partners, or a wrap-up tiebreak). It replaces the app's own scoreboard for the same line-up change, e.g. when the app noticed new people a few points late. People the app hasn't found yet: pick **New people on court…** (add their line-up in Who played; the app finds them, then name them in Players). |
-| **K** | clear the Check note on this point (you looked, it's wrong); K again brings it back |
+| **K** | clear the Check note on this point (you looked, it's wrong); K again brings it back. On a "1 point missing" note, K says nothing is missing there: the score stops counting the extra point |
 | **Ctrl+Z / Ctrl+Y** | undo / redo any change, even after closing the window |
 
 The score column reads like it's called on court: **server first**, sets | games | points, each number in its team's colour.
@@ -97,6 +99,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 
 ## 5 · Checking the score
 
+- **+ Missing point?** lines in the list: the score only fits if a point was played there that isn't in the video, so Bweh counts one, for the team it names. **Find it** plays the recording between the clips; **Nothing missing** = no point is counted there. If the score still doesn't add up, Bweh says where the extra point went: then a point nearby usually went to the wrong team, or a clip there isn't a point (**X**). Ctrl+Z takes any of these back.
 - **Check column**: why a point needs a look (e.g. "camera sees the server at the near end; score says far", "1 point missing from the video just before this one", the same team serving two games in a row, the other team taking over the serve partway through a game (the game probably ended there: **N**), the same serve side twice in a row: a missed point, or a let or fault to mark X). The list shows a short form; the full note is in the blue step line for the point you're on, and on hover. When a point is assumed missing (to make the score fit), the guesses just before it in that game are marked **↳ check guess**: if nothing is really missing there, one of them is wrong. Click the **Check ▾** header to show only points worth a check, with a note, or cleared.
 - **Won by ▾** header: show only one team's points. The line under the list counts who won what.
 - **The two steps** (the blue line at the top of the review window):
@@ -117,7 +120,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 | **Shift+[ / Shift+]** | starts 1 s later / ends 1 s earlier |
 | **click a clip on the timeline** | it becomes the current point (with its handles to drag); while finding (F), that stops finding |
 | **drag the orange clip's edges** | trim it on the timeline. Pause the video on the moment first: while you drag, where you paused stays as a dashed red line and the edge snaps to it |
-| **B / D** | a point starts / ends here (on the timeline), also after the last point |
+| **B / D** | a point starts / ends here (on the timeline), also after the last point. In **Preview cuts**, D goes straight on to the next clip |
 | **F**, then **A** | find a point the cut missed, then add it. On a point with a missing-point note (or a **↳ check guess**), F goes straight to the longest gap in that game (a missed point makes its gap long); **F** again tries the next longest |
 | **J** | **join** this point with the next one: the cut split one rally in two (marking one half X would tell the cutter it wasn't a point) |
 | **M** | re-mark a stretch from the raw footage |
@@ -133,7 +136,7 @@ A "?" means the score isn't settled yet (an earlier point is unsure); hover over
 
 ## 7 · On the video
 
-- **Scoreboard and Bweh mark**: drag them to move, drag the yellow corner to resize. The scored video puts them in the same place, and new matches start with them there. Click the scoreboard for its style.
+- **Scoreboard and Bweh mark**: drag them to move, drag the yellow corner to resize. The scored video puts them in the same place, and new matches start with them there. Its style is in **Before rendering**.
 - **Text boxes**: **T** adds one at this moment for 3 s. Drag it to place it, drag its corner to resize it, double-click it to change the words. Its green bar on the **text track** under the timeline: drag to move, drag the right end to show it longer (across points too), right-click to delete. Points with a text box show 💬 in the list. Not shown during slo-mo replays.
 - **Slow-motion replay**: **S** where it starts, **S** again where it ends; then set caption, speed, zoom (Shift+click the video = zoom centre) and sound. **Preview** shows it between the end of its point and the start of the next. Points with a replay show 🎬 in the list; double-click the row to open it again.
 

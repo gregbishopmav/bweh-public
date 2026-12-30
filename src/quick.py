@@ -14,6 +14,8 @@ import json
 import time
 from pathlib import Path
 
+from safe_write import write_whole
+
 ROOT = Path(__file__).resolve().parents[1]
 STEPS = ["Add", "Quick questions", "Check and watch", "Finish"]
 LEAD = 1.0                      # the cut starts this long before the picked serve
@@ -53,7 +55,7 @@ def answers(mid):
 def save(mid, ans):
     f = _file(mid)
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(dict(ans, saved=time.time()), indent=1), encoding="utf-8")
+    write_whole(f, json.dumps(dict(ans, saved=time.time()), indent=1))
 
 
 def cut_start(t):
@@ -68,22 +70,35 @@ def start_hint(mid):
 
 def same_start(told, used, first=None, tol=8.0):
     """The cut already begins at the serve the user picked. first: the cut's first clip {"s", "e"}, when there is one."""
-    if first is not None:
-        return first["s"] - tol <= told <= first["e"]
+    if first is not None and first["s"] - tol <= told <= first["e"]:
+        return True                 # else: that serve's point may have been missed, or there was no warm-up. The start the
+        # cut used still says it (2026-12-29: "Looks right" cut the match again although nothing had changed)
     return used is not None and abs(cut_start(told) - float(used)) <= tol
 
 
 def apply_end(m, on=True, force=False):
     """The answered last serve -> the match end of a review.Match, once: the clip holding that serve is the last one.
-    A match end picked in the app is never changed, unless the question was answered anew (force)."""
-    t = answers(m.mid).get("end")
-    if not on or t is None or (m.data.get("match_end") and not force) or not m.points:
-        return False
-    k = max((i for i, p in enumerate(m.points) if p[0] <= t + 3.0), default=None)
+    A match end picked in the app is never changed, unless the question was answered anew (force).
+    -> the number of clips it left out, or None when nothing was applied.
+    Bweh's own guess, taken with "Looks right" without a look, was 28-327 s early on 3 of 8 matches: it only counts when
+    a very long break follows it, else every clip stays (2026-12-29)."""
+    import match_end
+    a = answers(m.mid)
+    t = a.get("end")
+    if not on or t is None or not m.points or ((m.data.get("match_end") or a.get("end_applied")) and not force):
+        return None
+    P = m.points
+    k = max((i for i, p in enumerate(P) if p[0] <= t + 3.0), default=None)
     if k is None:
-        return False
-    m.set_match_end(m.points[k][1] + 0.5 if k < len(m.points) - 1 else None)
-    return True
+        return None
+    if a.get("end_picked", True):                # shown a few seconds before the serve: the clip that comes next
+        if k < len(P) - 1 and t > P[k][1] and P[k + 1][0] - t <= 15.0:
+            k += 1
+    elif k < len(P) - 1 and P[k + 1][0] - P[k][1] < match_end.END_GAP_S:
+        return None
+    n = len(m.set_match_end(P[k][1] + 0.5 if k < len(P) - 1 else None))
+    save(m.mid, dict(a, end_applied=True))       # once: taken back with Ctrl+Z, it stays taken back
+    return n
 
 
 FOLLOW = 45.0                   # how long the named people are followed from the picture into the first point
@@ -254,7 +269,7 @@ def flow(r):
         st = {k: "todo" if v == "now" else v for k, v in st.items()}
         st[4], tx[4], now = "work", "making the video" + (f", {making.replace('/', ' of ')}" if making else ""), 4
     if up:
-        nxt, now = "Done: it's on YouTube.", 5
+        nxt, now = "Nothing: it's on YouTube.", 5
     elif making is not None:
         nxt = "Nothing to do: Bweh is making the video. Keep Bweh open."
     elif r.get("failed"):
@@ -267,7 +282,7 @@ def flow(r):
         nxt = ("Nothing to do: it starts when the match before it is done." if job.get("status") == "queued" else
                "Nothing to do: Bweh is cutting.")
     elif not video_ok:
-        nxt = "Make the video." if r.get("points") else "Not cut yet."
+        nxt = ("Make the points video again." if r.get("stale") else "Make the video.") if r.get("points") else "Not cut yet."
     elif now == 3:
         nxt = (("Watch it through and fix what you see." if tc == 0 else
                 "Check the points it isn't sure of, then watch it through.") +

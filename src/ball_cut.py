@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path
 
 import numpy as np
+from safe_write import save_np  # noqa: E402
 
 import gpu  # noqa: E402
 
@@ -87,11 +88,11 @@ def ball_ends(mid, video, spans, end_setting="medium", log=print, return_curves=
         elif wasb:
             blobs = ballnet.detect(net, ballnet.frames(video, t0, t1 - t0, every, size), scale, 0.3)[:, :3]
             t = t0 + np.arange(len(blobs)) * every / fps
-            np.savez(f, t=t, blobs=blobs, clip=np.array([s, e]))
+            save_np(f, t=t, blobs=blobs, clip=np.array([s, e]))
         else:
             blobs = det(bt.decode(video, t0, t1 - t0, fps))
             t = t0 + np.arange(len(blobs)) * gpu.every(fps) / fps
-            np.savez(f, t=t, blobs=blobs, clip=np.array([s, e]))
+            save_np(f, t=t, blobs=blobs, clip=np.array([s, e]))
         wins.append((t, blobs))
         if (k + 1) % 20 == 0:
             log(f"  ball: tracked {k + 1}/{len(spans)} points", flush=True)

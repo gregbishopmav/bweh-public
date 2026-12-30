@@ -112,12 +112,13 @@ def run(mid, video=None, step=2.0, log=print):
     src = Path(video) if video else (proxy if proxy.exists() else full)
     st = find_moves(src, step, log)
     out = {"video": str(src), "step": step, "stretches": [[round(a, 1), round(b, 1)] for a, b in st]}
-    (ROOT / "work" / mid / "camera_moves.json").write_text(json.dumps(out, indent=1))
+    done = ROOT / "work" / mid / "camera_moves.json"       # autocut skips this step once it's there: written last (2026-12-29)
     segf = ROOT / "work" / mid / "court_segments.json"
     if len(st) <= 1:
         log(f"{mid}: camera steady (no moves)")
         if segf.exists():
             segf.unlink()
+        done.write_text(json.dumps(out, indent=1))
         return out
     segs = []
     longest = max(st, key=lambda x: x[1] - x[0])
@@ -152,6 +153,7 @@ def run(mid, video=None, step=2.0, log=print):
         cj.write_text(json.dumps(main, indent=1))       # the main view's fit (a whole-match median would blur)
         if main_img is not None:
             courtmod.save_check(mid, main, main_img)
+    done.write_text(json.dumps(out, indent=1))
     log(f"{mid}: {len(st)} stretches, court fitted on {sum(s['court'] is not None for s in segs)}")
     return out
 

@@ -16,6 +16,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from safe_write import concat_line
+
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -95,7 +97,7 @@ def join(mid, src, log=print):
         return files[0]
     out = ROOT / "work" / mid / "camB.mp4"
     lst = ROOT / "work" / mid / "camB_concat.txt"
-    lst.write_text("".join(f"file '{p.as_posix()}'\n" for p in files))
+    lst.write_text("".join(concat_line(p) for p in files), encoding="utf-8")
     if not out.exists():
         log(f"joining {len(files)} camera B files (no re-encode)...")
         _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,

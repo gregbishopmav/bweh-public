@@ -31,8 +31,12 @@ def run_windows(video, wins, out, every, scale, weights, prefix):
             print("stopped (work/ball/STOP)", flush=True)
             raise SystemExit(0)
         f = out / f"{prefix}_{k:04d}.npz"
-        if f.exists():
-            continue
+        try:                             # kept by point number: after another match start that is another point (2026-12-29)
+            with np.load(f) as z:
+                if np.allclose(z["clip"], [s, e], atol=0.05):
+                    continue
+        except Exception:  # noqa: BLE001  (not there yet, or damaged)
+            pass
         bl = ballnet.detect(model, ballnet.frames(video, s, e - s, every, (W, H)), scale, 0.3)
         t = s + np.arange(len(bl)) * every / fps_in
         np.savez(f.with_suffix(".part.npz"), t=t, blobs=bl, clip=np.array([s, e]))

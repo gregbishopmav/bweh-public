@@ -164,6 +164,36 @@ def fail(bid, why):
           "finishes without it and the boost is switched off", flush=True)
 
 
+def repair():
+    """At start. Until 2026-12-29 closing Bweh during a cut, or a full disk, looked like a crash of the card: what that
+    switched off (code 1, a plain program error) gets one new chance. -> True when a crash switched the card's speed-up
+    off since the last start (the user is told once)."""
+    st = state()
+    if not st.get("repaired"):
+        import speed_pack
+        for bid in ("trt_rtx", "tensorrt", "openvino", "nvidia", "amd", "directx"):
+            s = st.get(bid) or {}
+            if (s.get("status") == "off" and str(s.get("note", "")).startswith("switched off after")
+                    and str(s.get("note")).endswith("(code 1)")):
+                p = BY_ID[bid].get("pack")
+                if p and (not (PACKS / p).is_dir() or speed_pack.outdated(p)):
+                    continue
+                f = speed_pack.ACTIVE if p else ACTIVE
+                if not f.exists():
+                    f.write_text(p or bid, encoding="utf-8")
+                s.update(status="working", note="")
+        st["repaired"] = 1
+        if len(st) > 1:
+            _save(st)
+    told = False
+    for bid in ("nvidia", "amd", "directx"):
+        s = st.get(bid) or {}
+        if s.get("status") == "off" and str(s.get("note", "")).startswith("switched off after two") and not s.get("told"):
+            s["told"] = told = True
+            _save(st)
+    return told
+
+
 # ---------------------------------------------------------------- what fits this PC
 def pc():
     import speed_pack
@@ -301,8 +331,11 @@ def _row(b, p, st, busy, using):
         text, tone, act = "Being set up: see the Jobs tab", "blue", ""
     elif inuse:
         text, tone, act = "In use", "green", "off"
+        if b.get("needs_pack") and using is False:
+            text, tone = "On, for when your card is in use", "grey"
         if pack and using is False:
-            text, tone, act = "Ready: restart Bweh to use it", "blue", ""
+            text, tone, act = "Ready: restart Bweh to use it", "blue", "off" if speed_pack.active() == pack else ""
+            why = "Still not in use after a restart? Restart the PC, then update the graphics driver."
         elif pack:
             act = "off" if speed_pack.active() == pack else ""        # built into this copy: nothing to switch off
     elif ready and (pack or mine or status == "working"):
@@ -326,6 +359,10 @@ def _row(b, p, st, busy, using):
             "hint": ("AMD has a newer version. To get it: switch this off, restart Bweh, then add it again."
                      if old and inuse and act == "off" else ""), "group": "other",
             "failed": status == "off" and not mine and not NOT_ITS_FAULT.search(note)}
+
+
+def speed_pack_kinds():
+    return {b["pack"] for b in BOOSTS if b.get("pack")}
 
 
 def listing(busy=(), using=None):
@@ -382,7 +419,7 @@ def listing(busy=(), using=None):
     now = [r for r in out if r["group"] == "now"]
     nxt = [r for r in out if r["group"] == "next"]
     waiting = any(r["state"].startswith("Ready") for r in out)
-    extra = "".join(f" with {r['title'].split(' (')[0]}" for r in now if not r["pack"])
+    extra = "".join(f" with {r['title'].split(' (')[0]}" for r in now if not r["pack"] and r["state"] == "In use")
     if pack and using is not False:
         head = f"The AI models run on your {card}{extra}."
     elif card:
@@ -390,7 +427,10 @@ def listing(busy=(), using=None):
         head = f"Your PC has {an} {card}, but the AI models run on the processor{extra}."
     else:
         head = f"Bweh found no graphics card it can use, so the AI models run on the processor{extra}."
-    if waiting:
+    if pack and using is False and pack in speed_pack_kinds() and pack not in rows:
+        todo = ("The speed-up of another graphics card is still on. Switch it off (Settings → Graphics-card speed-up), restart "
+                "Bweh, and it offers the right one.")
+    elif waiting:
         todo = "Restart Bweh to start using the speed-up."
     elif any(r["id"] in busy for r in out):
         todo = "A speed boost is being set up: see the Jobs tab."

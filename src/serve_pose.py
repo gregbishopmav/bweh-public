@@ -43,6 +43,7 @@ import cv2
 import os
 
 import numpy as np
+from safe_write import save_np  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -221,8 +222,14 @@ def cached(mid, root=None):
     """(set of frame indices done, rows array)."""
     done, rows = set(), []
     for p in sorted(cache_dir(mid, root).glob("seg_*.npz")):
-        z = np.load(p)
-        done.update(z["done"].tolist()); rows.append(z["rows"])
+        try:
+            with np.load(p) as z:
+                dn, rw = z["done"].tolist(), z["rows"]
+        except Exception as ex:  # noqa: BLE001  (cut off by a full disk or a power cut: those frames are looked at again)
+            print(f"  pose cache {p.name} is damaged and is made again ({type(ex).__name__})", flush=True)
+            p.unlink(missing_ok=True)
+            continue
+        done.update(dn); rows.append(rw)
     return done, (np.concatenate(rows) if rows else np.zeros((0, NCOL), np.float32))
 
 
@@ -250,7 +257,7 @@ def ensure(mid, windows, log=True):
     for a, b in runs:
         crop = far_crop(courtmod.load(mid, a / FPS))      # the court where the camera pointed then
         rows, dn = pose_frames(video, a, b - a + 1, crop)
-        np.savez_compressed(cache_dir(mid) / f"seg_{a}_{b}.npz", rows=rows, done=np.array(dn, np.int64), far_v=FAR_V)
+        save_np(cache_dir(mid) / f"seg_{a}_{b}.npz", packed=True, rows=rows, done=np.array(dn, np.int64), far_v=FAR_V)
         n_done += b - a + 1
         if log:
             el = time.time() - tstart
@@ -294,7 +301,7 @@ def ensure_full(mid, step=1, t0=0.0, t1=None, chunk_s=300.0, log=print):
         want = set(r)
         dn = [k for k in dn if k in want]
         rows = rows[np.isin(rows[:, 0].astype(np.int64), dn)]
-        np.savez_compressed(cache_dir(mid) / f"seg_{r[0]}_{r[-1]}_f{step}.npz", rows=rows, done=np.array(dn, np.int64),
+        save_np(cache_dir(mid) / f"seg_{r[0]}_{r[-1]}_f{step}.npz", packed=True, rows=rows, done=np.array(dn, np.int64),
                             far_v=FAR_V)
         n_done += len(dn)
         el = time.time() - tstart
@@ -312,7 +319,7 @@ def refar(mid, log=True):
         z = np.load(p); dn = z["done"]; rows = z["rows"]
         far, dn2 = pose_frames(video, int(dn.min()), int(dn.max() - dn.min() + 1), crop, near=False)
         rows = np.concatenate([rows[rows[:, 1] == 0], far[np.isin(far[:, 0], dn)]])
-        np.savez_compressed(p, rows=rows, done=dn, far_v=FAR_V)
+        save_np(p, packed=True, rows=rows, done=dn, far_v=FAR_V)
         n_done += len(dn)
         if log:
             print(f"  far pass {mid}: {n_done}/{tot} frames, {n_done / (time.time() - tstart):.1f} frames/s", flush=True)

@@ -38,7 +38,7 @@ def probe(video):
 
 
 def _esc(text):
-    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’").replace("%", "\\%")
+    return text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "’")
 
 
 def _atempo(speed):
@@ -71,7 +71,7 @@ def render_replay(spec, stitched, out, level=None):
     v.append(f"drawtext=fontfile='{FONT}':text='REPLAY':fontsize={int(34 * sc)}:fontcolor=white@0.9:"
              f"box=1:boxcolor=0xC81E1E@0.85:boxborderw={int(10 * sc)}:x=w-tw-{int(40 * sc)}:y={int(36 * sc)}")
     if spec.get("text"):
-        v.append(f"drawtext=fontfile='{FONT}':text='{_esc(spec['text'])}':fontsize={fs}:fontcolor=white:"
+        v.append(f"drawtext=fontfile='{FONT}':text='{_esc(spec['text'])}':expansion=none:fontsize={fs}:fontcolor=white:"
                  f"borderw={int(4 * sc)}:bordercolor=black@0.8:x=(w-tw)/2:y=h-th-{int(90 * sc)}:"
                  f"alpha='min(1,max(0,(t-0.3)/0.5))'")
     v.append("format=yuv420p")

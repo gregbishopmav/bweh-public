@@ -17,10 +17,12 @@ zoom (Shift+click on the video = zoom centre), Preview renders that replay betwe
 its point (replay.py). Stored in score.json under "replays" as raw match seconds.
 """
 import argparse
+import copy
 import csv
 import dataclasses
 import functools
 import hashlib
+import io
 import json
 import math
 
@@ -35,8 +37,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from scoring import State, Fmt, step, start_state
-from scoreboard_overlay import draw
+from scoreboard_overlay import Sets, draw
 from replay import render_replay
+from safe_write import concat_line, concat_paths, move_file, plain, write_whole
 import gpu  # noqa: E402  (NVIDIA or not: gpu.py)
 
 SRC = Path(__file__).resolve().parent
@@ -82,12 +85,73 @@ CHECK_LOW = 0.55          # unmarked guesses below this go on the check list (wa
 PAIR_HIGH = 0.80          # swapped-pair check: guesses below this can be half of a pair (see to_check)
 
 
+def unmark_end(W, points, end, keep=()):
+    """Take back the "not a point" marks a match end made (W is changed). They are remembered by their clip's raw start:
+    a clip trimmed since still counts (2026-12-29: "Keep every clip" missed it)."""
+    was = {float(k): v for k, v in (end.get("was") or {}).items()}
+    for m in end.get("marked") or []:
+        i = next((i for i, p in enumerate(points) if abs(p[0] - m) < 0.6), None)
+        if i is None:
+            i = next((i for i, p in enumerate(points) if W.get(str(i)) == "x" and (p[0] <= m <= p[1] or 0 < p[0] - m <= 5.0)), None)
+        if i is None or W.get(str(i)) != "x" or str(i) in keep:
+            continue
+        old = next((v for k, v in was.items() if abs(k - m) < 0.05), None)
+        if old is None:
+            W.pop(str(i), None)
+        else:
+            W[str(i)] = old
+
+
+def park_match_end(out, forget=False):
+    """The match is about to be cut again: its points get other numbers, and marks go by number, so the end's "not a
+    point" marks would land on real points (2026-12-29). They are taken off now and set again on the new list
+    (app.get_match, "redo"). forget: the end was answered anew, so the old one goes."""
+    f = Path(out) / "score.json"
+    try:
+        d = json.loads(f.read_text(encoding="utf-8"))
+        rows = list(csv.DictReader(open(Path(out) / "points.csv")))
+    except (OSError, ValueError):
+        return False
+    end = d.get("match_end")
+    if not end:
+        return False
+    unmark_end(d.setdefault("winners", {}), [(float(r["start_s"]), float(r["end_s"])) for r in rows], end,
+               d.get("keep_clips") or {})
+    if forget:
+        d.pop("match_end")
+    elif end.get("t") is not None:
+        d["match_end"] = {"t": end["t"], "marked": [], "redo": 2 if end.get("was") else 1}
+    write_whole(f, json.dumps(d, indent=1))
+    return True
+
+
 def one_step(f):
     """A Match action that saves more than once is still one Ctrl+Z (its first undo label names it)."""
     @functools.wraps(f)
     def g(self, *a, **k):
         with self.undo_group(None):
             return f(self, *a, **k)
+    return g
+
+
+def all_or_nothing(f):
+    """A change of the point list writes points.csv, then score.json. When the second couldn't be written, every later mark
+    sat one point off after reopening (2026-12-29): now both go back to how they were, and the error says what to do."""
+    @functools.wraps(f)
+    def g(self, *a, **k):
+        files, steps = self._files_now(), self._steps()
+        data, points, added = copy.deepcopy(self.data), list(self.points), set(self.added)
+        try:
+            return f(self, *a, **k)
+        except Exception as ex:
+            self._put_back(files)
+            for x in self._steps():
+                if x not in steps:
+                    x.unlink(missing_ok=True)
+            self.data, self.points, self.added = data, points, added
+            if isinstance(ex, OSError):
+                raise RuntimeError(plain(ex)) from ex
+            raise
     return g
 
 
@@ -272,9 +336,9 @@ class Match:
 
     # keys this page owns in score.json; anything else in the file (e.g. who-won suggestions written by another
     # tool while the page is open) is kept on save and picked up again by reload_foreign()
-    OWN = ("lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
+    OWN = ("games", "camera_follows", "lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
            "first_servers",
-           "show_guesses", "game_starts", "scoring_view", "missing_winners", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end")
+           "show_guesses", "game_starts", "scoring_view", "missing_winners", "no_missing", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end", "players_asked", "refind")
 
     def _guesses_on(self):
         if "show_guesses" not in self.data and (self.out / "suggested_winners.json").exists():
@@ -293,19 +357,19 @@ class Match:
         label = self._describe(disk, self.data)
         if label:
             self.push_undo(label)                          # the files as they are now = the state before this change
-        self.store.write_text(json.dumps(self.data, indent=1))
+        write_whole(self.store, json.dumps(self.data, indent=1))
 
     # ---- undo / redo (the user 2026-11-29: "oh crap I just screwed everything up, go back" must always work)
     # Before every change the match's files (score.json, points.csv, suggested_winners.json) are copied into
     # output/<id>/history/, newest last, so undo also works after the window was closed or the points video remade.
     HIST_MAX = 300
     HIST_FILES = ("score.json", "points.csv", "suggested_winners.json")
-    VIEW_KEYS = {"show_guesses", "scoring_view", "mark_times", "title_auto", "sets_from_job", "watched"}     # not worth an undo step on their own
+    VIEW_KEYS = {"show_guesses", "scoring_view", "mark_times", "title_auto", "sets_from_job", "watched", "players_asked", "refind"}     # not worth an undo step on their own
     LABELS = (("first_server", "Serves first"), ("first_servers", "who serves"), ("names", "team names"),
               ("player_names", "player names"), ("team_order", "Team 1 / Team 2"), ("match_tb", "3rd set"), ("sets_plan", "what was played"),
-              ("game_starts", "new game marks"), ("segments", "scoreboards"), ("missing_winners", "a missing point"),
+              ("game_starts", "new game marks"), ("segments", "scoreboards"), ("missing_winners", "a missing point"), ("no_missing", "nothing missing"),
               ("replays", "slo-mo replays"), ("title", "match name"), ("kind", "match type"),
-              ("board_style", "scoreboard style"), ("ending", "ending"), ("format", "format"),
+              ("board_style", "scoreboard style"), ("ending", "ending"), ("format", "format"), ("games", "games per set"), ("camera_follows", "camera stays behind one player"),
               ("remembered", "final score you remember"), ("watermark", "Bweh mark"),
               ("video_speed", "final video speed"))
 
@@ -318,12 +382,16 @@ class Match:
             aj = json.loads((self.out / "app_job.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        if "sets_plan" not in aj and "match_tb" not in aj:
+        if not {"sets_plan", "match_tb", "games", "camera_follows"} & set(aj):
             return
         if aj.get("sets_plan"):
             self.data["sets_plan"] = aj["sets_plan"]
         if "match_tb" in aj:
             self.data["match_tb"] = bool(aj["match_tb"])
+        if aj.get("games") == 4:
+            self.data["games"] = 4
+        if aj.get("camera_follows"):
+            self.data["camera_follows"] = True
         self.data["sets_from_job"] = True
 
     def _describe(self, old, new):
@@ -350,6 +418,23 @@ class Match:
             out[n] = f.read_text(encoding="utf-8") if f.exists() else None
         return out
 
+    def _steps(self):
+        d = self._hist_dir()
+        return sorted(d.glob("*.json")) if d.exists() else []
+
+    def _write_back(self, n, txt):
+        write_whole(self.out / n, txt.replace("\n", "\r\n") if n.endswith(".csv") else txt)      # line ends as csv writes them
+
+    def _put_back(self, files):
+        """The match's files as they were, after a change that couldn't be written completely."""
+        now = self._files_now()
+        for n, txt in files.items():
+            if txt is not None and now.get(n) != txt:
+                try:
+                    self._write_back(n, txt)
+                except OSError:
+                    pass
+
     def push_undo(self, label, keep_redo=False):
         if getattr(self, "_group", None):
             if self._group["pushed"]:
@@ -360,10 +445,13 @@ class Match:
             d = self._hist_dir()
             d.mkdir(exist_ok=True)
             safe = re.sub(r"[^\w ,.()/-]", "", label)[:80].replace("/", "-")
-            (d / f"{time.time_ns():020d}__{safe}.json").write_text(
-                json.dumps({"label": label, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "files": self._files_now()}),
-                encoding="utf-8")
-            hs = sorted(d.glob("*.json"))
+            hs = self._steps()
+            t = time.time_ns()
+            if hs and hs[-1].name[:20].isdigit():            # the PC's clock was set back: this is still the newest step
+                t = max(t, int(hs[-1].name[:20]) + 1)
+            write_whole(d / f"{t:020d}__{safe}.json", json.dumps(
+                {"label": label, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "files": self._files_now()}))
+            hs = self._steps()
             for f in hs[:-self.HIST_MAX]:
                 f.unlink()
         except OSError:
@@ -407,35 +495,48 @@ class Match:
                 if f.exists() and n != "points.csv":
                     f.unlink()
             else:
-                f.write_text(txt, encoding="utf-8")
+                self._write_back(n, txt)
+        seen = self.data.get("watched")
         self.data = json.loads(self.store.read_text()) if self.store.exists() else \
             {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
         self._guesses_on()                         # undone back to before anything was saved
+        if seen is not None:                       # how far the video was watched isn't a change to take back
+            self.data["watched"] = seen
         pts = list(csv.DictReader(open(self.out / "points.csv")))
         self.points = [(float(r["start_s"]), float(r["end_s"])) for r in pts]
         self.added = {k for k, r in enumerate(pts) if r.get("confidence") == "added"}
         for a in ("_afs", "last_states"):
             if hasattr(self, a):
                 delattr(self, a)
+        if files.get("points.csv") != before:      # the clips are other ones: read their serves again (2026-12-29)
+            self.sides, self.pose_ends, self._stale = self._sides(), self._pose_ends(), True
         return files.get("points.csv") is not None and files.get("points.csv") != before
 
     def undo(self):
         """Back one step. Returns (label, points_changed) or None when there is nothing to undo."""
-        d = self._hist_dir()
-        hs = sorted(d.glob("*.json")) if d.exists() else []
-        if not hs:
-            return None
-        e = json.loads(hs[-1].read_text(encoding="utf-8"))
-        while e["files"] == self._files_now():     # an edit that changed nothing (the same match end again): not a step
-            hs.pop().unlink()
+        hs, now = self._steps(), self._files_now()
+        while True:
             if not hs:
                 return None
-            e = json.loads(hs[-1].read_text(encoding="utf-8"))
+            try:
+                e = json.loads(hs[-1].read_text(encoding="utf-8"))
+                if e["files"].get("score.json"):
+                    json.loads(e["files"]["score.json"])
+                if e["files"] != now:              # else an edit that changed nothing (the same match end again): not a step
+                    break
+            except (ValueError, KeyError, AttributeError):       # damaged by a power cut: it blocked every step behind it
+                pass
+            hs.pop().unlink()
         if not hasattr(self, "redo_stack"):
             self.redo_stack = []
-        self.redo_stack.append({"label": e["label"], "files": self._files_now()})
+        try:
+            changed = self._restore(e["files"])
+        except OSError:                            # half put back: as it was, and the step stays
+            self._put_back(now)
+            raise
+        self.redo_stack.append({"label": e["label"], "files": now})
         hs[-1].unlink()
-        return e["label"], self._restore(e["files"])
+        return e["label"], changed
 
     def redo(self):
         rs = getattr(self, "redo_stack", None) or []
@@ -567,6 +668,7 @@ class Match:
                 return min(b + 2.0, g1 - 0.1)
         return min(t + 10.0, g1 - 0.1)
 
+    @all_or_nothing
     def insert_point(self, i, s, e):
         """Add a point (raw seconds s..e) just before point i: points.csv gets the row (confidence "added") and every
         point-numbered field in score.json / suggested_winners.json moves along, so the user's marks stay on their points.
@@ -597,10 +699,7 @@ class Match:
         for k, r in enumerate(rows, 1):
             if "n" in r:
                 r["n"] = str(k)
-        with open(pc, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=cols)
-            w.writeheader()
-            w.writerows(rows)
+        write_rows(pc, cols, rows)
 
         def shift_keys(d):
             return {(str(int(k) + 1) if str(k).isdigit() and int(k) >= i else k): v for k, v in (d or {}).items()}
@@ -612,20 +711,24 @@ class Match:
         mw = shift_keys(d.get("missing_winners"))
         mw.pop(str(i + 1), None)               # the gap before the old point i is now the new point itself
         d["missing_winners"] = mw
+        nm = shift_keys(d.get("no_missing"))
+        if nm.get(str(i + 1)):                 # nothing else is missing around the point just added
+            nm[str(i)] = 1
+        d["no_missing"] = nm
         self._move_extras(d, rows, lambda k: k + 1 if k >= i else k)
         d["game_starts"] = sorted(g + 1 if g >= i else g for g in d.get("game_starts") or [])
         d["segments"] = [dict(x, **{"from": int(x["from"]) + 1}) if int(x["from"]) >= i else x
                          for x in d.get("segments") or []]
         if isinstance(d.get("suggested"), dict):
             d["suggested"] = shift_keys(d["suggested"])
-        self.store.write_text(json.dumps(d, indent=1))
+        write_whole(self.store, json.dumps(d, indent=1))
         sf = self.out / "suggested_winners.json"
         if sf.exists():
             try:
                 x = json.loads(sf.read_text())
                 if isinstance(x.get("suggested"), dict):
                     x["suggested"] = shift_keys(x["suggested"])
-                sf.write_text(json.dumps(x, indent=1))
+                write_whole(sf, json.dumps(x, indent=1))
             except Exception:
                 pass
 
@@ -640,6 +743,7 @@ class Match:
             e = t + 1.0
         return max(s + 1.0, min(e, limit))
 
+    @all_or_nothing
     def replace_stretch(self, i, j, new):
         """Re-mark points i..j (inclusive) from the raw footage: they are replaced by new = [(start, end, winner)]
         (winner 0 / 1 / None), in order. Later points' marks and every point-numbered field move by the difference.
@@ -647,7 +751,7 @@ class Match:
         import shutil
         n_old = j - i + 1
         new = sorted(new)
-        lo = self.points[i - 1][1] - 30.0 if i > 0 else 0.0
+        lo = self.points[i - 1][0] + 1.0 if i > 0 else 0.0
         hi = self.points[j + 1][0] if j + 1 < len(self.points) else 1e12
         if any(not (lo <= s < e <= hi + 0.5) for s, e, _ in new):
             raise ValueError("A marked point falls outside the stretch.")
@@ -656,6 +760,7 @@ class Match:
                 raise ValueError("Two of the marked serves are less than a second apart. Mark them again.")
             new[k] = (new[k][0], min(new[k][1], new[k + 1][0] - 0.1), new[k][2])
         self.push_undo(f"re-mark points {i + 1}-{j + 1}")
+        old_start = [p[0] for p in self.points]
         pc = self.out / "points.csv"
         shutil.copy2(pc, self.out / "points_before_remark.csv")
         if self.store.exists():
@@ -676,10 +781,7 @@ class Match:
         for k, r in enumerate(rows, 1):
             if "n" in r:
                 r["n"] = str(k)
-        with open(pc, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=cols)
-            w.writeheader()
-            w.writerows(rows)
+        write_rows(pc, cols, rows)
         delta = len(new) - n_old
 
         def move(d, drop_from=i, drop_to=j):
@@ -704,19 +806,34 @@ class Match:
         self._move_extras(d, rows, lambda k: None if i <= k <= j else k + delta if k > j else k)
         d["cleared"] = move(d.get("cleared"))
         d["missing_winners"] = move(d.get("missing_winners"), i, j + 1)
+        nm = move(d.get("no_missing"), i, j + 1)
+        after = (d.get("no_missing") or {}).get(str(j + 1))
+        if after and new:                      # nothing missing up to the point after it: nor in the stretch just watched
+            nm.update({str(k): 1 for k in range(i, i + len(new))}, **{str(i + len(new)): after})
+        d["no_missing"] = nm
         d["game_starts"] = sorted({g + delta if g > j else g for g in d.get("game_starts") or [] if not (i <= g <= j)})
-        d["segments"] = [dict(x, **{"from": int(x["from"]) + delta}) if int(x["from"]) > j else x
-                         for x in d.get("segments") or [] if not (i < int(x["from"]) <= j)]
+        segs = []                             # one inside the stretch goes to the first new clip from its time on (2026-12-29:
+        for x in d.get("segments") or []:     # it was dropped, and every later point counted for the old teams)
+            f = int(x["from"])
+            if i < f <= j:
+                f = next((i + k for k, (a, _b, _w) in enumerate(new) if a >= old_start[f] - 3.0), i + len(new))
+                if f >= len(rows):
+                    continue
+            elif f > j:
+                f += delta
+            if not any(int(y["from"]) == f for y in segs):
+                segs.append(dict(x, **{"from": f}))
+        d["segments"] = segs
         if isinstance(d.get("suggested"), dict):
             d["suggested"] = move(d["suggested"])
-        self.store.write_text(json.dumps(d, indent=1))
+        write_whole(self.store, json.dumps(d, indent=1))
         sf = self.out / "suggested_winners.json"
         if sf.exists():
             try:
                 x = json.loads(sf.read_text())
                 if isinstance(x.get("suggested"), dict):
                     x["suggested"] = move(x["suggested"])
-                sf.write_text(json.dumps(x, indent=1))
+                write_whole(sf, json.dumps(x, indent=1))
             except Exception:
                 pass
 
@@ -817,14 +934,24 @@ class Match:
             return None
         if i >= len(states):
             return None
-        turns = [0, 0]
+        turns, was = [0, 0], None              # service games so far; a tiebreak is one, of the team that opened it
         for x in range(seg["from"], i + 1):
             if x >= len(states):
                 return None
-            srv = states[x].server
-            if x == seg["from"] or srv != states[x - 1].server:
-                turns[srv] += 1
-        t = states[i].server
+            st = states[x]
+            game = (len(st.sets), sum(st.games), bool(st.tb))
+            if game != was:
+                op = st.tb_first if st.tb and st.tb_first in (0, 1) else st.server
+                if was and game[0] == was[0]:
+                    for k_ in range(game[1] - was[1] - 1):    # a game with no clip at all between the two
+                        turns[1 - op if k_ % 2 == 0 else op] += 1
+                turns[op] += 1
+                was = game
+        st, t = states[i], states[i].server
+        if st.tb and st.tb_first in (0, 1):    # inside it: one point, then two each, the four in turn
+            n = (sum(st.points) + 1) // 2 // 2
+            turns = [x + n for x in turns]
+            turns[1 - st.tb_first] += 1
         pl = self.team_players(i)[t]
         if len(pl) != 2 or fs.get(str(t)) not in pl:
             return None
@@ -853,6 +980,7 @@ class Match:
         self.data["first_servers"] = d
         self.save()
 
+    @all_or_nothing
     def adjust_point(self, i, s=None, e=None):
         """Move point i's start and/or end (raw seconds) in points.csv; the numbering doesn't change, so every mark stays.
         A start moved into the previous clip ends that clip just before it; an end stops just before the next point.
@@ -865,7 +993,7 @@ class Match:
         s = s0 if s is None else float(s)
         e = e0 if e is None else float(e)
         lo = self.points[i - 1][0] + 1.0 if i > 0 else 0.0
-        hi = self.points[i + 1][0] - 0.05 if i + 1 < len(self.points) else e + 1e9
+        hi = self.points[i + 1][0] - 0.05 if i + 1 < len(self.points) else max(self.recording_end(e + 1e9), e0)
         if self.loose(i + 1):                # a "not a point" clip gives way (the user 2026-12-27), down to half a second
             hi = max(hi, self.points[i + 1][1] - 0.55)
         if self.loose(i - 1):
@@ -894,13 +1022,22 @@ class Match:
             if "dur_s" in rows[i + 1]:
                 rows[i + 1]["dur_s"] = f"{ne - ns:.2f}"
             self.points[i + 1] = (ns, ne)
-        with open(pc, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-            w.writeheader()
-            w.writerows(rows)
+        write_rows(pc, list(rows[0].keys()), rows)
         self.points[i] = (s, e)
+        # the serving side and end are read at the clip's start: a joined clip trimmed back to its serve kept the reading
+        # of the part cut away until the match was opened again, and the score assumed a missing point (2026-12-29)
+        self.sides, self.pose_ends, self._stale = self._sides(), self._pose_ends(), True
         return s, e
 
+    def _drop_stale(self):
+        """After a trim: forget what was worked out from the old clip times (scores() does it, so the review window
+        works it out in the background instead of while the clip is being dragged)."""
+        if getattr(self, "_stale", False):
+            for k in ("_base", "_resolve_key", "_resolve_val", "_guess_key", "_guess_val", "_calls_c", "_afs"):
+                self.__dict__.pop(k, None)
+            self._cue_cache, self._sug_cache, self._stale = {}, {}, False
+
+    @all_or_nothing
     def remove_added_point(self, i):
         """Undo an added point (only rows added by hand): drop it from points.csv and move every point-numbered field
         in score.json / suggested_winners.json back by one. Backups as insert_point."""
@@ -918,10 +1055,7 @@ class Match:
         for k, r in enumerate(rows, 1):
             if "n" in r:
                 r["n"] = str(k)
-        with open(pc, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=cols)
-            w.writeheader()
-            w.writerows(rows)
+        write_rows(pc, cols, rows)
 
         def back(d):
             out = {}
@@ -940,23 +1074,29 @@ class Match:
         d["keep_clips"] = back(d.get("keep_clips"))
         d["cleared"] = back(d.get("cleared"))
         d["missing_winners"] = back(d.get("missing_winners"))
+        d["no_missing"] = back(d.get("no_missing"))
         self._move_extras(d, rows, lambda k: None if k == i else k - 1 if k > i else k)
         d["game_starts"] = sorted({g - 1 if g > i else g for g in d.get("game_starts") or [] if g != i or i == 0})
-        d["segments"] = [dict(x, **{"from": int(x["from"]) - 1}) if int(x["from"]) > i else x
-                         for x in d.get("segments") or [] if int(x["from"]) != i]
+        segs = []                             # one that started on the removed clip starts on the next one
+        for x in d.get("segments") or []:
+            f = int(x["from"]) - (int(x["from"]) > i)
+            if f < len(rows) and not any(int(y["from"]) == f for y in segs):
+                segs.append(dict(x, **{"from": f}))
+        d["segments"] = segs
         if isinstance(d.get("suggested"), dict):
             d["suggested"] = back(d["suggested"])
-        self.store.write_text(json.dumps(d, indent=1))
+        write_whole(self.store, json.dumps(d, indent=1))
         sf = self.out / "suggested_winners.json"
         if sf.exists():
             try:
                 x = json.loads(sf.read_text())
                 if isinstance(x.get("suggested"), dict):
                     x["suggested"] = back(x["suggested"])
-                sf.write_text(json.dumps(x, indent=1))
+                write_whole(sf, json.dumps(x, indent=1))
             except Exception:
                 pass
 
+    @all_or_nothing
     def merge_next(self, i):
         """Join point i and point i + 1 into one clip (the cutter split one rally in two; the user 2026-12-09): it runs
         from point i's start to point i + 1's end. Who won comes from the second part (the rally's end decides),
@@ -981,10 +1121,7 @@ class Match:
         for k, r in enumerate(rows, 1):
             if "n" in r:
                 r["n"] = str(k)
-        with open(pc, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=cols)
-            w.writeheader()
-            w.writerows(rows)
+        write_rows(pc, cols, rows)
         j = i + 1
 
         def back(d, keep_second=False):
@@ -1012,6 +1149,7 @@ class Match:
         d["mark_times"] = back(d.get("mark_times"), keep_second=str(j) in (d.get("mark_times") or {}))
         d["keep_clips"] = back(d.get("keep_clips"))
         d["cleared"] = back(d.get("cleared"))
+        d["no_missing"] = back(d.get("no_missing"))
         d["missing_winners"] = back(d.get("missing_winners"))      # a "missing point" between the two parts: gone
         self._move_extras(d, rows, lambda k: k - 1 if k > i else k)
         d["game_starts"] = sorted({g - 1 if g > j else g for g in d.get("game_starts") or [] if g != j})
@@ -1020,14 +1158,14 @@ class Match:
                          for x in d.get("segments") or []]
         if isinstance(d.get("suggested"), dict):
             d["suggested"] = back(d["suggested"], keep_second=True)
-        self.store.write_text(json.dumps(d, indent=1))
+        write_whole(self.store, json.dumps(d, indent=1))
         sf = self.out / "suggested_winners.json"
         if sf.exists():
             try:
                 x = json.loads(sf.read_text())
                 if isinstance(x.get("suggested"), dict):
                     x["suggested"] = back(x["suggested"], keep_second=True)
-                sf.write_text(json.dumps(x, indent=1))
+                write_whole(sf, json.dumps(x, indent=1))
             except Exception:
                 pass
         self.points[i] = (self.points[i][0], self.points[j][1])
@@ -1042,7 +1180,48 @@ class Match:
             mw.pop(str(i), None)
         else:
             mw[str(i)] = int(w)
+            self._no_missing_off(i)
         self.data["missing_winners"] = mw
+        self.save()
+
+    def _no_missing_off(self, i):
+        nm = dict(self.data.get("no_missing") or {})
+        nm.pop(str(i), None)
+        while i > 0 and nm.get(str(i - 1)) == 1:       # down to where K was pressed before (2)
+            i -= 1
+            nm.pop(str(i))
+        self.data["no_missing"] = nm
+
+    def no_missing_at(self):
+        """The points K was pressed on: 2 in data["no_missing"], 1 = the earlier ones of that game, filled in."""
+        nm = {int(k): v for k, v in (self.data.get("no_missing") or {}).items()}
+        out = {k for k, v in nm.items() if v == 2}
+        for k in nm:                                   # a run without a 2 (its point was removed): its last one
+            if k + 1 not in nm:
+                a = k
+                while a in nm and nm[a] != 2:
+                    a -= 1
+                if a not in nm:
+                    out.add(k)
+        return sorted(out)
+
+    def set_no_missing(self, i, on=True):
+        """K on a "1 point missing" note: nothing is missing there, so the score must not assume a point (a friend
+        2026-12-29: the note could be hidden, the extra point stayed in the score). Holds from that game's first point on
+        to point i, or the assumed point only moves one clip back. K again: the app may assume one again."""
+        if not on:
+            self._no_missing_off(i)
+        else:
+            states = self.resolve()[2]
+            nm = dict(self.data.get("no_missing") or {})
+            nm[str(i)] = 2
+            k = i - 1
+            while k > 0 and i - k <= 12 and i < len(states) and tuple(states[k].points) != (0, 0):
+                nm.setdefault(str(k), 1)
+                k -= 1
+            for a in range(k + 1, i + 1):
+                (self.data.get("missing_winners") or {}).pop(str(a), None)
+            self.data["no_missing"] = nm
         self.save()
 
     def toggle_game_start(self, i):
@@ -1105,24 +1284,33 @@ class Match:
         import match_end
         return match_end.guess([(p[0], p[1]) for p in self.points])
 
+    def scored_after(self, t):
+        """Clips after t the user has already given to a team."""
+        import match_end
+        W = self.data.get("winners") or {}
+        return [i for i in match_end.after([(p[0], p[1]) for p in self.points], t) if W.get(str(i)) in (0, 1, "?")]
+
     @one_step
-    def set_match_end(self, t):
-        """t = raw second the match ended (clips starting after it are not points), or None = keep every clip."""
+    def set_match_end(self, t, scored=False):
+        """t = raw second the match ended (clips starting after it are not points), or None = keep every clip.
+        scored: clips after it that are already scored are left out too (their marks come back with "keep every clip")."""
         import match_end
         self.push_undo("match end")
         W = self.data.setdefault("winners", {})
         old = self.data.get("match_end") or {}
         # marked clips are remembered by their raw start time: adding / removing clips renumbers them
-        for i, p in enumerate(self.points):
-            if (any(abs(p[0] - m) < 0.6 for m in old.get("marked") or []) and W.get(str(i)) == "x"
-                    and str(i) not in (self.data.get("keep_clips") or {})):
-                W.pop(str(i), None)
-        marked = []
+        unmark_end(W, self.points, old, self.data.get("keep_clips") or {})
+        marked, was = [], {}
         for i in match_end.after([(p[0], p[1]) for p in self.points], t):
-            if str(i) not in W:
+            w = W.get(str(i))
+            if w is None or (scored and w in (0, 1, "?")):
+                s = round(float(self.points[i][0]), 2)
+                if w is not None:
+                    was[str(s)] = w
                 W[str(i)] = "x"
-                marked.append(round(float(self.points[i][0]), 2))
-        self.data["match_end"] = {"t": None if t is None else round(float(t), 2), "marked": marked}
+                marked.append(s)
+        self.data["match_end"] = dict({"t": None if t is None else round(float(t), 2), "marked": marked},
+                                      **({"was": was} if was else {}))
         self.save()
         return marked
 
@@ -1381,7 +1569,7 @@ class Match:
             if nxt is not None:
                 s1, e1 = self.points[nxt]
                 clip(s1, min(e1, s1 + after), "b.mp4")
-            (tmp / "list.txt").write_text("".join(f"file '{f.as_posix()}'\n" for f in parts))
+            (tmp / "list.txt").write_text("".join(concat_line(f) for f in parts), encoding="utf-8")
             out = d / f"r{int(k)}_context.mp4"
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
                             str(tmp / "list.txt"), "-c", "copy", "-movflags", "+faststart", str(out)], check=True,
@@ -1585,7 +1773,9 @@ class Match:
         """{i: (team, confidence)} for every point the resolver had to guess (computed as if "show guesses" is on)."""
         key = (tuple(sorted(self.data["winners"].items())), tuple(self.data.get("game_starts") or []),
                self.data.get("first_server", 0), self.data.get("match_tb", True), self._sets_plan(),
-               tuple(sorted((self.data.get("missing_winners") or {}).items())), getattr(self, "_sf", (None,))[0])
+               tuple(sorted((self.data.get("missing_winners") or {}).items())), getattr(self, "_sf", (None,))[0], str(self._fmt_extra()),
+               json.dumps([self.data.get(k) for k in ("segments", "remembered", "lineups", "first_near", "match_end", "no_missing")],
+                          sort_keys=True, default=str))
         if getattr(self, "_guess_key", None) == key:
             return self._guess_val
         old = self.data.get("show_guesses", False)
@@ -1718,7 +1908,14 @@ class Match:
         if seg is not None and int(i) > 0:
             segs.append({"from": int(i), "kind": seg.get("kind", "sets"), "names": list(seg["names"]),
                          "first_server": int(seg.get("first_server", 0))})
+        # who serves first is kept by the scoreboard's place in the list: it moves with its scoreboard (2026-12-29)
+        was = [(int(x["from"]), list(x["names"])) for x in self.segments()]
+        fs = self.data.get("first_servers") or {}
         self.data["segments"] = sorted(segs, key=lambda x: x["from"])
+        if fs:
+            now = {int(x["from"]): (k, list(x["names"])) for k, x in enumerate(self.segments())}
+            self.data["first_servers"] = {str(now[f][0]): fs[str(k)] for k, (f, nm) in enumerate(was)
+                                          if str(k) in fs and f in now and now[f][1] == nm}
         self.save()
 
     def seg_of(self, i):
@@ -1812,7 +2009,7 @@ class Match:
         for k, seg in enumerate(segs):
             end = segs[k + 1]["from"] if k + 1 < len(segs) else len(self.points)
             idx = [i for i in range(seg["from"], min(end, len(ws))) if ws[i] in (0, 1, "?", "g")]
-            sets = []
+            sets, unfinished = [], False
             if idx:
                 j = idx[-1]
                 st, w = states[j], best[j][1]
@@ -1823,11 +2020,13 @@ class Match:
                         pp = list(st.points); pp[w] += 1
                         sets[-1] = tuple(pp)
                     elif not nxt.done and nxt.tb and nxt.games == (0, 0):     # tiebreak under way: its points
-                        sets = sets + [tuple(nxt.points)]
+                        sets, unfinished = sets + [tuple(nxt.points)], True
                     elif not nxt.done and nxt.games != (0, 0):
-                        sets = sets + [tuple(nxt.games)]
+                        sets, unfinished = sets + [tuple(nxt.games)], True
                 elif st.done:
                     sets = [tuple(x) for x in st.sets]
+            sets = Sets(sets)
+            sets.open = unfinished
             out.append((tuple(seg["names"]), sets))
         return out
 
@@ -1892,7 +2091,8 @@ class Match:
                 k, side, acc = q
                 lp += math.log(acc if (side ^ pm[k]) == 1 - st.near else 1 - acc)
         if not st.tb and min(st.points) >= 3 and sum(st.points) >= self.LONG_GAME_PTS:
-            lp += self.LONG_GAME_LP
+            if (self.data.get("winners") or {}).get(str(i)) not in (0, 1):   # marked: it was played (2026-12-29: an
+                lp += self.LONG_GAME_LP                                     # 18-point game got a made-up point in it)
         return lp
 
     # Long deuce games are rare. With unmarked points every winner sequence costs the same, so nothing stopped the best
@@ -2129,6 +2329,7 @@ class Match:
         force: {("w", i): winner, ("iw", i, j): winner of hidden point j before i}. Returns (log score, records),
         records[i] = (winners of the hidden points before i, winner of i)."""
         mw = {int(k): v for k, v in (self.data.get("missing_winners") or {}).items()}
+        none = {int(k) for k in (self.data.get("no_missing") or {})}      # nothing missing before these (K)
         force = {**{("iw", k, 0): v for k, v in mw.items()}, **(force or {})}
         fmts, seg_starts = fmt
         i0, hyps = start if start else (0, {start_state(fmts[0] if fmts else Fmt(),
@@ -2162,7 +2363,7 @@ class Match:
             for st0, (sc0, h) in hyps.items():
                 pre = [(st0, sc0, ())]                           # hidden points before i
                 frontier = pre
-                for j in range(0 if i in seg_starts else self.MAX_MISS):   # no hidden points before a fresh 0-0
+                for j in range(0 if i in seg_starts or i in none else self.MAX_MISS):   # no hidden points before a fresh 0-0
                     nxt = []
                     for st, sc, iw in frontier:
                         if st.done:
@@ -2172,7 +2373,7 @@ class Match:
                     pre = pre + nxt
                     frontier = nxt
                 for st, sc, iw in pre:
-                    if i in mw and not iw:
+                    if i in mw and not iw and i not in none and i not in seg_starts and not st0.done:
                         continue                               # The user said a point is missing here
                     base = sc + self._cue_lp(i, st, fmt)
                     cands = [w] if w in (0, 1) else [force[("w", i)]] if ("w", i) in force else [0, 1]   # "?", "g"
@@ -2248,9 +2449,9 @@ class Match:
         cue = self.PAIR_CUE and "g" in ws
         memo = (tuple(ws), cue, json.dumps(self.data.get("segments") or [], sort_keys=True),
                 tuple(self.data.get("game_starts") or []), self.data.get("first_server", 0),
-                self.data.get("match_tb", True), self._sets_plan(), bool(self.data.get("show_guesses", False)),
+                self.data.get("match_tb", True), str(self._fmt_extra()), self._sets_plan(), bool(self.data.get("show_guesses", False)),
                 getattr(self, "_sf", (None,))[0], tuple(sorted((self.data.get("missing_winners") or {}).items())),
-                json.dumps([self.data.get("remembered"), self.lineups_told()], sort_keys=True))
+                json.dumps([self.data.get("remembered"), sorted(self.data.get("no_missing") or {}), self.lineups_told()], sort_keys=True))
         if getattr(self, "_resolve_key", None) == memo:
             self.last_alt = getattr(self, "_resolve_alt", {})
             self.last_alt_nears = getattr(self, "_resolve_alt_nears", {})
@@ -2368,6 +2569,7 @@ class Match:
         "new_game" = the first point of a game (or tiebreak), "suggested" = the winner is the app's guess,
         "unsure" = the score depends on a "don't know" point the later marks haven't decided yet,
         "inferred" = for a "?" point, the winner the rest of the match points to (None while undecided)."""
+        self._drop_stale()
         fmts, seg_starts = self._seg_plan()
         ws, best, states, unsure = self.resolve()
         self.last_states, self.last_unsure = states, unsure       # for the live scoreboard in the app
@@ -2388,6 +2590,7 @@ class Match:
                                                       getattr(self, "last_alt_nears", {}).get(i, set()) <= {st.near}),
                      "inferred": (None if ("w", i) in unsure else best[i][1]) if w == "?" else None,
                      "missing_before": len(best[i][0]) if i < len(best) else 0,
+                     "missing_teams": list(best[i][0]) if i < len(best) else [],      # who the assumed points count for
                      "missing_winner": (self.data.get("missing_winners") or {}).get(str(i)),
                      "alt": _state_dict(self.last_alt[i]) if i in getattr(self, "last_alt", {}) else None,
                      "game_start_mark": i in set(self.data.get("game_starts") or []),
@@ -2411,8 +2614,8 @@ class Match:
                     where = {"near": "near end (closest to the camera)", "far": "far end"}
                     if i == 0:
                         msg = (f"the first serve is from the {where[pe]}, but the set-up has team {st.server + 1} "
-                               f"serving from the {st.server_end()} end: in Players, Swap ends (Team 1 = the team at "
-                               f"the near end at the start), or change Serves first")
+                               f"serving from the {st.server_end()} end. Open Match setup → Players, check that each name is on "
+                               f"the right player, then click the ball beside whoever serves first")
                     else:
                         msg = f"camera sees the server at the {where[pe]}; the score has them at the {st.server_end()} end"
                     entry["flag"] = ((entry["flag"] + "; ") if entry["flag"] else "") + msg
@@ -2463,6 +2666,9 @@ class Match:
             if i < len(out) and out[i].get("flag") and out[i]["flag"] == txt:
                 out[i]["flag"] = ""
                 out[i]["cleared"] = txt
+        for i in self.no_missing_at():
+            if i < len(out) and not out[i].get("flag") and not out[i].get("cleared"):
+                out[i]["cleared"] = "nothing missing here"
         return out
 
     def toggle_cleared(self, i, flag):
@@ -2790,6 +2996,8 @@ class Match:
             k = vh / 1080
             cap = gpu.fps_cap(stitched)                # a 120 fps recording makes a 60 fps video
             tmp = self.out / "segments_scored"; tmp.mkdir(exist_ok=True)
+            two = ["-ac", "2"] if channels(stitched) == 1 else []     # replays and the ending are stereo: a mono recording's
+            # sound ran far out of step with them at 1.05x and faster (2026-12-29)
             made = {f.name for f in tmp.glob("clip_*.mp4")}      # clips of the last render: used again if nothing about
             for f in tmp.glob("*"):                              # them changed (the user 2026-12-27: another speed took
                 if f.name not in made:                           # the full 12 minutes again)
@@ -2826,7 +3034,7 @@ class Match:
                     if sf and self.seg_of(sf["last"])[0] == self.seg_of(i)[0] - 1:
                         self.render_status = f"rendering the score before point {i + 1}"
                         seg_card = self._render_ending('card', sf, self.points[sf['last']][1], stitched, tmp, k, f'_{i:04d}')
-                        lst.append(f"file '{seg_card.as_posix()}'\n")
+                        lst.append(concat_line(seg_card))
                 if st == "skip":
                     continue
                 args = ["-ss", f"{s:.3f}", "-i", str(stitched)]
@@ -2856,16 +3064,16 @@ class Match:
                 else:
                     args += ["-map", "0:v:0", "-map", "0:a:0", *(["-vf", vf] if vf else [])]
                 args += ["-t", f"{e - s:.3f}", *cap, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+                         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", *two]
                 seg = tmp / f"clip_{clip_key(args)}.mp4"
                 clips.append((i, seg, args))
-                lst.append(f"file '{seg.as_posix()}'\n")
+                lst.append(concat_line(seg))
                 for rk, rp in enumerate(self.data.get("replays", [])):
                     if rp.get("point") == i:            # slo-mo replay right after its point
                         self.render_status = f"rendering replay after point {i + 1}"
                         rseg = tmp / f"seg_{i:04d}_r{rk:02d}.mp4"
                         render_replay(rp, stitched, rseg, straighten.level(self.mid, float(rp["t0"])))
-                        lst.append(f"file '{rseg.as_posix()}'\n")
+                        lst.append(concat_line(rseg))
             want = {seg.name for _, seg, _ in clips}
             for n in made - want:                     # first, so two sets of clips never fill the disk
                 (tmp / n).unlink(missing_ok=True)
@@ -2883,8 +3091,8 @@ class Match:
             last = max((i for i, w in enumerate(self._marks()) if w in (0, 1, "?", "g")), default=None)
             if ending in ("walkoff", "card") and fin and last is not None:
                 self.render_status = "rendering the ending"
-                lst.append(f"file '{self._render_ending(ending, fin, self.points[last][1], stitched, tmp, k).as_posix()}'\n")
-            (tmp / "concat.txt").write_text("".join(lst))
+                lst.append(concat_line(self._render_ending(ending, fin, self.points[last][1], stitched, tmp, k)))
+            (tmp / "concat.txt").write_text("".join(lst), encoding="utf-8")
             local = self.out / f"{self.mid}_scored.mp4"
             out = tmp / "final.mp4"                  # swapped in when it's whole
             speed = self.video_speed()
@@ -2892,7 +3100,7 @@ class Match:
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
                             str(tmp / "concat.txt"), "-c", "copy", "-movflags", "+faststart", str(joined)], check=True,
                            stdin=subprocess.DEVNULL)
-            missing = sum(clip_seconds([Path(x.split("'")[1]) for x in lst])) - clip_seconds([joined])[0]
+            missing = sum(clip_seconds(concat_paths(lst))) - clip_seconds([joined])[0]
             if not missing < 2.0:                     # ffmpeg leaves out a clip it can't read, without an error
                 raise RuntimeError(f"the joined video is {missing:.0f} s too short; make it again")
             if speed != 1.0:
@@ -2940,16 +3148,37 @@ def whole_clips(want):
     return {p for (p, s), d in zip(want, clip_seconds([p for p, _ in want])) if abs(d - s) < 0.5}
 
 
-def move_file(src, dst, tries=12):
-    """os.replace, trying again for ~3 s: a virus scanner or a synced folder often holds a new file for a moment."""
-    for k in range(tries):
+def write_rows(f, cols, rows):
+    """points.csv, whole or not at all (safe_write)."""
+    b = io.StringIO(newline="")
+    w = csv.DictWriter(b, fieldnames=cols)
+    w.writeheader()
+    w.writerows(rows)
+    write_whole(f, b.getvalue())
+
+
+def last_good_score(out):
+    """The newest entry of the match's history whose marks can be read: (file, marked points), else None."""
+    for f in sorted((Path(out) / "history").glob("*.json"), reverse=True):
         try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if k == tries - 1:
-                raise
-            time.sleep(0.25)
+            d = json.loads(json.loads(f.read_text(encoding="utf-8"))["files"]["score.json"])
+            return f, len(d.get("winners") or {})
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return None
+
+
+def restore_score(out, f):
+    """Put that entry's marks back, with the point list they were made on; what is there now is kept as *_damaged."""
+    files = json.loads(Path(f).read_text(encoding="utf-8"))["files"]
+    for n in ("score.json", "points.csv"):
+        p, txt = Path(out) / n, files.get(n)
+        now = p.read_bytes() if p.exists() else None
+        if txt is None or (now is not None and now.replace(b"\r\n", b"\n") == txt.encode("utf-8").replace(b"\r\n", b"\n")):
+            continue
+        if now is not None:                          # a copy, not a move: on a full disk the match opened empty next time
+            write_whole(p.with_name(f"{p.stem}_damaged{p.suffix}"), now)
+        write_whole(p, txt)
 
 
 def speed_up(src, out, speed):
@@ -3125,6 +3354,14 @@ def named_copy(out, title):
         return None
 
 
+def channels(path):
+    """Sound channels of a video (0 = can't tell)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels",
+                        "-of", "csv=p=0", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    t = r.stdout.strip().split(",")[0]
+    return int(t) if t.isdigit() else 0
+
+
 def _probe(path):
     r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate",
                         "-of", "csv=p=0", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -3137,6 +3374,9 @@ def _render_ending_impl(m, ending, fin, t_end, stitched, tmp, k, tag=""):
     its size while gliding to the upper middle of the picture (the user: "the score should be more obvious... one final
     time"), then everything fades to black. The box is drawn at its final size and scaled down at the start, so it
     stays sharp. Encoded like the point segments (same codec, fps and audio) so the concat demuxer can join them."""
+    end = m.recording_end(0)
+    if end:                                      # the camera stopped right after the last rally: its last seconds again
+        t_end = max(0.0, min(t_end, end - (4.0 if ending == "walkoff" else m.CARD_S + 0.3)))
     L = m.GROW_X
     box = draw(fin["state"], tuple(fin.get("names") or m.data["names"]), scale=1.0, out_scale=L * k,
                style=m.data.get("board_style"),
@@ -3317,7 +3557,7 @@ def real_offsets(video, points, out):
         dur = None
         cc = out / "segments" / "concat.txt"
         if cc.exists():
-            segs = [Path(l.split("'")[1]) for l in cc.read_text().splitlines() if l.startswith("file '")]
+            segs = concat_paths(cc.read_text(encoding="utf-8", errors="replace"))
             if [p.name for p in segs] == names and all(p.exists() for p in segs):
                 dur = seg_durations(segs)
                 if all(x == x for x in dur):             # no NaN

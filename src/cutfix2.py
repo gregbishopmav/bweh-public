@@ -20,6 +20,7 @@ refine(mid, pts, curves, groups, log) -> (pts, report). Only drops clips or move
 import os
 
 import numpy as np
+from safe_write import save_np  # noqa: E402
 
 NOSERVE = os.environ.get("CUTFIX2_NOSERVE", "1") == "1"
 DEADEND = os.environ.get("CUTFIX2_DEAD", "1") == "1"
@@ -203,7 +204,7 @@ def pose_sparse(mid, t0, t1, step=SCAN_STEP, log=print):
             r2 = m.predict([cr], imgsz=fsz, conf=0.2, verbose=False, **gpu.yolo())[0]
             rows.extend(sp._rows(r1, kk, 0, 1.0, 0, 0)); rows.extend(sp._rows(r2, kk, 1, sp.UPS, x0, y0)); dn.append(kk)
     R = np.array(rows, np.float32).reshape(-1, sp.NCOL)
-    np.savez_compressed(sp.cache_dir(mid) / f"seg_{ks[0]}_{ks[-1]}_s{step}.npz", rows=R, done=np.array(dn, np.int64),
+    save_np(sp.cache_dir(mid) / f"seg_{ks[0]}_{ks[-1]}_s{step}.npz", packed=True, rows=R, done=np.array(dn, np.int64),
                         far_v=sp.FAR_V)
     log(f"  gap scan pose {mid}: {len(dn)} frames {t0:.0f}-{t1:.0f}", flush=True)
 

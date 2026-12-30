@@ -46,7 +46,7 @@ ROOTS = ["gui", "app", "review"]
 DEV_ONLY = {"ab_cut", "score_labels", "yt_points", "shadow", "court_rallyclip"}   # court_rallyclip: not shipped (classic is enough)   # shadow: Deep analysis skips it when absent
 RESEARCH = re.compile(r"^(sv_|ab_|cam2_decode|winner_exp|rr_(sim|build|eval|events)|diag|exp_|holdout|sweep|"
                       r"compare_|whowon|yt_|catalog_|extract_|annotate_|mm_test|ocr_test)|_eval$")
-SRC_EXTRA = ["fonts", "brand", "app.html", "review.html", "yolov8m.pt"]     # read by shipped code (font, browser pages, YOLO)
+SRC_EXTRA = ["tick.png", "tick@2x.png", "fonts", "brand", "app.html", "review.html", "yolov8m.pt"]     # read by shipped code (font, browser pages, YOLO)
 DOCS = ["README.md", "QUICK_START.txt", "CHANGELOG.md", "docs/third_party.md"]     # user docs only, no developer notes
 APP_FILES = ["Bweh.exe", "tennis.ico"]
 # PyTorch for the processor, same version as the main PC's CUDA build (speed_pack.PACK["nvidia"]), shipped in its place

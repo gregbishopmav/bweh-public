@@ -10,6 +10,7 @@ import numpy as np
 from ultralytics import YOLO
 from common import *
 import gpu  # noqa: E402  (NVIDIA or not: gpu.py)
+from safe_write import save_np  # noqa: E402
 
 STEP = 2            # 15 fps proxy -> 7.5 fps detections
 IMGSZ = 1280        # upscale: far-court players are only ~20 px tall in the proxy
@@ -40,7 +41,7 @@ def run_full():
         for j, r in zip(idxs, model.predict(batch, imgsz=IMGSZ, classes=[0], conf=0.15, verbose=False, **gpu.yolo())):
             for b, c in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.conf.cpu().numpy()):
                 out.append((j, *b, c))
-    np.save(WORK / "people.npy", np.array(out, np.float32))
+    save_np(WORK / "people.npy", np.array(out, np.float32).reshape(-1, 6))      # nobody seen: 0 rows of 6
     print("done", len(out))
 
 

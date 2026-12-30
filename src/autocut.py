@@ -38,6 +38,7 @@ from fetch_url import FetchError, fetch, is_url, match_id, video_id_offline
 import gpu  # noqa: E402  (NVIDIA or not: gpu.py)
 
 from local_config import LABELLED_MATCHES  # noqa: E402
+from safe_write import concat_line, concat_paths  # noqa: E402
 LABELLED = set(LABELLED_MATCHES)   # ids with hand-edit ground truth on this PC (local.json); none in a shared copy
 # Boundaries after the user's review of the 3268 cut (2026-11-11): starts were ~0.65 s later than his (median) and ends
 # often too early to see whether the last ball landed in. Calibrated on the holdout cuts of 3207+3268:
@@ -63,7 +64,41 @@ FAULT_GAP, FAULT_SPAN = 11.4, 2.6
 
 def sh(args, env=None, log=None):
     print(">", " ".join(map(str, args))[:200], flush=True)
-    subprocess.run(list(map(str, args)), check=True, env=env, cwd=SRC, stdout=log, stderr=subprocess.STDOUT if log else None)
+    at = os.path.getsize(log.name) if log else 0
+    try:
+        subprocess.run(list(map(str, args)), check=True, env=env, cwd=SRC, stdout=log,
+                       stderr=subprocess.STDOUT if log else None)
+    except subprocess.CalledProcessError as ex:
+        if log:
+            why_stopped(log.name, at, ex.returncode)
+        raise
+
+
+def why_stopped(logfile, at, rc):
+    """A step that writes to autocut.log failed: its reason on our own output, which is what the app reads (2026-12-29: the
+    card said only "Traceback (most recent call last):"). Its own message (sys.exit) ends the cut: trying again can't help."""
+    with open(logfile, "rb") as fh:
+        fh.seek(at)
+        lines = [x.strip() for x in fh.read().decode("utf-8", "replace").splitlines() if x.strip()]
+    text = "\n".join(lines)
+    if re.search(r"No space left on device|WinError 112|not enough space on the disk", text, re.I):
+        sys.exit("ERROR: The disk is full. Free some space, then press Try again: finished steps are kept.")
+    last = lines[-1] if lines else ""
+    if rc == 1 and last and not re.match(r"[\w.]+(Error|Exception|File|Interrupt|Exit)(:|$)", last) and "Traceback" not in text:
+        sys.exit("ERROR: " + last[:400])
+    if last:
+        print(last[:400], flush=True)
+
+
+def moves_unfinished(work):
+    """The camera-move step still has to run: never done, or Bweh was closed while it fitted the courts (moves found, but
+    no court for each stretch; before 2026-12-29 the moves were noted first)."""
+    f = work / "camera_moves.json"
+    try:
+        return not f.exists() or (len(json.loads(f.read_text()).get("stretches") or []) > 1
+                                  and not (work / "court_segments.json").exists())
+    except (OSError, ValueError):
+        return True
 
 
 def merge(points, gap=0.3):
@@ -90,6 +125,8 @@ def start_sheet(proxy, pts, path, n=32):
         cv2.putText(f, f"#{i + 1}  {s:.0f}s ({time.strftime('%H:%M:%S', time.gmtime(s))})  p={p:.2f}", (4, 175),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
         tiles.append(f)
+    if not tiles:
+        return
     while len(tiles) % 4:
         tiles.append(np.zeros_like(tiles[0]))
     cv2.imwrite(str(path), np.vstack([np.hstack(tiles[i:i + 4]) for i in range(0, len(tiles), 4)]))
@@ -213,15 +250,15 @@ def render(stitched, pts, out, tmp):
                 "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                 "-ar", "48000", "-avoid_negative_ts", "make_zero", seg.with_suffix(".tmp.mp4")])
             seg.with_suffix(".tmp.mp4").replace(seg)
-        lst.append(f"file '{seg.as_posix()}'\n")
-    (tmp / "concat.txt").write_text("".join(lst))
+        lst.append(concat_line(seg))
+    (tmp / "concat.txt").write_text("".join(lst), encoding="utf-8")
     sh(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", tmp / "concat.txt",
         "-c", "copy", "-movflags", "+faststart", out])
     # real segment lengths (each is ~0.03 s longer than end - start), so the review list stays in sync with the video
     try:
         import json as _json
         from review import seg_durations
-        segs = [Path(x.split("'")[1]) for x in lst]
+        segs = concat_paths(lst)
         Path(str(out) + ".offsets.json").write_text(_json.dumps({"names": [p.name for p in segs],
                                                                 "durations": seg_durations(segs)}))
     except Exception as ex:  # noqa: BLE001
@@ -285,7 +322,7 @@ def main():
     try:
         src = resolve_input(a)
     except FetchError as e:
-        sys.exit(f"ERROR: {e}")
+        sys.exit("ERROR: " + " ".join(str(e).split()))     # one line: the app reads only that one
     mid = src["mid"]
     if a.print_id:
         print(mid)
@@ -323,7 +360,7 @@ def main():
     if not a.legacy_cut and not a.no_pose and not a.keep_faults:      # pose + court read the full-size video
         ensure_stitched(a, src, env, work / f"match_{mid}.mp4", work)
     # camera bumped / knocked over: find the moves before pose and ball tracking need the court (cached)
-    if not (work / "camera_moves.json").exists() and (work / "raw_proxy.mp4").exists():
+    if moves_unfinished(work) and (work / "raw_proxy.mp4").exists():
         try:
             import camera_moves
             print("checking whether the camera moved...", flush=True)
@@ -634,6 +671,8 @@ def main():
         w = csv.writer(fh); w.writerow(["n", "start_s", "end_s", "dur_s", "confidence"])
         for i, (s, e, p) in enumerate(pts):
             w.writerow([i + 1, f"{s:.2f}", f"{e:.2f}", f"{e - s:.2f}", f"{p:.3f}"])
+    if not pts:
+        sys.exit("ERROR: No points found in this video. Check that the camera shows the whole court and that people are playing.")
     start_sheet(work / "raw_proxy.mp4", pts, outdir / (f"start_check_{a.tag}.jpg" if a.tag else "start_check.jpg"))
     total = sum(e - s for s, e, _ in pts)
     if not a.start and not a.tag:
@@ -709,7 +748,13 @@ def vision_cut(a, mid, src, env, work, outdir, t0):
     """The vision-first cut (vcut.py) with the same outputs as the sound path: points file, start sheet, automatic
     match start (first pass), render."""
     import vcut
-    pts = [[float(s), float(e), float(p)] for s, e, p in vcut.cut(mid, a.start)]
+    try:
+        pts = [[float(s), float(e), float(p)] for s, e, p in vcut.cut(mid, a.start)]
+    except RuntimeError as ex:
+        if "court not found" in str(ex):          # four tries and "stopped with an error" before (2026-12-29)
+            sys.exit("ERROR: No tennis court found in this video. Bweh needs one camera that stands still behind the court, with "
+                     "the whole court in the picture.")
+        raise
     serves = [s + vcut.LEAD for s, e, p in pts]
     pts = [p for p in pts if p[0] >= (a.start or 0) - 1 or p[0] < (a.start or 0) < p[1] - 1.0]
     pfile = outdir / (f"points_{a.tag}.csv" if a.tag else "points.csv")
@@ -717,6 +762,8 @@ def vision_cut(a, mid, src, env, work, outdir, t0):
         w = csv.writer(fh); w.writerow(["n", "start_s", "end_s", "dur_s", "confidence"])
         for i, (s, e, p) in enumerate(pts):
             w.writerow([i + 1, f"{s:.2f}", f"{e:.2f}", f"{e - s:.2f}", f"{p:.3f}"])
+    if not pts:
+        sys.exit("ERROR: No points found in this video. Check that the camera shows the whole court and that people are playing.")
     start_sheet(work / "raw_proxy.mp4", pts, outdir / (f"start_check_{a.tag}.jpg" if a.tag else "start_check.jpg"))
     if not a.start and not a.tag:
         try:
@@ -898,11 +945,19 @@ def dji_source(raw, parts, a):
             "title": parts[0].name if len(parts) == 1 else f"{parts[0].name} + {len(parts) - 1} more part(s)"}
 
 
+# folders every match shares under work/ (caches, models): a match called "ball" would put its files in there, and
+# deleting it would take every match's ball tracks along (2026-12-29)
+SHARED_DIRS = {"ball", "clips", "courtv", "models", "packs", "pose", "rr", "shared", "thirdparty", "url", "vcut", "vis_end", "reid", "ext"}
+
+
 def file_match_id(p):
     """A safe match id from a file name: letters, digits, '-', '_' only; never starting with '-'; and never one of
     the labelled GoPro matches (those ids carry the user's ground truth)."""
-    s = re.sub(r"[^A-Za-z0-9_-]+", "_", p.stem).strip("_-")[:60] or "video"
-    if s in LABELLED or s.lower().startswith("yt") or not s[0].isalnum():
+    s = re.sub(r"[^A-Za-z0-9_-]+", "_", p.stem).strip("_-")[:60]
+    if not s:                                     # a name all in Cyrillic, Japanese ...: every one of them was "video"
+        import zlib
+        s = f"video_{zlib.crc32(p.stem.encode('utf-8')):08x}"
+    if s in LABELLED or s.lower().startswith("yt") or not s[0].isalnum() or s.lower() in SHARED_DIRS:
         s = "f_" + s
     return s
 

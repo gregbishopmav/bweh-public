@@ -177,7 +177,8 @@ def suggest(names):
     """(pack kind or None, the card it's for, plain-words note)."""
     for n in names:
         if "nvidia" in n.lower():
-            return "nvidia", n, ""
+            # the NVIDIA pack's PyTorch (cu124) isn't built for the RTX 50 chips: DirectX works on any card (2026-12-29)
+            return "directx" if re.search(r"RTX\s*50[5-9]0|blackwell", n, re.I) else "nvidia", n, ""
     for n in names:
         if amd_gfx(n):
             return "amd", n, ""
@@ -484,7 +485,12 @@ def _pip(args, total_gb):
             print(t, flush=True)
             tail = (tail + [t])[-15:]
     if p.wait() != 0:
-        raise RuntimeError("the download / install failed:\n" + "\n".join(tail[-6:]))
+        text = "\n".join(tail)
+        if re.search(r"NewConnectionError|getaddrinfo|from versions: none|ConnectTimeout|Max retries|ReadTimeout", text):
+            raise RuntimeError("the download failed: the download site couldn't be reached. Check the internet connection "
+                               "and try again")
+        why = next((t for t in reversed(tail) if t.startswith("ERROR")), tail[-1] if tail else "no answer")
+        raise RuntimeError(f"the download failed: {why[:300]}")
 
 
 def _note(kind, **kw):
@@ -558,7 +564,8 @@ def _install_new(kind, new, final):
     env |= {"BWEH_PACK": str(new), "BWEH_BOOST": "none"}
     if gfx:
         r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "pick", gfx], cwd=str(SRC),
-                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, env=env)
+                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, env=env,
+                           timeout=60 * 60)
         print(r.stdout.strip(), flush=True)
         n = re.search(r"^DEVICE (\d+)", r.stdout, re.M)
         if n:                                      # none: the self-check below says what's wrong
@@ -575,10 +582,15 @@ def _install_new(kind, new, final):
             raise RuntimeError("converting the models failed, so the app keeps using the processor. "
                                f"({(r.stdout.strip().splitlines() or ['no answer'])[-1][:300]})")
     say("STEP", "Checking that it gives the same answers as the processor (can take 15 minutes the first time)")
-    r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "check"]
-                       + ([str(new / "models")] if kind == "directx" else []), cwd=str(SRC),
-                       capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-                       env=env | ({"BWEH_CUDA": "0", "BWEH_TGPU": "0"} if kind == "directx" else {}))
+    try:                                               # a stuck driver never answers, and every cut waited behind it
+        r = subprocess.run([sys.executable, "-u", str(SRC / "speed_pack.py"), "check"]
+                           + ([str(new / "models")] if kind == "directx" else []), cwd=str(SRC),
+                           capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60 * 60,
+                           env=env | ({"BWEH_CUDA": "0", "BWEH_TGPU": "0"} if kind == "directx" else {}))
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(new, ignore_errors=True)
+        raise RuntimeError("the self-check didn't finish in an hour, so the app keeps using the processor. Restart the PC "
+                           "and try again") from None
     print(r.stdout.strip(), flush=True)
     ok = [ln for ln in r.stdout.splitlines() if ln.startswith("CHECK OK")]
     if r.returncode != 0 or not ok:

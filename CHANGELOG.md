@@ -4,6 +4,47 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.29 — Clearer messages, safer marks
+
+- **Clear messages when something goes wrong.** A damaged or silent recording, a full disk, a missing folder or a video without a tennis court now gets a plain sentence with what to do.
+
+- **Your marks are safer:** saves can't be cut off half-way any more, and if a match's file is ever damaged, Bweh offers the last good copy.
+
+- **Closing Bweh during a cut** no longer switches the graphics-card speed-up off, and neither does a full disk. If that happened to you, Bweh switches it back on.
+
+- **Updates that are interrupted** leave the old version working and are offered again.
+
+- **Scoring:** Fast4 sets and "camera stays behind one player" picked in New match now count, a long deuce game no longer makes Bweh think a point is missing, and the ball sits beside the right server after every tiebreak.
+
+- **Missing points show in the list.** When Bweh counts a point that isn't in the video, it now has its own line, right where the score changes. Click *Find it* to look for it and add it, or *Nothing missing* if there was none. In Preview cuts, the search now waits for you at the end of a gap instead of going on to another clip.
+
+- **Removing a clip that isn't a point:** press **X** or **Delete**, or click the new *Not a point* button. The clip is crossed out, and *Put back* brings it back.
+
+
+- **Joining two clips, then trimming:** Bweh now reads the serve again from the trimmed clip. Before, the score could count an extra point until you reopened the match.
+
+- **Match end:** played on for fun after the match? Pick the last serve in Quick questions, or *Match setup → Change end…*, and the clips after it stay out of your video. Nothing is deleted.
+
+- **Match start and Match end** each have one window with the clips' pictures, the same from Quick questions, Match setup and More ▾. Cancel or Esc takes you back where you were.
+
+- **B and D in Preview cuts** now go on with the next clip. Before, the recording played on into the break between points.
+
+- **Trimming a clip on the timeline:** the edge stays under your mouse. Before, it could jump by several seconds.
+
+- **Marking a stretch again (M):** a stray click or key no longer drops what you marked.
+
+- **Double-clicking the timeline** in Preview cuts stays on the same point.
+
+- **The highlighted row in the score list** is always the point your keys mark. Before, a right click, Home or End could highlight another one.
+
+- **Typing a slow-motion caption:** Enter, or a click on the video, takes you back to scoring. Before, the next keys went into the caption.
+
+- **Match setup and Players:** Match setup closes together with its match, and Players asks before it drops names you typed.
+
+- **Fits common laptop screens (1366×768 and up):** New match, Review and the other windows no longer run off the bottom, and empty tick boxes show in the dark theme.
+
+---
+
 ## 2026.12.28.3 — Fewer rallies cut short
 
 - **Long and quiet rallies end where they should more often.** Before ending a clip, Bweh now also checks whether the players are still in the rally. This takes a few extra minutes per match and needs a graphics card.

@@ -202,28 +202,36 @@ def prepare(rel, progress=lambda done, total, text: None, cancel=lambda: False):
 def write_swap(pid, root=ROOT):
     """The script that runs after the app has closed. Batch + robocopy: no Python needed (runtime\\ may be replaced)."""
     r, u = str(root), str(UPDATE_DIR)
+
+    def q(p):                                   # % means something in a batch file, also inside quotes (2026-12-29)
+        return str(p).replace("%", "%%")
+    # The two files that say which version this is go last (2026-12-29): after a swap cut short, the old version is still
+    # shown and the update is offered again. With full paths: another "find" earlier on the PATH made it not wait.
     txt = f"""@echo off
 chcp 65001 >nul
-set "APP={r}"
-set "UPD={u}"
-set "LOG={SWAP_LOG}"
+set "APP={q(r)}"
+set "UPD={q(u)}"
+set "LOG={q(SWAP_LOG)}"
+set "S=%SystemRoot%\\System32"
 echo %date% %time% update: waiting for Bweh (pid {pid}) to close > "%LOG%"
 :wait
-tasklist /FI "PID eq {pid}" /NH 2>nul | find "{pid}" >nul
+"%S%\\tasklist.exe" /FI "PID eq {pid}" /NH 2>nul | "%S%\\find.exe" "{pid}" >nul
 if not errorlevel 1 (
-  ping -n 2 127.0.0.1 >nul
+  "%S%\\ping.exe" -n 2 127.0.0.1 >nul
   goto wait
 )
-ping -n 3 127.0.0.1 >nul
-robocopy "%UPD%\\stage" "%APP%" /E /MOVE /R:30 /W:1 /NP /NFL /NDL >> "%LOG%"
-if errorlevel 8 (
-  echo robocopy failed >> "%LOG%"
-  echo The update could not replace every file. See update.log. > "{FAILED}"
-  goto start
-)
+"%S%\\ping.exe" -n 3 127.0.0.1 >nul
+"%S%\\robocopy.exe" "%UPD%\\stage" "%APP%" /E /MOVE /R:30 /W:1 /NP /NFL /NDL /XF shared_copy.json {MANIFEST} >> "%LOG%"
+if errorlevel 8 goto bad
+"%S%\\robocopy.exe" "%UPD%\\stage" "%APP%" /E /MOVE /R:30 /W:1 /NP /NFL /NDL >> "%LOG%"
+if errorlevel 8 goto bad
 for /f "usebackq delims=" %%f in ("%UPD%\\delete.txt") do if not "%%f"=="" del /f /q "%APP%\\%%f" >nul 2>&1
 rmdir /s /q "%UPD%"
 echo %date% %time% update: done >> "%LOG%"
+goto start
+:bad
+echo robocopy failed >> "%LOG%"
+echo The update couldn't replace every file, because another program was using one. Restart the PC and update again. > "{q(FAILED)}"
 :start
 start "" "%APP%\\Bweh.exe"
 """
@@ -234,10 +242,11 @@ start "" "%APP%\\Bweh.exe"
 
 def launch_swap(script=SWAP):
     """Start the swap script detached (no window); the caller then quits the app."""
+    # .\\name, not the full path: cmd took a folder called "Smith & Co" for two commands, and nothing happened (2026-12-29)
     # a hidden console (CREATE_NO_WINDOW | NEW_PROCESS_GROUP), not DETACHED_PROCESS: with no console at all the script's
     # tasklist | find pipe hangs (tested 2026-12-18). It outlives the app: no job object ties it to pythonw.
     flags = 0x08000000 | 0x00000200
-    subprocess.Popen(["cmd.exe", "/c", str(script)], creationflags=flags, close_fds=True,
+    subprocess.Popen(["cmd.exe", "/c", ".\\" + script.name], creationflags=flags, close_fds=True,
                      cwd=str(script.parent), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                      stderr=subprocess.DEVNULL)
 

@@ -50,9 +50,9 @@ def _explain(err, url):
     msg = str(err)
     low = msg.lower()
     if "private video" in low:
-        return f"This video is private: {url}\nAsk the owner to make it public or unlisted, or download it yourself and pass the file."
+        return f"This video is private: {url}\nAsk the owner to make it public or unlisted, or download it yourself and add the file with + New match."
     if "sign in to confirm your age" in low or "age-restricted" in low or "inappropriate for some users" in low:
-        return f"This video is age-restricted and needs a signed-in account: {url}\nDownload it yourself and pass the file instead."
+        return f"This video is age-restricted and needs a signed-in account: {url}\nDownload it yourself and add the file with + New match."
     if "members-only" in low or "join this channel" in low:
         return f"This video is for channel members only: {url}"
     if "video unavailable" in low or "is unavailable" in low or "has been removed" in low or "does not exist" in low or "http error 404" in low:
@@ -64,9 +64,9 @@ def _explain(err, url):
     if any(k in low for k in ("getaddrinfo", "failed to resolve", "name or service not known", "timed out",
                               "connection", "network is unreachable", "temporary failure in name resolution",
                               "unable to download webpage", "urlopen error")):
-        return f"Network problem while downloading {url}\n({msg.strip().splitlines()[-1]})\nCheck the internet connection and re-run: a partial download resumes."
+        return f"Network problem while downloading {url}\n({msg.strip().splitlines()[-1]})\nCheck the internet connection and press Try again: the download carries on where it stopped."
     if "sign in to confirm you" in low and "bot" in low:
-        return f"YouTube asked for a sign-in to prove this is not a bot: {url}\nTry again later, or download the video yourself and pass the file."
+        return f"YouTube asked for a sign-in to prove this is not a bot: {url}\nTry again later, or download the video yourself and add the file with + New match."
     return f"Download failed for {url}:\n{msg.strip()}"
 
 
@@ -83,6 +83,11 @@ def _probe(path):
             "duration_file": float(j.get("format", {}).get("duration", 0) or 0)}
 
 
+def _here(d, info):
+    """source.json's notes with the video where it is now: the Bweh folder may have been moved (2026-12-29)."""
+    return dict(info, file=str(d / "video.mp4"))
+
+
 def fetch(url, allow_playlist=False, max_height=1080, quiet=False):
     try:
         import yt_dlp
@@ -94,7 +99,7 @@ def fetch(url, allow_playlist=False, max_height=1080, quiet=False):
     # 1. resolve metadata (also tells a playlist from a single video)
     vid = video_id_offline(url)
     if vid and (URL_WORK / vid / "source.json").exists() and (URL_WORK / vid / "video.mp4").exists():
-        info = json.loads((URL_WORK / vid / "source.json").read_text(encoding="utf-8"))
+        info = _here(URL_WORK / vid, json.loads((URL_WORK / vid / "source.json").read_text(encoding="utf-8")))
         if not quiet:
             print(f"already downloaded: {info['file']}", flush=True)
         return info
@@ -126,7 +131,7 @@ def fetch(url, allow_playlist=False, max_height=1080, quiet=False):
     d.mkdir(parents=True, exist_ok=True)
     out = d / "video.mp4"
     if out.exists() and (d / "source.json").exists():
-        return json.loads((d / "source.json").read_text(encoding="utf-8"))
+        return _here(d, json.loads((d / "source.json").read_text(encoding="utf-8")))
 
     # 2. download (yt-dlp resumes its .part files) and merge to mp4
     h = int(max_height)

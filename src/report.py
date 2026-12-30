@@ -11,6 +11,7 @@ inside and the user sends it themselves.
 """
 import json
 import platform
+import re
 import sys
 import time
 import zipfile
@@ -219,10 +220,19 @@ def anon_score(s):
             return [walk(x) for x in v]
         return names.get(v, v) if isinstance(v, str) else v
     out = walk({k: v for k, v in s.items() if k not in DROP})
-    text = json.dumps(out)
-    for n in sorted((n for n in names if "/" not in n), key=len, reverse=True):
-        text = re.sub(r"\b" + re.escape(n) + r"\b", names[n], text)
-    return json.loads(text)
+    pats = [(re.compile(r"(?<!\w)" + re.escape(n) + r"(?!\w)"), names[n])
+            for n in sorted((n for n in names if "/" not in n), key=len, reverse=True)]
+
+    def swap(v):                    # in the texts only: players called 1, 2, 3, 4 broke the whole file (2026-12-29)
+        if isinstance(v, dict):
+            return {k if str(k).isdigit() else swap(k): swap(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [swap(x) for x in v]
+        if isinstance(v, str):
+            for p, to in pats:
+                v = p.sub(to, v)
+        return v
+    return swap(out)
 
 
 def _match_files(mid, picture=False):
@@ -268,7 +278,9 @@ def make_share(note="", job=None, logs=True, mid=None, picture=False):
                 zf.writestr("match/work/winner_labels.csv", wl)
             for a, p in _match_files(mid, picture):
                 if p.suffix in (".json", ".jsonl", ".csv"):
-                    zf.writestr(a, _scrub(p.read_text(encoding="utf-8", errors="replace")))
+                    t = _scrub(p.read_text(encoding="utf-8", errors="replace"))
+                    # the match's id is the recording's file name, which can hold names
+                    zf.writestr(a, re.sub(r"(?<![\w])" + re.escape(mid) + r"(?=[\\/_.\"])", "match", t))
                 else:
                     zf.write(p, a)
     return z

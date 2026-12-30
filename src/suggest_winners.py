@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 
 import numpy as np
+
+from safe_write import write_whole
 from sklearn.ensemble import HistGradientBoostingClassifier
 
 import scoring
@@ -126,7 +128,7 @@ def main():
                                                             "match_tb": True, "winners": {}}
         d["suggested"] = sugg
         d["suggested_first_server"] = res["first_server"]
-        sf.write_text(json.dumps(d, indent=1))
+        write_whole(sf, json.dumps(d, indent=1))
         print("merged into", sf)
 
 

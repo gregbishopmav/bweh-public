@@ -17,7 +17,7 @@ static class TennisEditorLauncher
         if (!File.Exists(py) || !File.Exists(gui))
         {
             MessageBox.Show("This Bweh folder is incomplete (missing runtime\\pythonw.exe or src\\gui.py).\n" +
-                            "Run build_gui.ps1 again.", "Bweh", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                            "Unzip the whole Bweh zip first, then start Bweh.exe from the unzipped folder.", "Bweh", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
         string a = "\"" + gui + "\"";

@@ -52,10 +52,18 @@ def point_text(st: State):
 SS = 4          # supersampling: draw 4x larger, then shrink with a high-quality filter -> smooth edges and text
 
 
+class Sets(list):
+    """A scoreboard's sets; open = the last one wasn't finished."""
+    open = False
+
+
 def result_text(names, sets):
     """One finished (or stopped) scoreboard as a line: 'AB/CD d. EF/GH 6-4 7-5' or 'AB/CD vs EF/GH 6-4 3-2'."""
     sc = " ".join(f"{a}-{b}" for a, b in sets)
     w = match_winner(sets)                       # best of 3 decides; extra sets played after it are just listed
+    if getattr(sets, "open", False):             # the last one wasn't finished (3-2 when partners changed): not won,
+        won = [sum((a > b) == (t == 0) for a, b in sets[:-1]) for t in (0, 1)]       # unless two sets were by then
+        w = None if max(won, default=0) < 2 else w
     if w is not None:
         sc = " ".join(f"{(a, b)[w]}-{(a, b)[1 - w]}" for a, b in sets)
         return f"{names[w]} d. {names[1 - w]}  {sc}"
