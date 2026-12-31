@@ -452,6 +452,58 @@ def embed(cache, ids, kind="hist"):
 NEAR_H = 40        # proxy px box height: a "near" (big, clear) detection
 
 
+def _old_numbers(mid):
+    """(work/<id>/player_ids.json as text, its content, players.json) when the user has named the people, else Nones."""
+    out = ROOT / "output" / mid
+    try:
+        if not json.loads((out / "score.json").read_text(encoding="utf-8")).get("player_names"):
+            return None, None, None
+        txt = (ROOT / "work" / mid / "player_ids.json").read_text()
+        return txt, json.loads(txt), json.loads((out / "players.json").read_text())
+    except (OSError, ValueError):
+        return None, None, None
+
+
+def same_numbers(old, oldp, new):
+    """The user's names hang on the player numbers, and every new cut numbers the people afresh (2026-12-30: a friend
+    changed the match start of a named match, and each team got one of the other team's names). new (player_ids.run's
+    result) gets the old numbers, in place, from the people both cuts found. -> False when that isn't clear."""
+    from collections import Counter
+    from scipy.optimize import linear_sum_assignment
+    import player_ids
+    n = int(new["n_players"])
+    pairs = lambda ts: frozenset(frozenset(int(x) for x in t) for t in ts)
+    a, b = (oldp.get("pairing_runs") or [{}])[0].get("teams"), (old.get("pairing_runs") or [{}])[0].get("teams")
+    if (not oldp.get("identity") or oldp.get("splits") or not a or not b or pairs(a) != pairs(b)
+            or int(old.get("n_players") or 0) != n or int(oldp.get("n_players") or 0) != n):
+        return False
+    od = {int(k): int(v) for k, v in old["det_player"].items()}
+    M = np.zeros((n, n))
+    for (i, p) in new["det_player"].items():
+        if int(i) in od:
+            M[int(p), od[int(i)]] += 1
+    r, c = linear_sum_assignment(-M)
+    if any(M[i, j] < 20 or M[i, j] < 0.6 * M[i].sum() for i, j in zip(r, c)):
+        return False
+    to = {int(i): int(j) for i, j in zip(r, c)}
+    known = {pairs(x["teams"]): x["teams"] for x in reversed((oldp.get("pairing_runs") or []) + [oldp])}
+
+    def teams(ts):                                    # the same two teams in the same order as before: Team 1 stays Team 1
+        t2 = [[to[int(x)] for x in t] for t in ts]
+        return [list(t) for t in known.get(pairs(t2)) or sorted(sorted(t) for t in t2)]
+    new["det_player"] = {i: to[int(p)] for i, p in new["det_player"].items()}
+    for u in new["points"]:
+        u["far_team"] = sorted(to[int(x)] for x in u["far_team"])
+        u["teams"] = teams(u["teams"])
+        if n == 4:
+            u["pairing"] = next(k for k, pr in enumerate(player_ids.PAIRS4) if pairs(pr) == pairs(u["teams"]))
+    for x in (new.get("pairing_runs") or []):
+        x["teams"] = teams(x["teams"])
+    for L in new.get("lineups") or []:
+        L.update(teams=teams(L["teams"]), players=[to[int(x)] for x in L["players"]], new=[to[int(x)] for x in L.get("new") or []])
+    return True
+
+
 def run(mid, video=None, start=None, window=900.0, scan=True, kind="hist", write=True):
     crt = courtmod.load(mid)
     pp = load_people(mid, crt)
@@ -505,7 +557,7 @@ def run(mid, video=None, start=None, window=900.0, scan=True, kind="hist", write
     if REFINE:
         members, cent = refine(samples, pp, tids, keys, members, cent, n, pts=pts)
     side_assign = getattr(refine, "assign", {}) if REFINE else {}
-    det_player = np.full(len(pp["f"]), -1)
+    det_player, kept = np.full(len(pp["f"]), -1), False
     for i in idx:
         if tid[i] in members:
             det_player[i] = members[int(tid[i])]
@@ -547,7 +599,18 @@ def run(mid, video=None, start=None, window=900.0, scan=True, kind="hist", write
         # players v3 (player_ids.py): who is who in every point, decided per point with the side-of-net rule. It
         # replaces the per-crop labels above for the pictures, teams and partner changes.
         import player_ids
+        was, old, oldp = _old_numbers(mid) if write and not __import__("os").environ.get("PLAYERS_OVERWRITE") else (None,) * 3
         v3 = player_ids.run(mid, n)
+        if old is not None:
+            fresh = json.dumps(v3)
+            try:
+                kept = same_numbers(old, oldp, v3)
+            except (KeyError, IndexError, TypeError, ValueError, StopIteration) as ex:   # an odd old file: the cut goes on
+                v3 = json.loads(fresh)
+                print(f"{mid}: numbers not compared ({ex!r})", flush=True)
+            print(f"{mid}: players already named; " + ("they keep their numbers" if kept else
+                                                       "the new cut's people can't be matched to them, the old ones stay"), flush=True)
+            (ROOT / "work" / mid / "player_ids.json").write_text(json.dumps(v3) if kept else was)
         det_player = np.full(len(pp["f"]), -1)
         for i, p in v3["det_player"].items():
             det_player[int(i)] = p
@@ -555,7 +618,7 @@ def run(mid, video=None, start=None, window=900.0, scan=True, kind="hist", write
         if n == 4:
             from collections import Counter
             cnt = Counter(u["pairing"] for u in v3["points"])
-            teams = [list(t) for t in (v3["points"][0].get("teams") or player_ids.PAIRS4[v3["points"][0]["pairing"]])]
+            teams = [list(t) for t in oldp["teams"]] if kept and v3["pairing_runs"][0]["teams"] in (oldp["teams"], oldp["teams"][::-1]) else [list(t) for t in (v3["points"][0].get("teams") or player_ids.PAIRS4[v3["points"][0]["pairing"]])]
             team_conf = round(cnt.most_common(1)[0][1] / len(v3["points"]), 3)
         team_of = {p: k for k, t in enumerate(teams) for p in t}
 
@@ -576,7 +639,7 @@ def run(mid, video=None, start=None, window=900.0, scan=True, kind="hist", write
         named = bool(json.loads((out / "score.json").read_text()).get("player_names"))
     except Exception:
         named = False
-    if named and (out / "players.json").exists() and not __import__("os").environ.get("PLAYERS_OVERWRITE"):
+    if named and not kept and (out / "players.json").exists() and not __import__("os").environ.get("PLAYERS_OVERWRITE"):
         # The user's names (score.json player_names) are keyed by these player numbers: a new run can number the people
         # differently (3207, 2026-11-22: players 2 and 3 swapped) and put his names on the wrong pictures
         print(f"{mid}: players already named; not overwriting players.json (PLAYERS_OVERWRITE=1 to force)", flush=True)

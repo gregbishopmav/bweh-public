@@ -46,10 +46,19 @@ import quick                                           # noqa: E402  (Quick ques
 from safe_write import concat_paths, write_whole                       # noqa: E402
 from awake import AWAKE                                 # noqa: E402  (no idle sleep while a job / render runs)
 
+def watch_left(pts, score, wins):
+    """Clips of the video not yet watched in Preview cuts?"""
+    kept = [i for i in range(len(pts)) if wins.get(str(i)) != "x"]
+    at = score.get("watched_at")
+    w = int(score.get("watched", -1)) if at is None else review.watched_to([(p["s"], p["e"]) for p in pts], kept, at)
+    return w < max(kept, default=-1)
+
+
 DEFAULTS = {
     # How your videos look (Settings, 2026-12-23): what a new match starts with; Before rendering changes one match,
     # and its "Make this my default" link writes these (a match's choice no longer carries over by itself)
     "video_speed_default": 1.0,   # Final video speed of scored videos
+    "rumble_default": True,       # Reduce rumble in scored videos (rumble.py)
     "watermark_default": "off",   # the Bweh mark on scored videos: off | top_right | bottom_right
     "board_style_default": "classic",   # scoreboard style (scoreboard_overlay.STYLES key, or none)
     "big_points_default": True,  # the break / set / match point tab under the scoreboard
@@ -59,6 +68,7 @@ DEFAULTS = {
     "setup_size": "",             # Match setup window: "w,h" as the user last left it
     "review_layout": "",          # review window: "max" or "x,y,w,h", then ";" + the score list's divider sizes
     "preview_edges": "whole",     # Preview cuts: "whole" clips, "fast" (edges at 1x, middle at 4x) or "edges" only
+    "text_style": "",                # the look of the last text put on a video (gui.TextDialog)
     "review_cols": "",            # the point list's column widths, once the user drags one (review window)
     "speed_dead_note": "",        # the day the "can't use your card right now" box was last shown (once a day)
     "theme": "system",             # system (follow Windows) / light / dark: the ☀/☾ button at the top right
@@ -403,8 +413,7 @@ def library():
             "to_check": (check_count(mid, rv) if rv and not stale and not (read_json(d / "upload.json", None) or {}).get("url")
                          and not active.get(mid) else None),
             # step 2 of scoring (the user 2026-12-04): the video watched through in Preview cuts?
-            "watch_left": int(score.get("watched", -1)) < max((i for i in range(len(pts)) if wins.get(str(i)) != "x"),
-                                                               default=-1),
+            "watch_left": watch_left(pts, score, wins),
             "mtime": max(times) if times else time.time(),
         })
     # a match with a job running first, then by last worked on (one whose cut stopped too: it waits
@@ -809,7 +818,8 @@ def inspect_input(raw, same=True):
     if not raw:
         return {"ok": False, "message": ""}
     from autocut import FetchError, resolve_input, VIDEO_EXT
-    from fetch_url import is_url
+    from fetch_url import full_link, is_url
+    raw = full_link(raw)
     res = {"ok": True, "input": raw}
     if raw.lower().endswith(".bwehfiles") and Path(raw).is_file():
         from autocut import read_file_list, file_match_id
@@ -1664,9 +1674,18 @@ def _units(j, jobs):
     return {"min": fm, "cand": cand, "pt": pts, "fix": 1}
 
 
+def _too_slow(k, cpu):
+    """More seconds per unit than any PC takes: Bweh was closed or the PC slept during that step (2026-12-30: a friend's
+    cut was closed for 9 hours, and the next match was shown as 7.5 hours; it took one)."""
+    return 12 * (RATE0_CPU if cpu else RATE0)[k]
+
+
 def _learnt():
     """The step times learnt on this PC; none if they come from before a speed-up was added or taken away."""
     got = read_json(STEP_TIMES_F, {}) or {}
+    if got and got.get("_v") != 2:                    # may hold a night Bweh was closed as one slow step: checked once
+        got = {k: v if k == "_cpu" else [x for x in v if x <= _too_slow(k, got.get("_cpu"))]
+               for k, v in got.items() if k == "_cpu" or (k in RATE0 and isinstance(v, list))}
     return got if ON_CPU is None or got.get("_cpu", ON_CPU) == ON_CPU else {}
 
 
@@ -1708,9 +1727,10 @@ def learn_step_times(j):
     got = _learnt()
     if ON_CPU is not None:
         got["_cpu"] = ON_CPU
+    got["_v"] = 2
     for k, sec in _durations(j).items():
         amt = u.get(PIPE_UNIT.get(k))
-        if amt and sec > 2:
+        if amt and 2 < sec <= amt * _too_slow(k, got.get("_cpu")):
             got[k] = (got.get(k, []) + [round(sec / amt, 3)])[-8:]
     APPDIR.mkdir(parents=True, exist_ok=True)
     STEP_TIMES_F.write_text(json.dumps(got, indent=1), encoding="utf-8")
@@ -1838,7 +1858,8 @@ def new_match_jobs_like(body, items):
 
 
 def new_match_job(body):
-    inp = (body.get("input") or "").strip().strip('"')
+    from fetch_url import full_link
+    inp = full_link((body.get("input") or "").strip().strip('"'))
     info = inspect_input(inp)
     if not info.get("ok"):
         raise ValueError(info.get("message") or "Nothing to do")
@@ -1863,6 +1884,13 @@ def new_match_job(body):
         if info.get("kind") == "folder" and Path(inp).is_file():
             inp = str(Path(inp).parent)          # one GoPro chapter picked: use its folder + recording id
     mid = mid or (info.get("mid") if info.get("kind") == "folder" else None)
+    if info.get("kind") == "file":               # video.mov and video.mp4 waiting together: one match id for both, so the
+        from autocut import file_match_id        # second one took over the first one's work (2026-12-30)
+        for j in JOBS.snapshot() if JOBS else []:
+            o = Path(j.get("input") or "")
+            if (j["status"] in ("queued", "running", "needs_start", "interrupted") and not j.get("task") and o.suffix and o.is_file()
+                    and o.resolve() != Path(inp) and file_match_id(o) == info.get("mid")):
+                raise ValueError(f"Another recording with this file name is already in the list ({o.name}). Rename the file, then add it.")
     title = (body.get("title") or "").strip() or None
     # the match name ('Mixed 8.5 Doubles – Sat Nov 29') goes on the job -> app_job.json -> match_title(); the review
     # page's Match setup starts from it and adds the teams
@@ -2558,7 +2586,7 @@ def main():
     srv.daemon_threads = True
     JOBS = Jobs()
     threading.Thread(target=JOBS.run_forever, daemon=True).start()
-    print(f"Tennis Editor running at {url}  (keep this window open; close it to stop the app)", flush=True)
+    print(f"Bweh running at {url}  (keep this window open; close it to stop the app)", flush=True)
     if s.get("open_browser", True) and not a.no_browser:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:

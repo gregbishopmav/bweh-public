@@ -15,6 +15,8 @@ Bweh is built on the following software. Each keeps its own licence; the licence
 | yt-dlp | downloading a match from a link | Unlicense |
 | FFmpeg (separate program in `ffmpeg\`) | joining, converting and rendering video | GPL-3.0 (source at ffmpeg.org) |
 | DejaVu Sans font | scoreboard text | Bitstream Vera / DejaVu licence |
+| Anton, Bangers and VT323 fonts | text on the video | SIL Open Font License 1.1 (texts in src/fonts) |
+| Permanent Marker font | text on the video | Apache 2.0 (text in src/fonts) |
 | ONNX Runtime with DirectML (onnxruntime-directml) | the optional DirectX speed-up, downloaded only when the user agrees | MIT |
 | ONNX, onnxslim, ml_dtypes, colorama | converting the models for the DirectX speed-up (same download) | Apache-2.0 / MIT / Apache-2.0 / BSD-3-Clause |
 | WASB ball network (nttcom/WASB-SBDT) | finding the ball and following it in each rally | MIT |

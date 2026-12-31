@@ -7,6 +7,7 @@ Without a known server player, the ball sits at the left of the serving team's r
 style: one of STYLES (the match's scoreboard look, chosen in Match setup).
 python scoreboard_overlay.py  -> writes a few sample boxes to work/score_box_samples.png
 """
+import functools
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -85,6 +86,77 @@ def draw(st: State, names=("TEAM A", "TEAM B"), scale=1.0, out_scale=None, histo
     return big.resize((max(1, round(w / SS)), max(1, round(h / SS))), Image.LANCZOS)
 
 
+# what the video's own font can't draw (emoji, Chinese, Korean ...) came out as empty boxes (2026-12-30): the computer's
+# fonts, where it has them
+OTHER_FONTS = ("seguiemj.ttf", "msyhbd.ttc", "malgunbd.ttf", "YuGothB.ttc", "segoeuib.ttf", "LeelaUIb.ttf", "NirmalaB.ttf",
+               "NotoSansCJK-Bold.ttc", "PingFang.ttc", "Arial Unicode.ttf")
+
+
+@functools.lru_cache(maxsize=256)
+def _font(name, px):
+    try:
+        return ImageFont.truetype(name, px)
+    except OSError:
+        return None
+
+
+@functools.lru_cache(maxsize=4096)
+def _has(name, ch):
+    f = _font(name, 40)
+    if f is None:
+        return False
+    a, b = f.getmask(ch), f.getmask("\U0010fffe")
+    return ch.isspace() or (a.size, bytes(a)) != (b.size, bytes(b))
+
+
+def font_runs(text, f, px, name=FONT_B):
+    """text in pieces, each with a font that can draw it: [(piece, font)]; f = the video's own font at px, or the font
+    called name (letters that one doesn't have come from the video's own)."""
+    out = []
+    for ch in str(text):
+        if ch in "\ufe0f\ufe0e\u200d":                  # joins or variants of an emoji: nothing to draw by themselves
+            continue
+        own = (name,) if name == FONT_B else (name, FONT_B)
+        g = next((f if n == name else _font(n, px) for n in own if _has(n, ch) and ord(ch) < 0x1F000), None)
+        g = g or next((_font(n, px) for n in OTHER_FONTS if _has(n, ch)), f)
+        if out and out[-1][1] is g:
+            out[-1][0] += ch
+        else:
+            out.append([ch, g])
+    return [(t, g) for t, g in out] or [(" ", f)]
+
+
+def name_font(text, px):
+    """The video's own font, or one of the computer's when a name has letters it can't draw."""
+    odd = {c for c in str(text) if not _has(FONT_B, c)}
+    if odd:
+        for n in OTHER_FONTS[1:]:
+            if all(_has(n, c) for c in set(str(text))):
+                return _font(n, px)
+    return ImageFont.truetype(FONT_B, px)
+
+
+def wrap_text(line, f, width):
+    """A long line in several, at spaces (a word that is too long itself is cut)."""
+    if f.getlength(line) <= width:
+        return [line]
+    out, now = [], ""
+    for w in line.split(" "):
+        while f.getlength(w) > width:
+            k = max(1, int(len(w) * width / f.getlength(w)) - 1)
+            if now:
+                out.append(now)
+                now = ""
+            out.append(w[:k])
+            w = w[k:]
+        if now and f.getlength(now + " " + w) > width:
+            out.append(now)
+            now = w
+        else:
+            now = f"{now} {w}" if now else w
+    return out + [now]
+
+
 def _with_tag(box, text, scale, S):
     """A small tab just under the box's left edge (the user 2026-12-11: seen elsewhere, distracting when big, so
     small and unobtrusive)."""
@@ -104,8 +176,8 @@ def _with_tag(box, text, scale, S):
 
 
 def _with_history(box, history, scale, S):
-    f = ImageFont.truetype(FONT_B, int(19 * scale))
     lines = [result_text(n, sets) for n, sets in history]
+    f = name_font("".join(lines), int(19 * scale))
     lh, pad, gap = int(28 * scale), int(10 * scale), int(4 * scale)
     W = max(box.width, int(max(f.getlength(t) for t in lines) + 2 * pad))
     H = box.height + gap + lh * len(lines) + int(6 * scale)
@@ -165,7 +237,7 @@ def _fit(names, scale, ball_w):
         nm = [_shorten(n, level) if level else n for n in names]
         parts = [_parts(n) for n in nm]
         for px in range(NAME_PX, NAME_MIN_PX - 1, -1):
-            f = ImageFont.truetype(FONT_B, max(1, int(px * scale)))
+            f = name_font("".join(map(str, names)).replace("*", ""), max(1, int(px * scale)))
             if max(width(ps, f) for ps in parts) <= limit:
                 return f, parts
     return f, parts

@@ -34,6 +34,11 @@ def is_url(s):
     return bool(re.match(r"^https?://", str(s), re.I))
 
 
+def full_link(s):
+    """A YouTube link copied without its https:// gets it back; anything else stays as it is."""
+    return "https://" + s if re.match(r"(www\.|m\.)?(youtube\.com|youtu\.be)/\S+$", str(s), re.I) else s
+
+
 def match_id(video_id):
     """Pipeline match id for a downloaded video. Prefixed so it never starts with '-' (argparse) and never
     collides with GoPro recording numbers or the yt01..yt25 Takeout ids."""

@@ -20,7 +20,7 @@ as-is.
 ## What you need
 
 - Windows 10 or 11, 64-bit.
-- Video from one fixed camera behind a baseline, showing the whole court (a GoPro folder, a video file, or a
+- Video from one fixed camera behind a baseline, showing the whole court (a GoPro folder, a DJI recording, a video file, or a
   YouTube link).
 - A graphics card helps a lot. Bweh offers the speed-up for an NVIDIA or AMD card when it starts. Without one it
   still works, just more slowly.

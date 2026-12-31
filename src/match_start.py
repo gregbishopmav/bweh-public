@@ -36,6 +36,10 @@ WARM_MIN, WARM_GAP, QUIET_MIN, SEARCH = 60.0, 30.0, 30.0, 1200.0
 # Thresholds sit at about half the weakest of the 4 matches with a warm-up (last warm-up run 190-320 s, break
 # 80-350 s, 10/10 doubles set-ups after the start, next point 19-32 s later); warm-like runs during play <= 30 s.
 CONF_WARM, CONF_QUIET, CONF_DBL, CONF_GAP = 90.0, 40.0, 0.7, 60.0
+# A warm-up run after the match began (2026-12-30, a friend's match: four at the baselines again between two sets, and
+# the whole first set was taken for warm-up). Minutes holding a doubles set-up since the run before it: at most 3 before
+# the real start of 9 matches, 18-34 when the same warm-up is put between two sets.
+PLAYED_MIN = 8
 
 
 def positions(mid):
@@ -91,6 +95,19 @@ def find(mid, span_starts, log=None, pos=None):
     runs = [r for r in runs if r[1] - r[0] >= WARM_MIN and r[0] < 3600.0]
     if not runs:
         return {"serve": None, "why": "no warm-up seen (four players at the baselines)"}
+    ss = sorted(span_starts)
+
+    def doubles(s):
+        c = _counts(f, t, xy, on, s - 1.5, s + 0.5)
+        return bool(c and c[3] >= 3 and c[2] >= 1 and c[0] + c[1] >= 1)
+
+    for k, r in enumerate(runs):                 # played before this run: it is a break in the match, not the warm-up
+        since = runs[k - 1][1] if k else 0.0
+        if len({int(s // 60) for s in ss if since <= s < r[0] and doubles(s)}) >= PLAYED_MIN:
+            runs = runs[:k]
+            break
+    if not runs:
+        return {"serve": None, "why": "play before the first warm-up seen"}
     w_end = runs[-1][1]
     quiet, q0 = None, None
     for b0, nb, fb, net, tot in rows:
@@ -105,12 +122,6 @@ def find(mid, span_starts, log=None, pos=None):
             q0 = None
     if quiet is None:
         return {"serve": None, "why": f"warm-up ends at {w_end:.0f}s but no break after it", "warmup": runs}
-    ss = sorted(span_starts)
-
-    def doubles(s):
-        c = _counts(f, t, xy, on, s - 1.5, s + 0.5)
-        return bool(c and c[3] >= 3 and c[2] >= 1 and c[0] + c[1] >= 1)
-
     for i, s in enumerate(ss):
         if s < quiet[1] - BIN:
             continue

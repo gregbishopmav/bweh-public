@@ -4,6 +4,60 @@ What changed in Bweh, newest first. Versions are named by date (year.month.day).
 
 ---
 
+## 2026.12.30 — Memes, GIFs and text styles, and less rumble
+
+**New**
+
+- **Memes and GIFs:** click **+ Meme** above the video and search a huge collection right inside Bweh. Add words if you like, drag it into place and resize it. Your own pictures work too.
+
+- **Text styles:** **+ Text** now has five fonts, eight colours, and a coloured background or none. You see how it looks while you type.
+
+- **Several at once:** a new text or meme goes to a free spot on the video. Click one to move, change or delete it.
+
+- **Reduce rumble:** turns down helicopters, traffic and humming lamps in the finished video. Hits and voices stay as they are. It's on unless you untick it in *Before rendering*, where **Listen** plays a before and after. It can't take out strong wind.
+
+**Easier to use**
+
+- **Fewer keys to remember:** things you only do now and then are in **This point ▾** above the video, or right-click a point in the list. Text, memes and slow motion are buttons beside it. Press an old key and Bweh tells you where it went.
+
+- **Delete** now only removes the meme or text you clicked. **X** is "not a point".
+
+- **Who won, by mouse:** two small buttons under the video, with the far team on top.
+
+- **Finding a missed point by mouse:** click **Find missing point…**, then **Add point here**. This replaces *Re-mark a stretch*.
+
+- **B, well into a clip,** now asks whether the point starts there or whether it's two points.
+
+- **"Ready: scored and watched"** now only shows once you've watched every clip, and tells you how many minutes are left.
+
+- **Marking a point:** the next one comes up with less of a pause.
+
+**Fixed**
+
+- **The first set could be left out** when players warmed up again between sets.
+
+- **Partners could end up on opposite teams** after changing the match start.
+
+- **The time left could be hours too long** if Bweh had been closed in the middle of an earlier cut.
+
+- **Emoji in texts, and player names in other alphabets** (like 李娜), now show properly. They came out as empty boxes.
+
+- **A damaged list of points** is noticed, and Bweh offers the last good copy.
+
+- **Two recordings with the same name** no longer get mixed up.
+
+- **YouTube links** work without https://.
+
+- **Undoing the first mark** of a new match keeps your settings.
+
+- **Replays and the ending keep their sound** on surround-sound recordings.
+
+- **Very small laptop screens:** Review and Before rendering now fit.
+
+---
+
+---
+
 ## 2026.12.29 — Clearer messages, safer marks
 
 - **Clear messages when something goes wrong.** A damaged or silent recording, a full disk, a missing folder or a video without a tennis court now gets a plain sentence with what to do.

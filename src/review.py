@@ -23,6 +23,7 @@ import dataclasses
 import functools
 import hashlib
 import io
+import itertools
 import json
 import math
 
@@ -159,25 +160,40 @@ class Match:
     def __init__(self, mid, video):
         self.mid, self.video = mid, Path(video)
         self.out = ROOT / "output" / mid
-        pts = list(csv.DictReader(open(self.out / "points.csv")))
+        pts = point_rows(self.out)
         self.points = [(float(r["start_s"]), float(r["end_s"])) for r in pts]
         self.added = {k for k, r in enumerate(pts) if r.get("confidence") == "added"}   # added by hand (F / A)
         self.offsets = real_offsets(self.video, self.points, self.out)
         self.sides = self._sides()
         self.pose_ends = self._pose_ends()
         self.store = self.out / "score.json"
-        self.data = json.loads(self.store.read_text()) if self.store.exists() else \
-            {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
+        self._read_marks()
         # a new match starts with the guesses shown (2026-12-24): the step line, the check list, Enter and the Library
         # card's count all work with them, and with them off that count was far too low (31 on the card, 75 inside)
-        self._guesses_on()
-        self._sets_from_job()
+        self._from_job()
         self.render_status = ""
         self.load_players()
+
+    def _read_marks(self):
+        """score.json as it is on disk, or a match nobody marked yet."""
+        self.data = json.loads(self.store.read_text()) if self.store.exists() else \
+            {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
+        self.data.setdefault("names", ["TEAM A", "TEAM B"])      # a file with next to nothing in it: the click did nothing
+        self.data.setdefault("winners", {})
+
+    fill = None                  # the review window's: what Settings gives a match that never chose (not saved)
+
+    def _from_job(self):
+        """What a match starts with before anything is saved, on opening and after undoing back to there (2026-12-30:
+        undoing the first mark dropped the choices of New match and Settings until the match was opened again)."""
+        self._guesses_on()
+        self._sets_from_job()
         if "remembered" not in self.data:            # scores typed with the line-ups (New match)
             mem = [list(x) for r in self.lineups_told() for x in r.get("sets") or []]
             if mem:
                 self.data["remembered"] = mem
+        if self.fill:
+            self.fill()
 
     def lineups_told(self):
         """"Who played" rows (Match setup, else the New match window): [{"teams": [[..], [..]], "sets": [[a, b]]}]."""
@@ -338,7 +354,7 @@ class Match:
     # tool while the page is open) is kept on save and picked up again by reload_foreign()
     OWN = ("games", "camera_follows", "lineups", "auto_segments_made", "names", "first_server", "match_tb", "winners", "title", "kind", "title_auto", "board_style", "big_points", "sets_plan", "player_names", "team_order", "format", "replays", "segments",
            "first_servers",
-           "show_guesses", "game_starts", "scoring_view", "missing_winners", "no_missing", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end", "players_asked", "refind")
+           "show_guesses", "game_starts", "scoring_view", "missing_winners", "no_missing", "ending", "mark_times", "remembered", "watermark", "video_speed", "straighten", "cleared", "layout", "texts", "watched", "keep_clips", "match_end", "players_asked", "refind", "watched_at", "rumble")
 
     def _guesses_on(self):
         if "show_guesses" not in self.data and (self.out / "suggested_winners.json").exists():
@@ -364,14 +380,14 @@ class Match:
     # output/<id>/history/, newest last, so undo also works after the window was closed or the points video remade.
     HIST_MAX = 300
     HIST_FILES = ("score.json", "points.csv", "suggested_winners.json")
-    VIEW_KEYS = {"show_guesses", "scoring_view", "mark_times", "title_auto", "sets_from_job", "watched", "players_asked", "refind"}     # not worth an undo step on their own
+    VIEW_KEYS = {"show_guesses", "scoring_view", "mark_times", "title_auto", "sets_from_job", "watched", "watched_at", "players_asked", "refind"}     # not worth an undo step on their own
     LABELS = (("first_server", "Serves first"), ("first_servers", "who serves"), ("names", "team names"),
               ("player_names", "player names"), ("team_order", "Team 1 / Team 2"), ("match_tb", "3rd set"), ("sets_plan", "what was played"),
               ("game_starts", "new game marks"), ("segments", "scoreboards"), ("missing_winners", "a missing point"), ("no_missing", "nothing missing"),
               ("replays", "slo-mo replays"), ("title", "match name"), ("kind", "match type"),
               ("board_style", "scoreboard style"), ("ending", "ending"), ("format", "format"), ("games", "games per set"), ("camera_follows", "camera stays behind one player"),
               ("remembered", "final score you remember"), ("watermark", "Bweh mark"),
-              ("video_speed", "final video speed"))
+              ("video_speed", "final video speed"), ("rumble", "reduce rumble"))
 
     def _sets_from_job(self):
         """What was played, given in the New match window (app_job.json), becomes the match's own setting once, before
@@ -496,12 +512,13 @@ class Match:
                     f.unlink()
             else:
                 self._write_back(n, txt)
-        seen = self.data.get("watched")
-        self.data = json.loads(self.store.read_text()) if self.store.exists() else \
-            {"names": ["TEAM A", "TEAM B"], "first_server": 0, "match_tb": True, "winners": {}}
-        self._guesses_on()                         # undone back to before anything was saved
+        seen, at = self.data.get("watched"), self.data.get("watched_at")
+        self._read_marks()
+        self._from_job()                           # undone back to before anything was saved
         if seen is not None:                       # how far the video was watched isn't a change to take back
             self.data["watched"] = seen
+        if at is not None:
+            self.data["watched_at"] = at
         pts = list(csv.DictReader(open(self.out / "points.csv")))
         self.points = [(float(r["start_s"]), float(r["end_s"])) for r in pts]
         self.added = {k for k, r in enumerate(pts) if r.get("confidence") == "added"}
@@ -554,7 +571,7 @@ class Match:
         """After points were added, split, joined, removed or re-marked: read the match again in place, so the review
         window can stay open (the user 2026-12-27: no waiting for the points video). Same result as opening it anew;
         the settings not saved yet and the redo steps stay."""
-        keep = {k: self.__dict__[k] for k in ("redo_stack", "edit_context", "render_status", "warning")
+        keep = {k: self.__dict__[k] for k in ("redo_stack", "edit_context", "render_status", "warning", "fill")
                 if k in self.__dict__}
         data, out, store = self.data, self.out, self.store
         for k in list(self.__dict__):
@@ -1316,7 +1333,7 @@ class Match:
 
     def setup(self, body):
         for k in ("names", "first_server", "match_tb", "show_guesses", "ending", "title", "kind", "title_auto",
-                  "board_style", "sets_plan", "big_points", "straighten"):
+                  "board_style", "sets_plan", "big_points", "straighten", "rumble"):
             if k in body:
                 self.data[k] = body[k]
         self.save()
@@ -2792,6 +2809,95 @@ class Match:
             v = 1.0
         return min(self.SPEEDS, key=lambda x: abs(x[0] - v))[0]
 
+    def rumble(self):
+        """Reduce rumble in the finished video (a new match starts with the choice in Settings, ReviewWindow)."""
+        return self.data.get("rumble") is True
+
+    def _watched_at(self):
+        """Moments of the clips watched in Preview cuts. A match from before 2026-12-30 only had the last clip's number."""
+        at = self.data.get("watched_at")
+        if at is None:
+            at = [round((s + e) / 2, 1) for s, e in self.points[:int(self.data.get("watched", -1)) + 1]]
+        return [float(t) for t in at]
+
+    def watched_to(self):
+        """The last clip up to which every clip of the video has been watched (-1: none). Playing only the last one used to
+        read as all watched (2026-12-29); moments, not numbers, so trimmed, added and removed points can't shift it."""
+        return watched_to(self.points, self.kept_points(), self._watched_at())
+
+    def note_watched(self, i):
+        """Clip i was watched. True when that is news."""
+        s, e = self.points[i]
+        at = self._watched_at()
+        if any(s <= t <= e for t in at):
+            return False
+        self.data["watched_at"] = sorted(at + [round((s + e) / 2, 2)])
+        self.data["watched"] = self.watched_to()             # for an older Bweh
+        return True
+
+    def _rumble_clip(self, rumble, stitched, i, st):
+        """The first seconds of point i: (i, start, as recorded, with less rumble, dB the low noise went down)."""
+        s, e = self.points[i]
+        d, a = min(e - s, 8.0), max(0.0, s - rumble.SIDE)
+        x = rumble.load(stitched, a, d + s - a + rumble.SIDE)
+        p, q = int((s - a) * rumble.SR), int((s - a + d) * rumble.SR)
+        was, now = x[:, p:q], rumble.clean(x, st)[:, p:q]
+        return i, s, was, now, rumble.lower(was, now)
+
+    def _most_rumble(self, rumble, stitched, kept, st):
+        """_rumble_clip of the point where the most goes down. study()'s order is only a first guess (its first point can hold
+        next to nothing to turn down, and Listen said "no rumble" for a match with a helicopter, 2026-12-30): the likely ones are tried."""
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(6) as ex:
+            return max(ex.map(lambda j: self._rumble_clip(rumble, stitched, kept[j], st), st["loud"][:16]), key=lambda r: r[4])
+
+    def preview_rumble(self):
+        """The kept point with the most rumble, as recorded and then with less of it, in one short video. Returns (path,
+        point index, dB the low noise went down, 0 = only the lamps' hum went); path None when there is next to nothing to turn down."""
+        import tempfile
+        import wave
+        import numpy as np
+        import rumble
+        stitched = ROOT / "work" / self.mid / f"match_{self.mid}.mp4"
+        kept = self.kept_points()
+        if not kept:
+            raise RuntimeError("no clip is in the video")
+        st = rumble.study(stitched, [self.points[i] for i in kept])
+        if not st:
+            raise RuntimeError("this recording has no sound")
+        found = self._most_rumble(rumble, stitched, kept, st)
+        if found[4] < 1.5 and st["tones"]:                    # only the lamps' hum: clearest where it is quiet
+            found = self._rumble_clip(rumble, stitched, kept[st["loud"][-1]], st)
+        i, s, was, now, db = found
+        if db < 1.5 and not st["tones"]:
+            return None, i, db
+        out = self.out / "replays"
+        out.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="bweh_rumble_") as tmp:
+            wav, inp, fc = Path(tmp) / "s.wav", [], ""
+            with wave.open(str(wav), "wb") as f:
+                f.setnchannels(2)
+                f.setsampwidth(2)
+                f.setframerate(rumble.SR)
+                f.writeframes((np.clip(np.concatenate([was, now], 1).T, -1, 1) * 32767).astype("<i2").tobytes())
+            n = was.shape[1] / rumble.SR
+            for k, t in enumerate(("AS RECORDED", "LESS RUMBLE")):
+                self.text_png(t, 0.9).save(Path(tmp) / f"{k}.png")
+                inp += ["-ss", f"{s:.3f}", "-t", f"{n:.3f}", "-i", str(stitched), "-i", str(Path(tmp) / f"{k}.png")]
+                fc += (f"[{2 * k}:v]scale=1280:-2,fps=30,setpts=PTS-STARTPTS[v{k}];[v{k}][{2 * k + 1}:v]overlay=(W-w)/2:30,"
+                       f"tpad=stop_mode=clone:stop_duration=1,trim=duration={n:.3f},setpts=PTS-STARTPTS[o{k}];")
+            for old in out.glob("rumble_*.mp4"):
+                try:
+                    old.unlink()
+                except OSError:                              # still playing in another window
+                    pass
+            f = out / f"rumble_{time.time_ns()}.mp4"
+            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *inp, "-i", str(wav), "-filter_complex",
+                            fc + "[o0][o1]concat=n=2:v=1:a=0[v]", "-map", "[v]", "-map", "4:a", "-c:v", "libx264", "-preset", "veryfast",
+                            "-crf", "22", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(f)],
+                           check=True, stdin=subprocess.DEVNULL)
+        return f, i, db if db >= 1.5 else 0
+
     def scored_length(self):
         """About how long the scored video runs at 1x, in seconds: the clips that are kept (replays and the ending
         are left out, so the "Shortens video by" figure errs a little low, never high)."""
@@ -2890,7 +2996,7 @@ class Match:
         y = round(36 * vh / 1080) if where == "top_right" else vh - h - round(vh * 0.03)
         return x, y, w, h
 
-    # text boxes: data["texts"] = [{"point", "at" (raw second), "dur" (seconds of the video), "text", "x", "y", "s"}]
+    # text boxes: data["texts"] = [{"point", "at" (raw second), "dur" (seconds of the video), "text", "x", "y", "s"}] + its look (text_style)
     TEXT_PX = 46                       # letter height at 1080p, size factor 1
 
     def texts(self):
@@ -2929,16 +3035,53 @@ class Match:
             first = False
         return out
 
+    # the looks of a text box: name -> (file in src/fonts, size so that all look about as big). Kept in the text as "font",
+    # "col" (the words) and "bg" (the box, or "none": an outline instead); not there = as text boxes always were
+    TEXT_FONTS = {"clean": ("DejaVuSans-Bold.ttf", 1.0), "meme": ("Anton-Regular.ttf", 1.2), "marker": ("PermanentMarker-Regular.ttf", 1.15),
+                  "comic": ("Bangers-Regular.ttf", 1.3), "board": ("VT323-Regular.ttf", 1.5)}
+    TEXT_BG = "#141a24"
+
     @staticmethod
-    def text_png(text, scale=1.0):
-        """The text box as a PIL RGBA image (white bold words on a dark rounded box), drawn for 1080p x scale. Used for
-        the review window and the render alike, so both look the same."""
-        from PIL import Image, ImageDraw, ImageFont
-        from scoreboard_overlay import FONT_B
-        f = ImageFont.truetype(FONT_B, max(8, round(46 * scale)))
-        lines = str(text or "").split("\n") or [""]
+    def text_style(tx):
+        """The look of text box tx, only what differs from the plain one."""
+        return {k: tx[k] for k in ("font", "col", "bg") if tx.get(k)}
+
+    @staticmethod
+    def text_png(text, scale=1.0, style=None):
+        """The text box as a PIL RGBA image (white bold words on a dark rounded box, or as style says), drawn for 1080p x scale.
+        Used for the review window and the render alike, so both look the same."""
+        from PIL import Image, ImageColor, ImageDraw, ImageFont
+        from scoreboard_overlay import FONT_B, font_runs, wrap_text
+        style = style or {}
+
+        def rgb(c, other):
+            try:
+                return ImageColor.getrgb(str(c or other))[:3]
+            except ValueError:
+                return ImageColor.getrgb(other)
+        name, big = Match.TEXT_FONTS.get(style.get("font"), Match.TEXT_FONTS["clean"])
+        name = FONT_B if name == Path(FONT_B).name else str(Path(FONT_B).with_name(name))
+        col, bare = rgb(style.get("col"), "#ffffff"), style.get("bg") == "none"
+        px = max(8, round(46 * scale * big))
+        try:
+            f = ImageFont.truetype(name, px)
+        except OSError:                                        # the font file is gone: the plain one
+            name = FONT_B
+            f = ImageFont.truetype(name, px)
+        edge = max(1, round(px / 12)) if bare else 0
+        edge_col = (0, 0, 0, 255) if 0.3 * col[0] + 0.59 * col[1] + 0.11 * col[2] > 90 else (255, 255, 255, 255)
         d0 = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
-        boxes = [d0.textbbox((0, 0), ln or " ", font=f) for ln in lines]
+        lines = [w for ln in str(text or "").split("\n") for w in wrap_text(ln, f, 1700 * scale)] or [""]
+        runs, boxes = [], []
+        for ln in lines:                                       # [(piece, its font, x)]: emoji and other scripts too
+            x, rs, b = 0, [], None
+            for t, g in font_runs(ln or " ", f, px, name):
+                q = d0.textbbox((x, f.getmetrics()[0]), t, font=g, anchor="ls")
+                b = q if b is None else (min(b[0], q[0]), min(b[1], q[1]), max(b[2], q[2]), max(b[3], q[3]))
+                rs.append((t, g, x))
+                x += g.getlength(t)
+            runs.append(rs)
+            boxes.append(tuple(round(v) for v in b))
         lh = max(b[3] - b[1] for b in boxes) if boxes else 10
         gap = round(lh * 0.35)
         pad = round(lh * 0.45)
@@ -2946,10 +3089,15 @@ class Match:
         W, H = tw + 2 * pad, len(lines) * lh + (len(lines) - 1) * gap + 2 * pad
         im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
         d = ImageDraw.Draw(im)
-        d.rounded_rectangle((0, 0, W - 1, H - 1), radius=round(pad * 0.8), fill=(20, 26, 36, 190))
+        if not bare:
+            bg = rgb(style.get("bg"), Match.TEXT_BG)
+            d.rounded_rectangle((0, 0, W - 1, H - 1), radius=round(pad * 0.8), fill=(*bg, 190 if bg == (20, 26, 36) else 235))
         y = pad
-        for ln, b in zip(lines, boxes):
-            d.text((pad + (tw - (b[2] - b[0])) // 2 - b[0], y - b[1]), ln, font=f, fill=(255, 255, 255, 255))
+        for rs, b in zip(runs, boxes):
+            for t, g, x in rs:
+                d.text((pad + (tw - (b[2] - b[0])) // 2 - b[0] + x, y - b[1] + f.getmetrics()[0]), t, font=g,
+                       fill=(*col, 255), anchor="ls", embedded_color=g is not f,
+                       **({"stroke_width": edge, "stroke_fill": edge_col} if edge and ord(t[0]) < 0x1F000 else {}))
             y += lh + gap
         return im
 
@@ -2970,13 +3118,42 @@ class Match:
         im.resize((w, h), Image.LANCZOS).save(out)
         return out, f"{x}:{y}"
 
-    NOT_IN_VIDEO = {"watched", "mark_times", "layout", "scoring_view", "remembered", "auto_segments_made", "title_auto"}
+    @property
+    def pic_dir(self):
+        return self.out / "pictures"
+
+    def _picture_overlays(self, n, tx, kept, vw, vh, tmp):
+        """[(point, (file, x, y, raw start, raw end))] of a meme, GIF or picture over the video. A moving one becomes a small
+        film per clip it shows in, going on where it was in the clip before."""
+        import pics
+        spots = self.text_pieces(tx, kept)
+        if not spots:
+            return []
+        try:
+            fr = pics.frames(pics.ensure(self.pic_dir, tx), tx.get("cap"))
+        except Exception as ex:  # noqa: BLE001
+            raise PictureMissing(f"the picture “{tx.get('name') or 'without a name'}” at point {spots[0][0] + 1} can't be used: {ex}. "
+                                 "Check the internet connection and try again, or delete the picture.") from ex
+        size = pics.size_in(tx, fr[0][0], vw, vh)
+        x, y = round(float(tx.get("x", 0.3)) * vw), round(float(tx.get("y", 0.1)) * vh)
+        out, gone = [], 0.0
+        still = tmp / f"pic_{n:03d}.png"
+        if len(fr) < 2:
+            from PIL import Image
+            fr[0][0].resize(size, Image.LANCZOS).save(still)
+        for q, (j, a, b) in enumerate(spots):
+            f = still if len(fr) < 2 else pics.movie(fr, size, gone, b - a, tmp / f"pic_{n:03d}_{q:02d}.mov")
+            out.append((j, (f, x, y, a, b)))
+            gone += b - a
+        return out
+
+    NOT_IN_VIDEO = {"watched", "watched_at", "mark_times", "layout", "scoring_view", "remembered", "auto_segments_made", "title_auto"}
 
     def render_of(self):
         """What a finished video is made from: the point list and everything of the score that shows in it."""
         return {"points": [[round(a, 2), round(b, 2)] for a, b in self.points],
                 "data": json.loads(json.dumps({k: v for k, v in self.data.items()
-                                               if k in self.OWN and k not in self.NOT_IN_VIDEO}))}
+                                               if k in self.OWN and k not in self.NOT_IN_VIDEO})) | {"rumble": self.rumble()}}
 
     def render(self):
         try:
@@ -2996,7 +3173,7 @@ class Match:
             k = vh / 1080
             cap = gpu.fps_cap(stitched)                # a 120 fps recording makes a 60 fps video
             tmp = self.out / "segments_scored"; tmp.mkdir(exist_ok=True)
-            two = ["-ac", "2"] if channels(stitched) == 1 else []     # replays and the ending are stereo: a mono recording's
+            two = ["-ac", "2"] if channels(stitched) not in (0, 2) else []     # replays and the ending are stereo: a mono recording's
             # sound ran far out of step with them at 1.05x and faster (2026-12-29)
             made = {f.name for f in tmp.glob("clip_*.mp4")}      # clips of the last render: used again if nothing about
             for f in tmp.glob("*"):                              # them changed (the user 2026-12-27: another speed took
@@ -3017,9 +3194,14 @@ class Match:
             text_ovs = {}
             kept = [j for j, st_ in enumerate(states) if st_ != "skip"]
             for n, tx in enumerate(self.texts()):
+                if tx.get("pic"):                      # a meme, GIF or picture (pics.py)
+                    self.render_status = "rendering: getting the memes and GIFs ready"
+                    for j, ov in self._picture_overlays(n, tx, kept, vw, vh, tmp):
+                        text_ovs.setdefault(j, []).append(ov)
+                    continue
                 if not str(tx.get("text", "")).strip():
                     continue
-                im = self.text_png(tx["text"], vh / 1080 * float(tx.get("s", 1.0)))
+                im = self.text_png(tx["text"], vh / 1080 * float(tx.get("s", 1.0)), self.text_style(tx))
                 tpng = tmp / f"text_{n:03d}.png"
                 im.save(tpng)
                 for j, ta, tb in self.text_pieces(tx, kept):
@@ -3058,7 +3240,11 @@ class Match:
                     chain = f"[0:v]{vf}[v0]" if vf else "[0:v]null[v0]"
                     for n, (png, ox, oy, en) in enumerate(ovs):
                         args += ["-i", str(png)]
-                        chain += (f";[v{n}][{n + 1}:v]overlay={ox}:{oy}" + (f":enable='{en}'" if en else "") +
+                        src = f"[{n + 1}:v]"
+                        if str(png).endswith(".mov"):        # a moving picture starts when it comes up, not with the clip
+                            chain += f";{src}setpts=PTS-STARTPTS+{en[len('between(t,'):].split(',')[0]}/TB[m{n}]"
+                            src = f"[m{n}]"
+                        chain += (f";[v{n}]{src}overlay={ox}:{oy}" + (f":enable='{en}'" if en else "") +
                                   f"[v{n + 1}]")
                     args += ["-filter_complex", chain, "-map", f"[v{len(ovs)}]", "-map", "0:a:0"]
                 else:
@@ -3096,14 +3282,42 @@ class Match:
             local = self.out / f"{self.mid}_scored.mp4"
             out = tmp / "final.mp4"                  # swapped in when it's whole
             speed = self.video_speed()
-            joined = tmp / "joined.mp4" if speed != 1.0 else out
+            quiet, note = None, ""
+            if self.rumble():
+                self.render_status = "rendering: listening to the background noise"
+                try:
+                    import rumble
+                    quiet = rumble.study(stitched, [self.points[j] for j in kept])
+                except Exception as ex:  # noqa: BLE001  (a video with its rumble beats no video)
+                    print(f"rumble not measured: {ex!r}", flush=True)
+                    note = "The rumble could not be reduced; the sound is as recorded."
+                    made_of["data"]["rumble"] = False       # so the match still offers to make it again
+            joined = tmp / "joined.mp4" if speed != 1.0 or quiet else out
             subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i",
                             str(tmp / "concat.txt"), "-c", "copy", "-movflags", "+faststart", str(joined)], check=True,
                            stdin=subprocess.DEVNULL)
-            missing = sum(clip_seconds(concat_paths(lst))) - clip_seconds([joined])[0]
+            lens, whole_s = clip_seconds(concat_paths(lst)), clip_seconds([joined])[0]
+            missing = sum(lens) - whole_s
             if not missing < 2.0:                     # ffmpeg leaves out a clip it can't read, without an error
                 raise RuntimeError(f"the joined video is {missing:.0f} s too short; make it again")
-            if speed != 1.0:
+            if quiet:                                # same pass as the speed-up, or the picture copied as it is
+                def step(share):
+                    self.render_status = ("rendering: reducing the rumble" + (f" and speeding up ({speed:g}x)" if speed != 1.0 else "")
+                                          + f", {round(share * 100)} %")
+                step(0)
+                try:
+                    rumble.finish(joined, out, list(itertools.accumulate(lens))[:-1], whole_s, quiet, speed, _probe(joined), step)
+                    if not abs(clip_seconds([out])[0] - whole_s / speed) < 2.0:
+                        raise RuntimeError("the video came out at another length")
+                except Exception as ex:  # noqa: BLE001
+                    print(f"rumble not reduced: {ex!r}", flush=True)
+                    quiet, note = None, "The rumble could not be reduced; the sound is as recorded."
+                    made_of["data"]["rumble"] = False
+                    if speed == 1.0:
+                        joined.replace(out)
+                if quiet:
+                    joined.unlink(missing_ok=True)
+            if speed != 1.0 and not quiet:
                 # one pass over the joined video: picture faster (same frame rate, frames dropped evenly), sound
                 # faster at the same pitch (atempo), encoded like the point segments
                 self.render_status = f"rendering: speeding up the video ({speed:g}x)"
@@ -3126,13 +3340,35 @@ class Match:
                 (self.out / "final_video.json").unlink(missing_ok=True)
                 named = named_copy(local, self.data.get("title"))
                 dst = named or local
+            self.render_note = " ".join(x for x in (note, self.render_note) if x)
             try:
                 (self.out / "render_of.json").write_text(json.dumps(made_of), encoding="utf-8")
             except OSError as ex:
                 print(f"render_of.json not written: {ex!r}", flush=True)
+            try:
+                import pics                              # what the search downloaded isn't kept (the owner 2026-12-30)
+                pics.clear(self.pic_dir, self.texts())
+            except OSError as ex:
+                print(f"pictures not cleared: {ex!r}", flush=True)
             self.render_status = f"done: {dst}"
+        except PictureMissing as ex:
+            self.render_status = f"render failed: {ex}"
         except Exception as ex:
             self.render_status = f"render failed: {ex!r}"
+
+
+class PictureMissing(Exception):
+    """A meme or GIF over the video isn't there and couldn't be fetched again: said in plain words, never left out quietly."""
+
+
+def watched_to(points, kept, at):
+    w = -1
+    for k in kept:
+        s, e = points[k]
+        if not any(s <= t <= e for t in at):
+            break
+        w = k
+    return w
 
 
 def clip_seconds(paths):
@@ -3157,11 +3393,41 @@ def write_rows(f, cols, rows):
     write_whole(f, b.getvalue())
 
 
+def _rows(txt):
+    """points.csv's rows; ValueError when the text isn't a whole list of points."""
+    rows = list(csv.DictReader(io.StringIO(txt)))
+    if "\0" in txt or not txt.startswith("n,start_s,end_s"):
+        raise ValueError("points.csv is damaged")
+    for r in rows:
+        try:
+            float(r["start_s"]), float(r["end_s"])
+        except (TypeError, KeyError):
+            raise ValueError("points.csv is damaged") from None
+    return rows
+
+
+def point_rows(out):
+    """The match's points. Cut off or emptied by a power cut, it opened with half its points or none, without a word
+    (2026-12-30): ValueError, so the last good copy is offered."""
+    txt = (Path(out) / "points.csv").read_text()
+    rows = _rows(txt)
+    if not rows or not txt.endswith("\n"):         # may be fine (no points found, edited by hand): the history knows
+        good = last_good_score(out)
+        if good:
+            was = json.loads(good[0].read_text(encoding="utf-8"))["files"].get("points.csv")
+            if was and len(_rows(was)) > len(rows):
+                raise ValueError("points.csv is damaged")
+    return rows
+
+
 def last_good_score(out):
-    """The newest entry of the match's history whose marks can be read: (file, marked points), else None."""
+    """The newest entry of the match's history whose marks and points can be read: (file, marked points), else None."""
     for f in sorted((Path(out) / "history").glob("*.json"), reverse=True):
         try:
-            d = json.loads(json.loads(f.read_text(encoding="utf-8"))["files"]["score.json"])
+            files = json.loads(f.read_text(encoding="utf-8"))["files"]
+            if files.get("points.csv") is not None:
+                _rows(files["points.csv"])
+            d = json.loads(files["score.json"])
             return f, len(d.get("winners") or {})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
@@ -3216,7 +3482,7 @@ def clip_key(args):
     h = hashlib.sha1(b"1")
     for a in args:
         a = str(a)
-        if a.endswith(".png"):
+        if a.endswith((".png", ".mov")):
             h.update(Path(a).read_bytes())
         elif a.endswith(".mp4"):
             st = Path(a).stat()
